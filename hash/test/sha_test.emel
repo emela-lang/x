@@ -1,0 +1,183 @@
+# The examples of NIST (CSRC, "Examples with Intermediate Values" for FIPS 180), and messages of
+# the sizes around the end of a block, where the padding takes one block or two. The digests of
+# those are from Python's hashlib.
+
+import Std.Bytes.{Bytes}
+import Lib
+
+const ABC = "abc"
+
+const TWO_BLOCKS_256 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+
+const TWO_BLOCKS_512 = String.concat(
+  [
+    "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrs",
+    "mnopqrstnopqrstu",
+  ],
+)
+
+fn hex_of(f: fn(Bytes) -> Bytes, text: String) -> String {
+  f(Bytes.encode_utf8(text)).to_hex()
+}
+
+# `n` bytes 0, 1, ..., 250, 0, 1, ...
+fn counting(n: Int) -> Bytes {
+  Bytes.from_list(List.range(0, n).map(fn(i) { i % 251 })).or(Bytes.empty())
+}
+
+# `b` repeated `n` times.
+fn repeated(b: Bytes, n: Int) -> Bytes {
+  if n == 0 {
+    Bytes.empty()
+  } else {
+    half = repeated(b, n / 2)
+    twice = half.append(half)
+    if n % 2 == 0 { twice } else { twice.append(b) }
+  }
+}
+
+fn million_a() -> Bytes {
+  repeated(Bytes.encode_utf8("a"), 1000000)
+}
+
+@test
+fn sha256_of_nist_examples() {
+  assert hex_of(Lib.sha256, "")
+    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert hex_of(Lib.sha256, ABC)
+    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  assert hex_of(Lib.sha256, TWO_BLOCKS_256)
+    == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+  assert hex_of(Lib.sha256, TWO_BLOCKS_512)
+    == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+}
+
+@test
+fn sha256_of_a_million_a() {
+  assert Lib.sha256(million_a()).to_hex()
+    == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+}
+
+@test
+fn sha256_around_the_end_of_a_block() {
+  digests = [55, 56, 63, 64, 119, 120, 128].map(fn(n) {
+    Lib.sha256(counting(n)).to_hex()
+  })
+  assert digests
+    == [
+      "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59",
+      "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562",
+      "29af2686fd53374a36b0846694cc342177e428d1647515f078784d69cdb9e488",
+      "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108",
+      "da18797ed7c3a777f0847f429724a2d8cd5138e6ed2895c3fa1a6d39d18f7ec6",
+      "f52b23db1fbb6ded89ef42a23ce0c8922c45f25c50b568a93bf1c075420bbb7c",
+      "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5",
+    ]
+}
+
+@test
+fn sha512_of_nist_examples() {
+  assert hex_of(Lib.sha512, "")
+    == String.concat(
+      [
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce",
+        "47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+      ],
+    )
+  assert hex_of(Lib.sha512, ABC)
+    == String.concat(
+      [
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a",
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+      ],
+    )
+  assert hex_of(Lib.sha512, TWO_BLOCKS_256)
+    == String.concat(
+      [
+        "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c335",
+        "96fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445",
+      ],
+    )
+  assert hex_of(Lib.sha512, TWO_BLOCKS_512)
+    == String.concat(
+      [
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018",
+        "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+      ],
+    )
+}
+
+@test
+fn sha512_of_a_million_a() {
+  assert Lib.sha512(million_a()).to_hex()
+    == String.concat(
+      [
+        "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb",
+        "de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b",
+      ],
+    )
+}
+
+@test
+fn sha512_around_the_end_of_a_block() {
+  digests = [111, 112, 119, 120, 128].map(fn(n) { Lib.sha512(counting(n)).to_hex() })
+  assert digests
+    == [
+      String.concat(
+        [
+          "a1a111449b198d9b1f538bad7f3fc1022b3a5b1a5e90a0bc860de8512746cbc3",
+          "1599e6c834de3a3235327af0b51ff57bf7acf1974a73014d9c3953812edc7c8d",
+        ],
+      ),
+      String.concat(
+        [
+          "c5fbd731d19d2ae1180f001be72c2c1aaba1d7b094b3748880e24593b8e117a7",
+          "50e11c1bd867cc2f96dace8c8b74abd2d5c4f236be444e77d30d1916174070b9",
+        ],
+      ),
+      String.concat(
+        [
+          "43e497279c2ce805903a33b54b746ea92d607f7c4807986c849823b81097a909",
+          "9b5896ac7cc66df3a93edc8a91b6f3971d6c7f5688daf635737760bd080e27b3",
+        ],
+      ),
+      String.concat(
+        [
+          "9636708964c5ff6600510319e07bf3fcfcb1f4058fec278efb677964ba1e140c",
+          "1632505452f802e99bcf09da3d456dc3868d149a0788a730e49d239ce7415145",
+        ],
+      ),
+      String.concat(
+        [
+          "1dffd5e3adb71d45d2245939665521ae001a317a03720a45732ba1900ca3b835",
+          "1fc5c9b4ca513eba6f80bc7b1d1fdad4abd13491cb824d61b08d8c0e1561b3f7",
+        ],
+      ),
+    ]
+}
+
+@test
+fn sha1_of_nist_examples() {
+  assert hex_of(Lib.sha1, "") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+  assert hex_of(Lib.sha1, ABC) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  assert hex_of(Lib.sha1, TWO_BLOCKS_256) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+  assert hex_of(Lib.sha1, TWO_BLOCKS_512) == "a49b2446a02c645bf419f995b67091253a04a259"
+}
+
+@test
+fn sha1_of_a_million_a() {
+  assert Lib.sha1(million_a()).to_hex() == "34aa973cd4c4daa4f61eeb2bdbad27316534016f"
+}
+
+@test
+fn sha1_around_the_end_of_a_block() {
+  digests = [55, 56, 63, 64, 128].map(fn(n) { Lib.sha1(counting(n)).to_hex() })
+  assert digests
+    == [
+      "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2",
+      "636e2ec698dac903498e648bd2f3af641d3c88cb",
+      "6d942da0c4392b123528f2905c713a3ce28364bd",
+      "c6138d514ffa2135bfce0ed0b8fac65669917ec7",
+      "e6434bc401f98603d7eda504790c98c67385d535",
+    ]
+}

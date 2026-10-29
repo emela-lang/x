@@ -1,0 +1,17 @@
+# HMAC (RFC 2104) over any of the hash functions here, given with the size of its block.
+
+import Std.Bytes.{Bytes}
+import Word
+
+## `hash((k ^ opad) ++ hash((k ^ ipad) ++ message))`, where `k` is `key` padded with zeros to
+## `block_size`, or the digest of `key` padded so if `key` is longer than a block.
+pub fn mac(hash: fn(Bytes) -> Bytes, block_size: Int, key: Bytes, message: Bytes) -> Bytes {
+  short = if key.size() > block_size { hash(key) } else { key }
+  k = short.to_list().append(List.range(short.size(), block_size).map(fn(_) { 0 }))
+  inner = hash(masked(k, 0x36).append(message))
+  hash(masked(k, 0x5c).append(inner))
+}
+
+fn masked(k: List[Int], pad: Int) -> Bytes {
+  Word.to_bytes(k.map(fn(x) { Int.bit_xor(x, pad) }))
+}

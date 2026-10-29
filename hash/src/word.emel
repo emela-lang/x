@@ -1,0 +1,79 @@
+# What the hash functions share: reading and writing 32-bit words in bytes, rotating them, and
+# padding a message to whole blocks. A word is an Int, whose 32 bits are taken as unsigned; `+`
+# wraps in two's complement, which is addition modulo 2^32.
+
+import Std.Bytes.{Bytes}
+
+## The Int whose 32 bits are the low 32 bits of `n`. Words above 0x7FFFFFFF cannot be written as
+## Int literals, so constants are written as Int64 literals and converted with this.
+pub fn of(n: Int64) -> Int {
+  Int64.to_int(n)
+}
+
+## The byte at `i`, or 0 past the end.
+pub fn byte(b: Bytes, i: Int) -> Int {
+  b.get(i).or(0)
+}
+
+## The word of the 4 bytes at `i`, the first byte highest.
+pub fn big_endian(b: Bytes, i: Int) -> Int {
+  Int.bit_or(
+    Int.bit_or(Int.shift_left(byte(b, i), 24), Int.shift_left(byte(b, i + 1), 16)),
+    Int.bit_or(Int.shift_left(byte(b, i + 2), 8), byte(b, i + 3)),
+  )
+}
+
+## The word of the 4 bytes at `i`, the first byte lowest.
+pub fn little_endian(b: Bytes, i: Int) -> Int {
+  Int.bit_or(
+    Int.bit_or(byte(b, i), Int.shift_left(byte(b, i + 1), 8)),
+    Int.bit_or(Int.shift_left(byte(b, i + 2), 16), Int.shift_left(byte(b, i + 3), 24)),
+  )
+}
+
+## The 4 bytes of `w`, highest first.
+pub fn to_big_endian(w: Int) -> List[Int] {
+  [
+    Int.shift_right_unsigned(w, 24),
+    Int.bit_and(Int.shift_right_unsigned(w, 16), 0xFF),
+    Int.bit_and(Int.shift_right_unsigned(w, 8), 0xFF),
+    Int.bit_and(w, 0xFF),
+  ]
+}
+
+## The 4 bytes of `w`, lowest first.
+pub fn to_little_endian(w: Int) -> List[Int] {
+  to_big_endian(w).reverse()
+}
+
+## The bytes of `xs`, each of which is already in 0 to 255.
+pub fn to_bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("a byte outside 0 to 255: #{inspect(xs)}")
+  }
+}
+
+## Rotates the 32 bits of `w` right by `n` (1 to 31).
+pub fn rotate_right(w: Int, n: Int) -> Int {
+  Int.bit_or(Int.shift_right_unsigned(w, n), Int.shift_left(w, 32 - n))
+}
+
+## Rotates the 32 bits of `w` left by `n` (1 to 31).
+pub fn rotate_left(w: Int, n: Int) -> Int {
+  Int.bit_or(Int.shift_left(w, n), Int.shift_right_unsigned(w, 32 - n))
+}
+
+## `message`, then the byte 0x80, then zeros, then the length of `message` in bits as a big-endian
+## integer of `length_size` bytes, so that the whole is a multiple of `block_size` bytes (FIPS
+## 180-4, 5.1). A Bytes has fewer than 2^31 bytes, so the length fits in its low 5 bytes.
+pub fn pad(message: Bytes, block_size: Int, length_size: Int) -> Bytes {
+  size = message.size()
+  used = (size + 1 + length_size) % block_size
+  zeros = if used == 0 { 0 } else { block_size - used }
+  bits = to_big_endian(Int.shift_right_unsigned(size, 29)).append(
+    to_big_endian(Int.shift_left(size, 3)),
+  )
+  tail = List.flatten([[0x80], List.range(0, zeros + length_size - 8).map(fn(_) { 0 }), bits])
+  message.append(to_bytes(tail))
+}

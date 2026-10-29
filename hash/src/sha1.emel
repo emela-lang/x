@@ -1,0 +1,127 @@
+# SHA-1 (FIPS 180-4, 6.1). Collisions of SHA-1 can be found in practice: use it only to read or
+# check what another system already writes with it (Git object names, the WebSocket handshake,
+# TOTP), not to tell apart data that someone may have made on purpose.
+#
+# The shape is that of SHA-256 (Sha256): 64-byte blocks, a Window of the 16 schedule words, and 80
+# rounds in 4 stages of 20, each with its own function and constant.
+
+import Std.Bytes.{Bytes}
+import Word
+
+## The SHA-1 digest of `message`: 20 bytes.
+pub fn hash(message: Bytes) -> Bytes {
+  s = blocks(Word.pad(message, 64, 8), 0, INITIAL)
+  Word.to_bytes([s.a, s.b, s.c, s.d, s.e].flat_map(Word.to_big_endian))
+}
+
+type State(a: Int, b: Int, c: Int, d: Int, e: Int)
+
+type Window(
+  w0: Int,
+  w1: Int,
+  w2: Int,
+  w3: Int,
+  w4: Int,
+  w5: Int,
+  w6: Int,
+  w7: Int,
+  w8: Int,
+  w9: Int,
+  w10: Int,
+  w11: Int,
+  w12: Int,
+  w13: Int,
+  w14: Int,
+  w15: Int,
+)
+
+fn blocks(p: Bytes, at: Int, s: State) -> State {
+  if at >= p.size() {
+    s
+  } else {
+    w = Window(
+      w0: Word.big_endian(p, at),
+      w1: Word.big_endian(p, at + 4),
+      w2: Word.big_endian(p, at + 8),
+      w3: Word.big_endian(p, at + 12),
+      w4: Word.big_endian(p, at + 16),
+      w5: Word.big_endian(p, at + 20),
+      w6: Word.big_endian(p, at + 24),
+      w7: Word.big_endian(p, at + 28),
+      w8: Word.big_endian(p, at + 32),
+      w9: Word.big_endian(p, at + 36),
+      w10: Word.big_endian(p, at + 40),
+      w11: Word.big_endian(p, at + 44),
+      w12: Word.big_endian(p, at + 48),
+      w13: Word.big_endian(p, at + 52),
+      w14: Word.big_endian(p, at + 56),
+      w15: Word.big_endian(p, at + 60),
+    )
+    blocks(p, at + 64, rounds(s, s.a, s.b, s.c, s.d, s.e, w, 0))
+  }
+}
+
+# Rounds `t` to 79, then the working words are added to the state the block started from (`s`).
+fn rounds(s: State, a: Int, b: Int, c: Int, d: Int, e: Int, w: Window, t: Int) -> State {
+  if t == 80 {
+    State(a: s.a + a, b: s.b + b, c: s.c + c, d: s.d + d, e: s.e + e)
+  } else {
+    temp = Word.rotate_left(a, 5) + mix(t, b, c, d) + e + constant(t) + w.w0
+    rounds(s, temp, a, Word.rotate_left(b, 30), c, d, w.next(), t + 1)
+  }
+}
+
+# The function of round `t` (FIPS 180-4, 4.1.1).
+fn mix(t: Int, x: Int, y: Int, z: Int) -> Int {
+  if t < 20 {
+    Int.bit_xor(Int.bit_and(x, y), Int.bit_and(Int.bit_not(x), z))
+  } else if t < 40 || t >= 60 {
+    Int.bit_xor(Int.bit_xor(x, y), z)
+  } else {
+    Int.bit_xor(Int.bit_xor(Int.bit_and(x, y), Int.bit_and(x, z)), Int.bit_and(y, z))
+  }
+}
+
+# The constant of round `t` (FIPS 180-4, 4.2.1).
+fn constant(t: Int) -> Int {
+  if t < 20 {
+    0x5a827999
+  } else if t < 40 {
+    0x6ed9eba1
+  } else if t < 60 {
+    Word.of(0x8f1bbcdc)
+  } else {
+    Word.of(0xca62c1d6)
+  }
+}
+
+# The window one word later: the word 16 after w0 is made from w0, w2, w8 and w13 (FIPS 180-4,
+# 6.1.2 step 1).
+fn next(w: Window) -> Window {
+  Window(
+    w0: w.w1,
+    w1: w.w2,
+    w2: w.w3,
+    w3: w.w4,
+    w4: w.w5,
+    w5: w.w6,
+    w6: w.w7,
+    w7: w.w8,
+    w8: w.w9,
+    w9: w.w10,
+    w10: w.w11,
+    w11: w.w12,
+    w12: w.w13,
+    w13: w.w14,
+    w14: w.w15,
+    w15: Word.rotate_left(Int.bit_xor(Int.bit_xor(w.w13, w.w8), Int.bit_xor(w.w2, w.w0)), 1),
+  )
+}
+
+const INITIAL: State = State(
+  a: 0x67452301,
+  b: Word.of(0xefcdab89),
+  c: Word.of(0x98badcfe),
+  d: 0x10325476,
+  e: Word.of(0xc3d2e1f0),
+)

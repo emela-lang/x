@@ -1,0 +1,234 @@
+# SHA-256 (FIPS 180-4, 6.2). The message is padded to 64-byte blocks, and each block is mixed into
+# 8 words of state in 64 rounds. The 16 words of the message schedule that a round can still need
+# are kept in a Window, which moves one word forward each round; the round constants are walked as
+# a list in step with the rounds.
+
+import Std.Bytes.{Bytes}
+import Word
+
+## The SHA-256 digest of `message`: 32 bytes.
+pub fn hash(message: Bytes) -> Bytes {
+  s = blocks(Word.pad(message, 64, 8), 0, INITIAL)
+  Word.to_bytes([s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h].flat_map(Word.to_big_endian))
+}
+
+type State(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int)
+
+type Window(
+  w0: Int,
+  w1: Int,
+  w2: Int,
+  w3: Int,
+  w4: Int,
+  w5: Int,
+  w6: Int,
+  w7: Int,
+  w8: Int,
+  w9: Int,
+  w10: Int,
+  w11: Int,
+  w12: Int,
+  w13: Int,
+  w14: Int,
+  w15: Int,
+)
+
+fn blocks(p: Bytes, at: Int, s: State) -> State {
+  if at >= p.size() {
+    s
+  } else {
+    w = Window(
+      w0: Word.big_endian(p, at),
+      w1: Word.big_endian(p, at + 4),
+      w2: Word.big_endian(p, at + 8),
+      w3: Word.big_endian(p, at + 12),
+      w4: Word.big_endian(p, at + 16),
+      w5: Word.big_endian(p, at + 20),
+      w6: Word.big_endian(p, at + 24),
+      w7: Word.big_endian(p, at + 28),
+      w8: Word.big_endian(p, at + 32),
+      w9: Word.big_endian(p, at + 36),
+      w10: Word.big_endian(p, at + 40),
+      w11: Word.big_endian(p, at + 44),
+      w12: Word.big_endian(p, at + 48),
+      w13: Word.big_endian(p, at + 52),
+      w14: Word.big_endian(p, at + 56),
+      w15: Word.big_endian(p, at + 60),
+    )
+    blocks(p, at + 64, rounds(s, s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h, w, K))
+  }
+}
+
+# One round per constant in `ks`, then the working words are added to the state the block started
+# from (`s`).
+fn rounds(
+  s: State,
+  a: Int,
+  b: Int,
+  c: Int,
+  d: Int,
+  e: Int,
+  f: Int,
+  g: Int,
+  h: Int,
+  w: Window,
+  ks: List[Int],
+) -> State {
+  ks match {
+    [] -> State(
+      a: s.a + a,
+      b: s.b + b,
+      c: s.c + c,
+      d: s.d + d,
+      e: s.e + e,
+      f: s.f + f,
+      g: s.g + g,
+      h: s.h + h,
+    )
+    [k, ..rest] -> {
+      t1 = h + sigma_1(e) + choose(e, f, g) + k + w.w0
+      t2 = sigma_0(a) + majority(a, b, c)
+      rounds(s, t1 + t2, a, b, c, d + t1, e, f, g, w.next(), rest)
+    }
+  }
+}
+
+# The window one word later: the word 16 after w0 is made from w0, w1, w9 and w14 (FIPS 180-4,
+# 6.2.2 step 1).
+fn next(w: Window) -> Window {
+  Window(
+    w0: w.w1,
+    w1: w.w2,
+    w2: w.w3,
+    w3: w.w4,
+    w4: w.w5,
+    w5: w.w6,
+    w6: w.w7,
+    w7: w.w8,
+    w8: w.w9,
+    w9: w.w10,
+    w10: w.w11,
+    w11: w.w12,
+    w12: w.w13,
+    w13: w.w14,
+    w14: w.w15,
+    w15: small_sigma_1(w.w14) + w.w9 + small_sigma_0(w.w1) + w.w0,
+  )
+}
+
+fn choose(x: Int, y: Int, z: Int) -> Int {
+  Int.bit_xor(Int.bit_and(x, y), Int.bit_and(Int.bit_not(x), z))
+}
+
+fn majority(x: Int, y: Int, z: Int) -> Int {
+  Int.bit_xor(Int.bit_xor(Int.bit_and(x, y), Int.bit_and(x, z)), Int.bit_and(y, z))
+}
+
+fn sigma_0(x: Int) -> Int {
+  Int.bit_xor(
+    Int.bit_xor(Word.rotate_right(x, 2), Word.rotate_right(x, 13)),
+    Word.rotate_right(x, 22),
+  )
+}
+
+fn sigma_1(x: Int) -> Int {
+  Int.bit_xor(
+    Int.bit_xor(Word.rotate_right(x, 6), Word.rotate_right(x, 11)),
+    Word.rotate_right(x, 25),
+  )
+}
+
+fn small_sigma_0(x: Int) -> Int {
+  Int.bit_xor(
+    Int.bit_xor(Word.rotate_right(x, 7), Word.rotate_right(x, 18)),
+    Int.shift_right_unsigned(x, 3),
+  )
+}
+
+fn small_sigma_1(x: Int) -> Int {
+  Int.bit_xor(
+    Int.bit_xor(Word.rotate_right(x, 17), Word.rotate_right(x, 19)),
+    Int.shift_right_unsigned(x, 10),
+  )
+}
+
+const INITIAL: State = State(
+  a: Word.of(0x6a09e667),
+  b: Word.of(0xbb67ae85),
+  c: Word.of(0x3c6ef372),
+  d: Word.of(0xa54ff53a),
+  e: Word.of(0x510e527f),
+  f: Word.of(0x9b05688c),
+  g: Word.of(0x1f83d9ab),
+  h: Word.of(0x5be0cd19),
+)
+
+const K: List[Int] = List.map(
+  [
+    0x428a2f98,
+    0x71374491,
+    0xb5c0fbcf,
+    0xe9b5dba5,
+    0x3956c25b,
+    0x59f111f1,
+    0x923f82a4,
+    0xab1c5ed5,
+    0xd807aa98,
+    0x12835b01,
+    0x243185be,
+    0x550c7dc3,
+    0x72be5d74,
+    0x80deb1fe,
+    0x9bdc06a7,
+    0xc19bf174,
+    0xe49b69c1,
+    0xefbe4786,
+    0x0fc19dc6,
+    0x240ca1cc,
+    0x2de92c6f,
+    0x4a7484aa,
+    0x5cb0a9dc,
+    0x76f988da,
+    0x983e5152,
+    0xa831c66d,
+    0xb00327c8,
+    0xbf597fc7,
+    0xc6e00bf3,
+    0xd5a79147,
+    0x06ca6351,
+    0x14292967,
+    0x27b70a85,
+    0x2e1b2138,
+    0x4d2c6dfc,
+    0x53380d13,
+    0x650a7354,
+    0x766a0abb,
+    0x81c2c92e,
+    0x92722c85,
+    0xa2bfe8a1,
+    0xa81a664b,
+    0xc24b8b70,
+    0xc76c51a3,
+    0xd192e819,
+    0xd6990624,
+    0xf40e3585,
+    0x106aa070,
+    0x19a4c116,
+    0x1e376c08,
+    0x2748774c,
+    0x34b0bcb5,
+    0x391c0cb3,
+    0x4ed8aa4a,
+    0x5b9cca4f,
+    0x682e6ff3,
+    0x748f82ee,
+    0x78a5636f,
+    0x84c87814,
+    0x8cc70208,
+    0x90befffa,
+    0xa4506ceb,
+    0xbef9a3f7,
+    0xc67178f2,
+  ],
+  Word.of,
+)

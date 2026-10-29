@@ -1,0 +1,257 @@
+# SHA-512 (FIPS 180-4, 6.4). The same shape as SHA-256 on 64-bit words: 128-byte blocks, 80
+# rounds, and a 16-byte length in the padding.
+#
+# A 64-bit word is a pair of Ints (Long) rather than an Int64. On JS an Int64 is a BigInt, and
+# every operation on it allocates and wraps with `BigInt.asIntN`; a pair of 32-bit Ints stays in
+# the small integers the engine computes on directly.
+
+import Std.Bytes.{Bytes}
+import Word
+
+## The SHA-512 digest of `message`: 64 bytes.
+pub fn hash(message: Bytes) -> Bytes {
+  s = blocks(Word.pad(message, 128, 16), 0, INITIAL)
+  Word.to_bytes(
+    [s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h].flat_map(fn(x) {
+      Word.to_big_endian(x.hi).append(Word.to_big_endian(x.lo))
+    }),
+  )
+}
+
+# A 64-bit word: its high 32 bits and its low 32 bits.
+type Long(hi: Int, lo: Int)
+
+type State(a: Long, b: Long, c: Long, d: Long, e: Long, f: Long, g: Long, h: Long)
+
+type Window(
+  w0: Long,
+  w1: Long,
+  w2: Long,
+  w3: Long,
+  w4: Long,
+  w5: Long,
+  w6: Long,
+  w7: Long,
+  w8: Long,
+  w9: Long,
+  w10: Long,
+  w11: Long,
+  w12: Long,
+  w13: Long,
+  w14: Long,
+  w15: Long,
+)
+
+fn blocks(p: Bytes, at: Int, s: State) -> State {
+  if at >= p.size() {
+    s
+  } else {
+    w = Window(
+      w0: read(p, at),
+      w1: read(p, at + 8),
+      w2: read(p, at + 16),
+      w3: read(p, at + 24),
+      w4: read(p, at + 32),
+      w5: read(p, at + 40),
+      w6: read(p, at + 48),
+      w7: read(p, at + 56),
+      w8: read(p, at + 64),
+      w9: read(p, at + 72),
+      w10: read(p, at + 80),
+      w11: read(p, at + 88),
+      w12: read(p, at + 96),
+      w13: read(p, at + 104),
+      w14: read(p, at + 112),
+      w15: read(p, at + 120),
+    )
+    blocks(p, at + 128, rounds(s, s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h, w, K))
+  }
+}
+
+# One round per constant in `ks`, then the working words are added to the state the block started
+# from (`s`).
+fn rounds(
+  s: State,
+  a: Long,
+  b: Long,
+  c: Long,
+  d: Long,
+  e: Long,
+  f: Long,
+  g: Long,
+  h: Long,
+  w: Window,
+  ks: List[Long],
+) -> State {
+  ks match {
+    [] -> State(
+      a: s.a.add(a),
+      b: s.b.add(b),
+      c: s.c.add(c),
+      d: s.d.add(d),
+      e: s.e.add(e),
+      f: s.f.add(f),
+      g: s.g.add(g),
+      h: s.h.add(h),
+    )
+    [k, ..rest] -> {
+      t1 = h.add(sigma_1(e)).add(choose(e, f, g).add(k)).add(w.w0)
+      t2 = sigma_0(a).add(majority(a, b, c))
+      rounds(s, t1.add(t2), a, b, c, d.add(t1), e, f, g, w.next(), rest)
+    }
+  }
+}
+
+# The window one word later (FIPS 180-4, 6.4.2 step 1).
+fn next(w: Window) -> Window {
+  Window(
+    w0: w.w1,
+    w1: w.w2,
+    w2: w.w3,
+    w3: w.w4,
+    w4: w.w5,
+    w5: w.w6,
+    w6: w.w7,
+    w7: w.w8,
+    w8: w.w9,
+    w9: w.w10,
+    w10: w.w11,
+    w11: w.w12,
+    w12: w.w13,
+    w13: w.w14,
+    w14: w.w15,
+    w15: small_sigma_1(w.w14).add(w.w9).add(small_sigma_0(w.w1).add(w.w0)),
+  )
+}
+
+fn read(b: Bytes, i: Int) -> Long {
+  Long(hi: Word.big_endian(b, i), lo: Word.big_endian(b, i + 4))
+}
+
+# Addition modulo 2^64. The carry out of the low words is their top bit carried out, computed
+# without comparing them as unsigned.
+fn add(x: Long, y: Long) -> Long {
+  lo = x.lo + y.lo
+  carry = Int.shift_right_unsigned(
+    Int.bit_or(Int.bit_and(x.lo, y.lo), Int.bit_and(Int.bit_or(x.lo, y.lo), Int.bit_not(lo))),
+    31,
+  )
+  Long(hi: x.hi + y.hi + carry, lo:)
+}
+
+fn xor(x: Long, y: Long) -> Long {
+  Long(hi: Int.bit_xor(x.hi, y.hi), lo: Int.bit_xor(x.lo, y.lo))
+}
+
+# Rotates right by `n` (1 to 63).
+fn rotate_right(x: Long, n: Int) -> Long {
+  if n == 32 {
+    Long(hi: x.lo, lo: x.hi)
+  } else if n > 32 {
+    Long(hi: x.lo, lo: x.hi).rotate_right(n - 32)
+  } else {
+    Long(
+      hi: Int.bit_or(Int.shift_right_unsigned(x.hi, n), Int.shift_left(x.lo, 32 - n)),
+      lo: Int.bit_or(Int.shift_right_unsigned(x.lo, n), Int.shift_left(x.hi, 32 - n)),
+    )
+  }
+}
+
+# Shifts right by `n` (1 to 31), filling with 0.
+fn shift_right(x: Long, n: Int) -> Long {
+  Long(
+    hi: Int.shift_right_unsigned(x.hi, n),
+    lo: Int.bit_or(Int.shift_right_unsigned(x.lo, n), Int.shift_left(x.hi, 32 - n)),
+  )
+}
+
+fn choose(x: Long, y: Long, z: Long) -> Long {
+  Long(
+    hi: Int.bit_xor(Int.bit_and(x.hi, y.hi), Int.bit_and(Int.bit_not(x.hi), z.hi)),
+    lo: Int.bit_xor(Int.bit_and(x.lo, y.lo), Int.bit_and(Int.bit_not(x.lo), z.lo)),
+  )
+}
+
+fn majority(x: Long, y: Long, z: Long) -> Long {
+  Long(
+    hi: Int.bit_xor(
+      Int.bit_xor(Int.bit_and(x.hi, y.hi), Int.bit_and(x.hi, z.hi)),
+      Int.bit_and(y.hi, z.hi),
+    ),
+    lo: Int.bit_xor(
+      Int.bit_xor(Int.bit_and(x.lo, y.lo), Int.bit_and(x.lo, z.lo)),
+      Int.bit_and(y.lo, z.lo),
+    ),
+  )
+}
+
+fn sigma_0(x: Long) -> Long {
+  x.rotate_right(28).xor(x.rotate_right(34)).xor(x.rotate_right(39))
+}
+
+fn sigma_1(x: Long) -> Long {
+  x.rotate_right(14).xor(x.rotate_right(18)).xor(x.rotate_right(41))
+}
+
+fn small_sigma_0(x: Long) -> Long {
+  x.rotate_right(1).xor(x.rotate_right(8)).xor(x.shift_right(7))
+}
+
+fn small_sigma_1(x: Long) -> Long {
+  x.rotate_right(19).xor(x.rotate_right(61)).xor(x.shift_right(6))
+}
+
+# The words of `b`, 8 bytes each. Most constants are above 2^63 and cannot be written as Int64
+# literals, so they are written in hexadecimal.
+fn words(b: Bytes) -> List[Long] {
+  List.range(0, b.size() / 8).map(fn(i) { read(b, i * 8) })
+}
+
+const INITIAL: State = initial(
+  words(
+    Bytes.hex(
+      String.concat(
+        [
+          "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1",
+          "510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179",
+        ],
+      ),
+    ),
+  ),
+)
+
+fn initial(ws: List[Long]) -> State {
+  ws match {
+    [a, b, c, d, e, f, g, h] -> State(a:, b:, c:, d:, e:, f:, g:, h:)
+    _                        -> panic("SHA-512 has 8 initial words")
+  }
+}
+
+const K: List[Long] = words(
+  Bytes.hex(
+    String.concat(
+      [
+        "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc",
+        "3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118",
+        "d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e2",
+        "72be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694",
+        "e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c65",
+        "2de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5",
+        "983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4",
+        "c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e70",
+        "27b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df",
+        "650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353b",
+        "a2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30",
+        "d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b8",
+        "19a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8",
+        "391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3",
+        "748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec",
+        "90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532b",
+        "ca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed178",
+        "06f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b",
+        "28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c",
+        "4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817",
+      ],
+    ),
+  ),
+)
