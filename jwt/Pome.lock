@@ -1,0 +1,16 @@
+# Written by `emela pome`. Do not edit.
+version = 1
+
+[[pome]]
+path = "github.com/emela-lang/x/base64"
+version = "v0.1.3"
+commit = "5522d7e8210db0ccd1c1b628918fedf6766ac7d0"
+hash = "h1:CL4yIkk7JKH2soo51HUql0NajChWb3/nNrDfPaxlgWw="
+manifest = "h1:5Oz8hDKfqUHjU/+lmMdz/dNqktAeycSc/Y1/rSHOFl4="
+
+[[pome]]
+path = "github.com/emela-lang/x/hash"
+version = "v0.1.0"
+commit = "702976f18a25f9500712727196c82c65f61c429f"
+hash = "h1:zqlEE2N7fY2L5xr74kx/9bbk11ZOALBeE4KRKbCbu/w="
+manifest = "h1:BlhnYN02LlwtfSSkagtUY/88PvK/0DcRoO9LJloials="

@@ -1,0 +1,97 @@
+# RSA public keys, and the verification of RSASSA-PKCS1-v1_5 signatures with SHA-256 (RFC 8017
+# section 8.2.2), which JWS calls RS256.
+#
+# ```emela
+# import Std.Bytes.{Bytes}
+# import Jwt.Rsa
+#
+# fn signed(n: Bytes, e: Bytes, message: Bytes, signature: Bytes) -> Bool fails Rsa.KeyError {
+#   Rsa.verify_sha256(Rsa.public_key(n, e), message, signature)
+# }
+# ```
+#
+# Only verification is here: there is no private key, no signing, no encryption, and no PSS.
+
+import Std.Bytes.{Bytes}
+import Hash
+import Natural.{Modulus}
+
+## Why `public_key` did not accept `n` and `e`.
+pub error KeyError(message: String)
+
+## An RSA public key: the modulus n and the public exponent e.
+pub opaque type PublicKey(modulus: Modulus, exponent: Bytes, length: Int)
+
+## The smallest modulus accepted, in bits. RFC 7518 section 3.3 requires 2048 bits or more for
+## RS256.
+pub const MIN_BITS: Int = 2048
+
+## The largest modulus accepted, in bits. A larger one makes each verification slower, and a key
+## from a JWKS is not expected to be larger.
+pub const MAX_BITS: Int = 4096
+
+## The public key of the modulus `n` and the exponent `e`, both unsigned big-endian integers.
+## Leading zero bytes are allowed. `n` must be odd and have MIN_BITS to MAX_BITS bits, and `e`
+## must be odd, at least 3 and less than `n`.
+pub fn public_key(n: Bytes, e: Bytes) -> PublicKey fails KeyError {
+  size = (n.size() + 3) / 4
+  limbs = Natural.from_bytes(n, size)
+  bits = Natural.bit_length(limbs)
+  if bits < MIN_BITS || bits > MAX_BITS {
+    fail KeyError(message: "the modulus has #{bits} bits; #{MIN_BITS} to #{MAX_BITS} are accepted")
+  }
+  if !Natural.is_odd(limbs) {
+    fail KeyError(message: "the modulus is even")
+  }
+  exponent = without_leading_zeros(e)
+  if exponent.size() > n.size() || !Natural.less_than(Natural.from_bytes(exponent, size), limbs) {
+    fail KeyError(message: "the exponent is not less than the modulus")
+  }
+  if (
+    !Natural.is_odd(Natural.from_bytes(exponent, size))
+      || exponent.size() == 1 && exponent.get(0) == Some(1)
+  ) {
+    fail KeyError(message: "the exponent must be odd and at least 3")
+  }
+  PublicKey(modulus: Natural.modulus(limbs), exponent:, length: (bits + 7) / 8)
+}
+
+fn without_leading_zeros(b: Bytes) -> Bytes {
+  b.get(0) match {
+    Some(0) -> without_leading_zeros(b.slice(1, b.size()))
+    _       -> b
+  }
+}
+
+## The number of bytes of the modulus, which is the length of every signature.
+pub fn byte_length(key: PublicKey) -> Int {
+  key.length
+}
+
+## Whether `signature` is an RSASSA-PKCS1-v1_5 signature of `message` with SHA-256 by the private
+## key of `key` (RFC 8017 section 8.2.2). The signature must be exactly `byte_length(key)` bytes.
+pub fn verify_sha256(key: PublicKey, message: Bytes, signature: Bytes) -> Bool {
+  if signature.size() != key.length {
+    False
+  } else {
+    s = Natural.from_bytes(signature, Natural.limb_count(key.modulus))
+    if !Natural.less_than(s, Natural.value(key.modulus)) {
+      False
+    } else {
+      m = Natural.to_bytes(Natural.power(key.modulus, s, key.exponent), key.length)
+      Hash.constant_time_equal(m, encoded(Hash.sha256(message), key.length))
+    }
+  }
+}
+
+# The DER of the DigestInfo of SHA-256, up to the digest (RFC 8017 section 9.2, note 1).
+const DIGEST_INFO: Bytes = Bytes.hex("3031300d060960864801650304020105000420")
+
+# EMSA-PKCS1-v1_5 (RFC 8017 section 9.2): 0x00 0x01, 0xFF bytes, 0x00, then the DigestInfo of
+# `digest`, `size` bytes in all. The modulus has at least 2048 bits, so there are well over the 8
+# bytes of 0xFF the RFC requires.
+fn encoded(digest: Bytes, size: Int) -> Bytes {
+  t = DIGEST_INFO.append(digest)
+  padding = List.range(0, size - t.size() - 3).map(|_| 0xFF)
+  Bytes.concat([Bytes.hex("0001"), Bytes.from_list(padding).or(Bytes.empty()), Bytes.hex("00"), t])
+}

@@ -1,0 +1,8 @@
+[pome]
+name = "github.com/emela-lang/x/jwt"
+version = "0.1.0"
+emela = "0.29.0"
+
+[dependencies]
+"github.com/emela-lang/x/base64" = "v0.1.3"
+"github.com/emela-lang/x/hash" = "v0.1.0"

@@ -1,0 +1,298 @@
+# RFC_TOKEN and RFC_JWK are the example of RFC 7515 appendix A.2. The other tokens were signed
+# with the private key of that example (kid "rfc") and with a second 2048-bit key made by
+# `openssl genrsa` (kid "other"), with the claims of a Cloudflare Access token:
+#
+#   {"iss": "https://team.cloudflareaccess.com", "aud": ["4714c1358e65"], "sub": "7335d417",
+#    "email": "admin@example.com", "nbf": 1765000000, "exp": 1765003600}
+#
+# OTHER_KEY has the header of "rfc" but is signed with "other". AUD_STRING has "aud" as a string,
+# and NO_EXP has no "exp". JWKS has an EC key, which is left out, and the two RSA keys.
+
+import Std.Bytes.{Bytes}
+import Std.Dynamic.{Dynamic, Text}
+import Std.Instant.{Instant}
+import Std.Instant
+import Std.Map.{Map}
+import Base64
+import Lib.{
+  Expected,
+  InvalidToken,
+  Reason,
+  Malformed,
+  UnsupportedAlgorithm,
+  UnknownKey,
+  BadSignature,
+  Expired,
+  NotYetValid,
+  WrongIssuer,
+  WrongAudience,
+}
+import Lib
+import Jwk.{Key, JwkError}
+import Jwk
+import Rsa.{KeyError}
+import Rsa
+
+const ISSUER: String = "https://team.cloudflareaccess.com"
+
+const AUDIENCE: String = "4714c1358e65"
+
+const NBF: Int = 1765000000
+
+const EXP: Int = 1765003600
+
+fn at(seconds: Int) -> Instant {
+  Instant.from_unix_milliseconds(Int64.from_int(seconds) * 1000)
+}
+
+fn expected(now: Int) -> Expected {
+  Expected(issuer: ISSUER, audience: AUDIENCE, now: at(now))
+}
+
+fn keys() -> List[Key] {
+  Jwk.parse_set(JWKS) escape {
+    JwkError(message:) -> panic(message)
+  }
+}
+
+fn reason(token: String, keys: List[Key], expected: Expected) -> Option[Reason] {
+  {
+    Lib.verify(token, keys, expected)
+    None
+  } escape {
+    InvalidToken(reason:) -> Some(reason)
+  }
+}
+
+fn reason_now(token: String, now: Int) -> Option[Reason] {
+  reason(token, keys(), expected(now))
+}
+
+fn parts(token: String) -> (String, String, String) {
+  token.split(".") match {
+    [header, payload, signature] -> (header, payload, signature)
+    _                            -> panic("not three parts: #{token}")
+  }
+}
+
+fn encoded(json: String) -> String {
+  Base64.encode_url(Bytes.encode_utf8(json))
+}
+
+fn rfc_key() -> Key {
+  Jwk.parse(RFC_JWK) escape {
+    JwkError(message:) -> panic(message)
+  }
+}
+
+@test
+fn the_signature_of_rfc_7515_a2_verifies() {
+  (header, payload, signature) = parts(RFC_TOKEN)
+  input = Bytes.encode_utf8("#{header}.#{payload}")
+  sig = Base64.decode_url(signature)
+  assert Rsa.verify_sha256(rfc_key().public_key, input, sig)
+  assert Rsa.byte_length(rfc_key().public_key) == 256
+}
+
+@test
+fn the_token_of_rfc_7515_a2_reaches_the_claims() {
+  # The example has "iss": "joe" and "exp", but no "aud", so the signature and "iss" pass and
+  # "aud" does not.
+  expected = Expected(issuer: "joe", audience: "anyone", now: at(1300819379))
+  assert reason(RFC_TOKEN, [rfc_key()], expected) == Some(WrongAudience)
+}
+
+@test
+fn a_changed_signature_of_rfc_7515_a2_is_refused() {
+  (header, payload, signature) = parts(RFC_TOKEN)
+  # The signature starts with "cC4h"; "d" in place of "c" changes its first byte.
+  changed = signature.split("cC4h") match {
+    ["", rest] -> "dC4h#{rest}"
+    _          -> panic("the signature of RFC 7515 A.2 starts with cC4h")
+  }
+  expected = Expected(issuer: "joe", audience: "anyone", now: at(1300819379))
+  assert reason("#{header}.#{payload}.#{changed}", [rfc_key()], expected) == Some(BadSignature)
+}
+
+@test
+fn a_valid_token_gives_its_claims() {
+  claims = Lib.verify(ACCESS, keys(), expected(NBF + 60))
+  assert claims.get("email") == Some(Text("admin@example.com"))
+  assert claims.get("sub") == Some(Text("7335d417"))
+}
+
+@test
+fn aud_may_be_a_string() {
+  assert reason_now(AUD_STRING, NBF + 60) == None
+}
+
+@test
+fn the_key_is_chosen_by_kid() {
+  assert reason_now(SECOND, NBF + 60) == None
+}
+
+@test
+fn a_token_signed_by_another_key_is_refused() {
+  assert reason_now(OTHER_KEY, NBF + 60) == Some(BadSignature)
+}
+
+@test
+fn a_changed_payload_is_refused() {
+  (header, _, signature) = parts(ACCESS)
+  (_, payload, _) = parts(AUD_STRING)
+  assert reason_now("#{header}.#{payload}.#{signature}", NBF + 60) == Some(BadSignature)
+}
+
+@test
+fn exp_is_the_first_second_that_is_refused() {
+  assert reason_now(ACCESS, EXP - 1) == None
+  assert reason_now(ACCESS, EXP) == Some(Expired)
+  assert reason_now(ACCESS, EXP + 86400) == Some(Expired)
+}
+
+@test
+fn milliseconds_before_exp_are_accepted() {
+  now = Instant.from_unix_milliseconds(Int64.from_int(EXP) * 1000 - 1)
+  assert reason(ACCESS, keys(), Expected(issuer: ISSUER, audience: AUDIENCE, now:)) == None
+}
+
+@test
+fn nbf_is_the_first_second_that_is_accepted() {
+  assert reason_now(ACCESS, NBF - 1) == Some(NotYetValid)
+  assert reason_now(ACCESS, NBF) == None
+}
+
+@test
+fn a_token_without_exp_is_refused() {
+  assert reason_now(NO_EXP, NBF + 60) == Some(Expired)
+}
+
+@test
+fn another_audience_is_refused() {
+  expected = Expected(issuer: ISSUER, audience: "another", now: at(NBF + 60))
+  assert reason(ACCESS, keys(), expected) == Some(WrongAudience)
+  assert reason(AUD_STRING, keys(), expected) == Some(WrongAudience)
+}
+
+@test
+fn another_issuer_is_refused() {
+  expected = Expected(
+    issuer: "https://other.cloudflareaccess.com",
+    audience: AUDIENCE,
+    now: at(NBF + 60),
+  )
+  assert reason(ACCESS, keys(), expected) == Some(WrongIssuer)
+}
+
+@test
+fn an_unknown_kid_is_refused() {
+  (_, payload, signature) = parts(ACCESS)
+  header = encoded("{\"alg\":\"RS256\",\"kid\":\"missing\"}")
+  assert reason_now("#{header}.#{payload}.#{signature}", NBF + 60)
+    == Some(UnknownKey(Some("missing")))
+}
+
+@test
+fn without_kid_the_set_must_have_one_key() {
+  (_, payload, signature) = parts(ACCESS)
+  header = encoded("{\"alg\":\"RS256\"}")
+  token = "#{header}.#{payload}.#{signature}"
+  assert reason(token, keys(), expected(NBF + 60)) == Some(UnknownKey(None))
+  # With only the "rfc" key it is tried, and the header no longer matches the signature.
+  assert reason(token, [rfc_key()], expected(NBF + 60)) == Some(BadSignature)
+}
+
+@test
+fn other_algorithms_are_refused() {
+  (_, payload, signature) = parts(ACCESS)
+  none = encoded("{\"alg\":\"none\",\"kid\":\"rfc\"}")
+  hs256 = encoded("{\"alg\":\"HS256\",\"kid\":\"rfc\"}")
+  crit = encoded("{\"alg\":\"RS256\",\"kid\":\"rfc\",\"crit\":[\"exp\"]}")
+  assert reason_now("#{none}.#{payload}.", NBF + 60) == Some(UnsupportedAlgorithm("none"))
+  assert reason_now("#{hs256}.#{payload}.#{signature}", NBF + 60)
+    == Some(UnsupportedAlgorithm("HS256"))
+  assert reason_now("#{crit}.#{payload}.#{signature}", NBF + 60)
+    == Some(UnsupportedAlgorithm("crit"))
+}
+
+fn is_malformed(r: Option[Reason]) -> Bool {
+  r match {
+    Some(Malformed(_)) -> True
+    _                  -> False
+  }
+}
+
+@test
+fn malformed_tokens_are_refused() {
+  (header, payload, signature) = parts(ACCESS)
+  assert is_malformed(reason_now("", NBF + 60))
+  assert is_malformed(reason_now("#{header}.#{payload}", NBF + 60))
+  assert is_malformed(reason_now("#{ACCESS}.", NBF + 60))
+  assert is_malformed(reason_now("#{header}=.#{payload}.#{signature}", NBF + 60))
+  assert is_malformed(reason_now("#{header}.#{payload}.#{signature}==", NBF + 60))
+  assert is_malformed(reason_now("#{encoded("[1]")}.#{payload}.#{signature}", NBF + 60))
+}
+
+@test
+fn a_signature_of_the_wrong_length_is_refused() {
+  (header, payload, signature) = parts(ACCESS)
+  short = Base64.encode_url(Base64.decode_url(signature).slice(1, 256))
+  assert reason_now("#{header}.#{payload}.#{short}", NBF + 60) == Some(BadSignature)
+}
+
+@test
+fn a_jwk_set_leaves_out_keys_that_are_not_for_rs256() {
+  assert keys().map(|key| key.id) == [Some("rfc"), Some("other")]
+  assert Jwk.find(keys(), "other").map(|key| key.id) == Some(Some("other"))
+  assert Jwk.find(keys(), "ec").is_none()
+}
+
+fn jwk_failure(text: String) -> String {
+  {
+    Jwk.parse(text)
+    ""
+  } escape {
+    JwkError(message:) -> message
+  }
+}
+
+fn key_failure(n: Bytes, e: Bytes) -> String {
+  {
+    Rsa.public_key(n, e)
+    ""
+  } escape {
+    KeyError(message:) -> message
+  }
+}
+
+@test
+fn keys_that_cannot_verify_rs256_are_refused() {
+  n = Base64.decode_url(RFC_N)
+  assert key_failure(n, Bytes.hex("010001")) == ""
+  assert key_failure(n.slice(0, 128), Bytes.hex("010001")) != ""
+  assert key_failure(n.slice(0, 255).append(Bytes.hex("00")), Bytes.hex("010001"))
+    == "the modulus is even"
+  assert key_failure(n, Bytes.hex("01")) == "the exponent must be odd and at least 3"
+  assert key_failure(n, Bytes.hex("010000")) == "the exponent must be odd and at least 3"
+  assert key_failure(n, n) == "the exponent is not less than the modulus"
+  assert jwk_failure("{\"kty\":\"EC\"}") != ""
+  assert jwk_failure("{\"kty\":\"RSA\",\"e\":\"AQAB\"}") == "the JWK has no \"n\""
+}
+
+const RFC_TOKEN: String = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrBp0igcN_IoypGlUPQGe77Rw"
+
+const RFC_JWK: String = "{\"kty\":\"RSA\",\"n\":\"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\",\"e\":\"AQAB\"}"
+
+const ACCESS: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJmYyJ9.eyJpc3MiOiJodHRwczovL3RlYW0uY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJhdWQiOlsiNDcxNGMxMzU4ZTY1Il0sInN1YiI6IjczMzVkNDE3IiwiZW1haWwiOiJhZG1pbkBleGFtcGxlLmNvbSIsIm5iZiI6MTc2NTAwMDAwMCwiZXhwIjoxNzY1MDAzNjAwfQ.mt2QAMTyZodXS7RviTHXP21jAbiWhyN5e5BZGgCIZ7XiQdOpMv3GfjcL-5DgL09HcUZ844BAvcRVJgxFY-sxbgNepN9_UokLAvyp9iGhPdO0RBmziKSHxaWmXapEsq-W_kaezab56s9lRhYO7AePsVFAVpKl5o5kWsmQhTq9MY3yk5RGKu0w1uBSIEHJQ5At_swcOa-SW__jJ-yr5LVJlkZwz-Z2oqBtHfsge5W6V3WbLA7o-rAYIB75a14gTBrtgpzNvQRlqzUYl-nIns1aQSHmEiiYtEewHNQXKOIz7XAxd4Q567yu0G7KCCZliv5wE0UVc2NBE4yBHPGSUJ5aNg"
+
+const OTHER_KEY: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJmYyJ9.eyJpc3MiOiJodHRwczovL3RlYW0uY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJhdWQiOlsiNDcxNGMxMzU4ZTY1Il0sInN1YiI6IjczMzVkNDE3IiwiZW1haWwiOiJhZG1pbkBleGFtcGxlLmNvbSIsIm5iZiI6MTc2NTAwMDAwMCwiZXhwIjoxNzY1MDAzNjAwfQ.pz0rcL59vn25xEL2TpG_WU9eiiNE9Bb91YFN257fFySqjAot1KgqpSVvARbXoRmPGQRdY39p60xVM1YJDH1tsA3i7B7OQa0-TCegG_skM07-VpX-3SZyRqdjaseMm9sIF1iScbEDdzReqa1gzA8QnpwIYeZqA4pF52B9Mr4LozgIsoC65OnXj6rsu7C6ByxiS1DZgjsh-jMlmXl1okgux-hC9COxsY_1ImTHwa1v1QeWHRtcDYaGEOeNltlpXQ6CvPmqgQnDQz2RnY-oyCuSGIgij-rDIazfE3vnBx2-2hclg-BeLHDiSubg4WtaRIqy71kFPXjelexilUC7DhANkA"
+
+const SECOND: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im90aGVyIn0.eyJpc3MiOiJodHRwczovL3RlYW0uY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJhdWQiOlsiNDcxNGMxMzU4ZTY1Il0sInN1YiI6IjczMzVkNDE3IiwiZW1haWwiOiJhZG1pbkBleGFtcGxlLmNvbSIsIm5iZiI6MTc2NTAwMDAwMCwiZXhwIjoxNzY1MDAzNjAwfQ.FauomP8kM9a1Ne_Fhn2qMidq3DB5sVSZxwGtDtpM2OIqL3w45TJkm1B3ZG8CCRHZK4vu53Gmnu0rTRe0WbpAfWHtdXXlD1XlmRO5utQWT3QNyk5Suif94q0hoD0XrTlyTchZyQeSxghq--2-t7tj-OTxfLHRYQ-9oOMSw7VFrXZlGVcRqjC_tx6e4Uy80mo6hKJ6FXEN-v_rJq93uq7r5OzGKeLWWTUuNtBa_GIR8247KNzUpz0WNJCRg_zm_nxDySFa8IbkLcuro0kf9XzX2Bdk2NnM-dO6bZJI6JUWpNnxw2mUS05myUFe1lbv9rMU0oan_SFuI7uoiOWPWeac5w"
+
+const AUD_STRING: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJmYyJ9.eyJpc3MiOiJodHRwczovL3RlYW0uY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJhdWQiOiI0NzE0YzEzNThlNjUiLCJzdWIiOiI3MzM1ZDQxNyIsImVtYWlsIjoiYWRtaW5AZXhhbXBsZS5jb20iLCJuYmYiOjE3NjUwMDAwMDAsImV4cCI6MTc2NTAwMzYwMH0.CMd-gN6fKvsd23vJ7QtiiU-lmNH2Or7ORaVH18o7fqPnvWrWmQERh0_DOf9lA3IUtUyHSDzWYIiBSTfMIXgxTdfBvZSyMyo1BO52PGzbLgCON8oqiMN8nD_cmw_1FQZOojeknQgxUSAfcZhkOGOk9t8wvF_jX1R_CFDzVEeYP_DoNJk3Itg3jLJ5kq15qxlL-1ZxXBo2YFvdP173H1AWoVN8URCqO8J87khCfbTUdus4XYofCXotAloSo_8B4VFz9wvZm4FO_rZIvpQHh3vvt-FmjXawBAXvjYyxzjqbJGHsXRuqUIn-qWWo2Od0gEwxJssuJfa6zBIyE4S83nzL7g"
+
+const NO_EXP: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJmYyJ9.eyJpc3MiOiJodHRwczovL3RlYW0uY2xvdWRmbGFyZWFjY2Vzcy5jb20iLCJhdWQiOlsiNDcxNGMxMzU4ZTY1Il0sInN1YiI6IjczMzVkNDE3IiwiZW1haWwiOiJhZG1pbkBleGFtcGxlLmNvbSIsIm5iZiI6MTc2NTAwMDAwMH0.L8tQ6Z_C9rXe0TFdV4K1bDqC6A8QdgHFVkJm5wbQ7opCKRRpE4GNugx3xVU2TN3HK3W0DUSkXim24kJa0a9nNqUOZIlgPoVWmnc6-uGlkx23hHhoBNkxXjVeJnfAL2Ojarl8yMfWzxwi-0PDEDNqKPxfTrHK_Ym2LZo0G7uSF7D88ECyk35e88IPtUdzt8ZmOpAeIwnwL4qQ34BMhRzlTxPyS2LnAG7kBUG0WmMB7EMpuShGjJoNvk8dYlsWYFCnhkyaNDW-63NKXZkg4JCg8PwCRKJDNGjjgZb7UtazI1J_d7G04lWt7xp9YIGvvRPsDnwuKuUUuwJFaebqBUIRDw"
+
+const JWKS: String = "{\"keys\": [{\"kty\": \"EC\", \"crv\": \"P-256\", \"kid\": \"ec\", \"x\": \"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uE3MOjo\", \"y\": \"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}, {\"kty\": \"RSA\", \"kid\": \"rfc\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\", \"e\": \"AQAB\"}, {\"kty\": \"RSA\", \"kid\": \"other\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"t6vnH4sFheHGRMWHQqxqEwpTq4cqKcFydRVaX9Ae-7xAC36wgapaAuBzXpwI_noTpO5wNDDJGsPUgRZS20FVNiR-1vEU7Jt-S0b91Lg1pTdSvKXo8qgSglG8C-LEPDousx4Hz5tvj3J4ukEwY2XSXATtUshhiY0txb5Jq19k_ckuIyWTp5rNcLhB9qDVqHuxFFBn9eas8xt7wdzAPd1isaUnKrtqQb4yQOSu3yBfNklL3cIi6-nbiUgqD2wjDhPfdo5LSah8o6SxAqUcm34GCzTl6eXiXYX7oK3O-LGrZThcOkBNsGBJbReTSnvIZCfWsFN_j3MKjA6tgOwST8lUPw\", \"e\": \"AQAB\"}]}"
+
+const RFC_N: String = "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
