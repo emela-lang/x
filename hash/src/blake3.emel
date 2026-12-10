@@ -1,0 +1,285 @@
+# BLAKE3 (the BLAKE3 specification), the hash mode with a 32-byte output. The keyed mode, key
+# derivation and longer outputs are not here.
+#
+# The message is cut into chunks of 1024 bytes, each chunk into blocks of 64 bytes. The blocks of
+# a chunk are compressed one after another into the chunk's chaining value; the chaining values
+# are then joined pairwise in a binary tree whose left subtree has the largest power of 2 chunks
+# that leaves at least one for the right. The last compression, of the only chunk or of the top
+# of the tree, carries the ROOT flag, and its first 8 words are the digest. The tree is built
+# recursively; its depth is the logarithm of the number of chunks.
+#
+# Words are read and written little-endian, and a block past the end of the message is read as
+# zeros, so the last block of the message is padded where it is read.
+
+import Std.Bytes.{Bytes}
+import Word
+
+## The BLAKE3 digest of `message`: 32 bytes.
+pub fn hash(message: Bytes) -> Bytes {
+  chunks = Int.max(1, (message.size() + CHUNK_SIZE - 1) / CHUNK_SIZE)
+  out = tree(message, 0, chunks, ROOT)
+  Word.to_bytes(
+    [out.a, out.b, out.c, out.d, out.e, out.f, out.g, out.h].flat_map(Word.to_little_endian),
+  )
+}
+
+const CHUNK_SIZE = 1024
+
+const CHUNK_START = 1
+
+const CHUNK_END = 2
+
+const PARENT = 4
+
+const ROOT = 8
+
+# A chaining value: 8 words.
+type Chain(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int)
+
+# The 16 words of a block.
+type Block(
+  m0: Int,
+  m1: Int,
+  m2: Int,
+  m3: Int,
+  m4: Int,
+  m5: Int,
+  m6: Int,
+  m7: Int,
+  m8: Int,
+  m9: Int,
+  m10: Int,
+  m11: Int,
+  m12: Int,
+  m13: Int,
+  m14: Int,
+  m15: Int,
+)
+
+# The 16 words of the state of a compression.
+type State(
+  v0: Int,
+  v1: Int,
+  v2: Int,
+  v3: Int,
+  v4: Int,
+  v5: Int,
+  v6: Int,
+  v7: Int,
+  v8: Int,
+  v9: Int,
+  v10: Int,
+  v11: Int,
+  v12: Int,
+  v13: Int,
+  v14: Int,
+  v15: Int,
+)
+
+# The chaining value of the `count` chunks from chunk `first`, with `root` (ROOT or 0) added to the
+# flags of its last compression.
+fn tree(message: Bytes, first: Int, count: Int, root: Int) -> Chain {
+  if count == 1 {
+    chunk(message, first, root)
+  } else {
+    left_count = power_of_two_below(count, 1)
+    left = tree(message, first, left_count, 0)
+    right = tree(message, first + left_count, count - left_count, 0)
+    block = Block(
+      m0: left.a,
+      m1: left.b,
+      m2: left.c,
+      m3: left.d,
+      m4: left.e,
+      m5: left.f,
+      m6: left.g,
+      m7: left.h,
+      m8: right.a,
+      m9: right.b,
+      m10: right.c,
+      m11: right.d,
+      m12: right.e,
+      m13: right.f,
+      m14: right.g,
+      m15: right.h,
+    )
+    compress(IV, block, 0, 64, Int.bit_or(PARENT, root))
+  }
+}
+
+# The largest power of 2 below `n` (2 or more), counting up from `p`.
+fn power_of_two_below(n: Int, p: Int) -> Int {
+  if p * 2 >= n { p } else { power_of_two_below(n, p * 2) }
+}
+
+fn chunk(message: Bytes, index: Int, root: Int) -> Chain {
+  start = index * CHUNK_SIZE
+  end = Int.min(message.size(), start + CHUNK_SIZE)
+  count = Int.max(1, (end - start + 63) / 64)
+  chunk_blocks(message, index, start, end, 0, count, IV, root)
+}
+
+# Compresses block `i` of `count` of the chunk from `start` to `end` into `chain`, and the blocks
+# after it.
+fn chunk_blocks(
+  message: Bytes,
+  index: Int,
+  start: Int,
+  end: Int,
+  i: Int,
+  count: Int,
+  chain: Chain,
+  root: Int,
+) -> Chain {
+  at = start + i * 64
+  last = i == count - 1
+  size = if last { end - at } else { 64 }
+  flags = Int.bit_or(
+    if i == 0 { CHUNK_START } else { 0 },
+    if last { Int.bit_or(CHUNK_END, root) } else { 0 },
+  )
+  next = compress(chain, read(message, at), index, size, flags)
+  if last { next } else { chunk_blocks(message, index, start, end, i + 1, count, next, root) }
+}
+
+fn read(b: Bytes, at: Int) -> Block {
+  Block(
+    m0: Word.little_endian(b, at),
+    m1: Word.little_endian(b, at + 4),
+    m2: Word.little_endian(b, at + 8),
+    m3: Word.little_endian(b, at + 12),
+    m4: Word.little_endian(b, at + 16),
+    m5: Word.little_endian(b, at + 20),
+    m6: Word.little_endian(b, at + 24),
+    m7: Word.little_endian(b, at + 28),
+    m8: Word.little_endian(b, at + 32),
+    m9: Word.little_endian(b, at + 36),
+    m10: Word.little_endian(b, at + 40),
+    m11: Word.little_endian(b, at + 44),
+    m12: Word.little_endian(b, at + 48),
+    m13: Word.little_endian(b, at + 52),
+    m14: Word.little_endian(b, at + 56),
+    m15: Word.little_endian(b, at + 60),
+  )
+}
+
+# The first 8 words of the compression function's output. `counter` is below 2^31, so its high
+# word is 0.
+fn compress(chain: Chain, block: Block, counter: Int, size: Int, flags: Int) -> Chain {
+  v = rounds(
+    State(
+      v0: chain.a,
+      v1: chain.b,
+      v2: chain.c,
+      v3: chain.d,
+      v4: chain.e,
+      v5: chain.f,
+      v6: chain.g,
+      v7: chain.h,
+      v8: IV.a,
+      v9: IV.b,
+      v10: IV.c,
+      v11: IV.d,
+      v12: counter,
+      v13: 0,
+      v14: size,
+      v15: flags,
+    ),
+    block,
+    0,
+  )
+  Chain(
+    a: Int.bit_xor(v.v0, v.v8),
+    b: Int.bit_xor(v.v1, v.v9),
+    c: Int.bit_xor(v.v2, v.v10),
+    d: Int.bit_xor(v.v3, v.v11),
+    e: Int.bit_xor(v.v4, v.v12),
+    f: Int.bit_xor(v.v5, v.v13),
+    g: Int.bit_xor(v.v6, v.v14),
+    h: Int.bit_xor(v.v7, v.v15),
+  )
+}
+
+# Rounds `r` to 6, permuting the block's words between rounds.
+fn rounds(v: State, m: Block, r: Int) -> State {
+  after = round(v, m)
+  if r == 6 { after } else { rounds(after, permute(m), r + 1) }
+}
+
+# G on the four columns, then on the four diagonals.
+fn round(v: State, m: Block) -> State {
+  (a0, a4, a8, a12) = mix(v.v0, v.v4, v.v8, v.v12, m.m0, m.m1)
+  (a1, a5, a9, a13) = mix(v.v1, v.v5, v.v9, v.v13, m.m2, m.m3)
+  (a2, a6, a10, a14) = mix(v.v2, v.v6, v.v10, v.v14, m.m4, m.m5)
+  (a3, a7, a11, a15) = mix(v.v3, v.v7, v.v11, v.v15, m.m6, m.m7)
+  (b0, b5, b10, b15) = mix(a0, a5, a10, a15, m.m8, m.m9)
+  (b1, b6, b11, b12) = mix(a1, a6, a11, a12, m.m10, m.m11)
+  (b2, b7, b8, b13) = mix(a2, a7, a8, a13, m.m12, m.m13)
+  (b3, b4, b9, b14) = mix(a3, a4, a9, a14, m.m14, m.m15)
+  State(
+    v0: b0,
+    v1: b1,
+    v2: b2,
+    v3: b3,
+    v4: b4,
+    v5: b5,
+    v6: b6,
+    v7: b7,
+    v8: b8,
+    v9: b9,
+    v10: b10,
+    v11: b11,
+    v12: b12,
+    v13: b13,
+    v14: b14,
+    v15: b15,
+  )
+}
+
+# The function G.
+fn mix(a: Int, b: Int, c: Int, d: Int, x: Int, y: Int) -> (Int, Int, Int, Int) {
+  a1 = a + b + x
+  d1 = Word.rotate_right(Int.bit_xor(d, a1), 16)
+  c1 = c + d1
+  b1 = Word.rotate_right(Int.bit_xor(b, c1), 12)
+  a2 = a1 + b1 + y
+  d2 = Word.rotate_right(Int.bit_xor(d1, a2), 8)
+  c2 = c1 + d2
+  b2 = Word.rotate_right(Int.bit_xor(b1, c2), 7)
+  (a2, b2, c2, d2)
+}
+
+# The message permutation: word i of the result is word [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5,
+# 9, 14, 15, 8][i] of `m`.
+fn permute(m: Block) -> Block {
+  Block(
+    m0: m.m2,
+    m1: m.m6,
+    m2: m.m3,
+    m3: m.m10,
+    m4: m.m7,
+    m5: m.m0,
+    m6: m.m4,
+    m7: m.m13,
+    m8: m.m1,
+    m9: m.m11,
+    m10: m.m12,
+    m11: m.m5,
+    m12: m.m9,
+    m13: m.m14,
+    m14: m.m15,
+    m15: m.m8,
+  )
+}
+
+# The initial words of SHA-256.
+const IV: Chain = Chain(
+  a: Word.of(0x6a09e667),
+  b: Word.of(0xbb67ae85),
+  c: Word.of(0x3c6ef372),
+  d: Word.of(0xa54ff53a),
+  e: Word.of(0x510e527f),
+  f: Word.of(0x9b05688c),
+  g: Word.of(0x1f83d9ab),
+  h: Word.of(0x5be0cd19),
+)

@@ -1,0 +1,95 @@
+# Hash functions and HMAC over Bytes, as pure functions.
+#
+# ```emela
+# import Std.Bytes.{Bytes}
+# import Hash
+#
+# fn sign(secret: Bytes, payload: String) -> Bytes {
+#   Hash.hmac_sha256(secret, Bytes.encode_utf8(payload))
+# }
+#
+# fn is_signed(secret: Bytes, payload: String, signature: Bytes) -> Bool {
+#   Hash.verify_hmac_sha256(secret, Bytes.encode_utf8(payload), signature)
+# }
+# ```
+#
+# A digest is the same for the same bytes on every host, so these are plain functions, not
+# operations of an effect: they need no handler, and can be called from pure functions and consts.
+# They are written in Emela, so they are slower than the host's own on large inputs (the README
+# has the numbers).
+#
+# Digests are Bytes. Hexadecimal and base64 text are left to the caller (`Bytes.to_hex`).
+
+import Std.Bytes.{Bytes}
+import Sha1
+import Sha256
+import Sha512
+import Blake3
+import Hmac
+import Word
+
+## The SHA-256 digest of `message` (FIPS 180-4): 32 bytes.
+pub fn sha256(message: Bytes) -> Bytes {
+  Sha256.hash(message)
+}
+
+## The SHA-512 digest of `message` (FIPS 180-4): 64 bytes.
+pub fn sha512(message: Bytes) -> Bytes {
+  Sha512.hash(message)
+}
+
+## The SHA-1 digest of `message` (FIPS 180-4): 20 bytes. Collisions of SHA-1 can be made in
+## practice: use it only to read or check what another system writes with it (Git object names,
+## the WebSocket handshake, TOTP), not to tell apart data that someone may have made on purpose.
+pub fn sha1(message: Bytes) -> Bytes {
+  Sha1.hash(message)
+}
+
+## The BLAKE3 digest of `message` in its hash mode: 32 bytes.
+pub fn blake3(message: Bytes) -> Bytes {
+  Blake3.hash(message)
+}
+
+## The HMAC-SHA256 of `message` under `key` (RFC 2104): 32 bytes. A key longer than 64 bytes is
+## hashed first.
+pub fn hmac_sha256(key: Bytes, message: Bytes) -> Bytes {
+  Hmac.mac(Sha256.hash, 64, key, message)
+}
+
+## The HMAC-SHA512 of `message` under `key` (RFC 2104): 64 bytes. A key longer than 128 bytes is
+## hashed first.
+pub fn hmac_sha512(key: Bytes, message: Bytes) -> Bytes {
+  Hmac.mac(Sha512.hash, 128, key, message)
+}
+
+## Whether `mac` is the HMAC-SHA256 of `message` under `key`. The two are compared with
+## `constant_time_equal`. A `mac` cut short (RFC 4231, 4.6) is False: compare a prefix of
+## `hmac_sha256` with `constant_time_equal` instead.
+pub fn verify_hmac_sha256(key: Bytes, message: Bytes, mac: Bytes) -> Bool {
+  constant_time_equal(hmac_sha256(key, message), mac)
+}
+
+## Whether `mac` is the HMAC-SHA512 of `message` under `key`, compared as by
+## `verify_hmac_sha256`.
+pub fn verify_hmac_sha512(key: Bytes, message: Bytes, mac: Bytes) -> Bool {
+  constant_time_equal(hmac_sha512(key, message), mac)
+}
+
+## Whether `a` and `b` are the same bytes, taking a time that depends on their sizes but not on
+## where they first differ. `==` stops at the first byte that differs, which tells someone who can
+## time it how much of a guessed MAC is right. Sizes are compared first and are not hidden.
+##
+## The loop has no branch on the bytes, but how long the engine (a JIT on JS) takes to run it is
+## not under the program's control.
+pub fn constant_time_equal(a: Bytes, b: Bytes) -> Bool {
+  a.size() == b.size() && differences(a, b, 0, 0) == 0
+}
+
+# The OR of the XORs of the bytes from `i`, added to `acc`.
+fn differences(a: Bytes, b: Bytes, i: Int, acc: Int) -> Int {
+  if i >= a.size() {
+    acc
+  } else {
+    differences(a, b, i + 1, Int.bit_or(acc, Int.bit_xor(Word.byte(a, i), Word.byte(b, i))))
+  }
+}
