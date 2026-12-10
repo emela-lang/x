@@ -1,0 +1,120 @@
+name: ci
+
+# 変わった Pome を，その Pome.toml の emela に書いた版のコンパイラで確かめる．
+# 手元の emela が main のビルドだと，宣言した版にない構文を使っても気づけない（jwt v0.1.0 の match の
+# where guard は 0.29.0 で E1101 になった）．ここで宣言した版を入れて build し，テストを回す．
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pomes:
+    runs-on: ubuntu-latest
+    outputs:
+      pomes: ${{ steps.list.outputs.pomes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 変わったファイルのある Pome のディレクトリを並べる．この workflow 自体が変わったときと，
+      # 比べる commit がないとき（新しいブランチの最初の push）は全部．
+      - name: List the changed Pomes
+        id: list
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          all=$(ls -d */Pome.toml | xargs -n1 dirname)
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            dirs="$all"
+          else
+            changed=$(git diff --name-only "$BASE" HEAD)
+            if echo "$changed" | grep -qx '.github/workflows/ci.yml'; then
+              dirs="$all"
+            else
+              dirs=$(echo "$changed" | cut -d/ -f1 | sort -u | grep -Fx -f <(echo "$all") || true)
+            fi
+          fi
+          pomes=$(printf '%s\n' $dirs | jq -R 'select(length > 0)' | jq -cs .)
+          echo "pomes=$pomes" >> "$GITHUB_OUTPUT"
+          echo "::notice::$pomes"
+
+  test:
+    needs: pomes
+    if: needs.pomes.outputs.pomes != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pome: ${{ fromJSON(needs.pomes.outputs.pomes) }}
+    name: test (${{ matrix.pome }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ matrix.pome }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # emela は Pome.toml の [pome].emela．target は Pome.toml の targets，なければ js と wasm．
+      # native は既定で回さない．native には grapheme cluster の表がなく，String.chars や
+      # String.length を使うテストを build できない．
+      - name: Read Pome.toml
+        id: manifest
+        run: |
+          set -euo pipefail
+          emela=$(sed -n 's/^emela *= *"\(.*\)"/\1/p' Pome.toml | head -n1)
+          if [ -z "$emela" ]; then
+            echo "::error file=${{ matrix.pome }}/Pome.toml::emela が読めない"
+            exit 1
+          fi
+          targets=$(sed -n 's/^targets *= *\[\(.*\)\]/\1/p' Pome.toml | tr -d '" ' | tr ',' ' ')
+          echo "emela=$emela" >> "$GITHUB_OUTPUT"
+          echo "targets=${targets:-js wasm}" >> "$GITHUB_OUTPUT"
+
+      - uses: emela-lang/setup-emela@v1
+        with:
+          version: ${{ steps.manifest.outputs.emela }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # `emela test --target wasm` は WASI 0.3 の component を wasmtime（49 以降）で走らせる．
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: 49.0.3
+
+      # platform-bun は bun:sqlite を使うので，JS のテストを Bun で走らせる．
+      - if: matrix.pome == 'platform-bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install
+        run: |
+          emela pome install
+          # 依存の Pome.lock が Pome.toml と合っていること．
+          git diff --exit-code -- Pome.lock
+
+      - name: Format
+        run: emela fmt --check
+
+      - name: Check
+        run: emela check
+
+      - name: Test
+        env:
+          TARGETS: ${{ steps.manifest.outputs.targets }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.pome }}" = platform-bun ]; then
+            export EMELA_JS_HOST=bun
+          fi
+          for target in $TARGETS; do
+            out="$(emela test --target "$target")"
+            echo "$out"
+            # test/ があるのに 0 件なら，テストを読んでいない．
+            if ls test/*.emel >/dev/null 2>&1 && echo "$out" | grep -q 'test result: ok\. 0 passed'; then
+              echo "::error::${{ matrix.pome }} の $target でテストが 1 件も走らなかった"
+              exit 1
+            fi
+          done
