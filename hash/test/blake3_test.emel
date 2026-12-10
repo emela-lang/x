@@ -44,12 +44,12 @@ const VECTORS: List[(Int, String)] = [
 ]
 
 fn counting(n: Int) -> Bytes {
-  Bytes.from_list(List.range(0, n).map(fn(i) { i % 251 })).or(Bytes.empty())
+  Bytes.from_list(List.range(0, n).map(|i| i % 251)).or(Bytes.empty())
 }
 
 @test
 fn blake3_of_the_test_vectors() {
-  wrong = VECTORS.filter(fn(v) {
+  wrong = VECTORS.filter(|v| {
     (size, digest) = v
     Lib.blake3(counting(size)).to_hex() != digest
   })

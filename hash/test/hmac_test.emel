@@ -8,7 +8,7 @@ import Lib
 type Case(key: Bytes, data: Bytes, sha256: String, sha512: String)
 
 fn filled(byte: Int, n: Int) -> Bytes {
-  Bytes.from_list(List.range(0, n).map(fn(_) { byte })).or(Bytes.empty())
+  Bytes.from_list(List.range(0, n).map(|_| byte)).or(Bytes.empty())
 }
 
 fn text(s: String) -> Bytes {
@@ -106,14 +106,12 @@ const FULL_CASES: List[Case] = [CASE_1, CASE_2, CASE_3, CASE_4, CASE_6, CASE_7]
 
 @test
 fn hmac_sha256_of_rfc_4231() {
-  assert FULL_CASES.map(fn(c) { Lib.hmac_sha256(c.key, c.data).to_hex() })
-    == FULL_CASES.map(fn(c) { c.sha256 })
+  assert FULL_CASES.map(|c| Lib.hmac_sha256(c.key, c.data).to_hex()) == FULL_CASES.map(|c| c.sha256)
 }
 
 @test
 fn hmac_sha512_of_rfc_4231() {
-  assert FULL_CASES.map(fn(c) { Lib.hmac_sha512(c.key, c.data).to_hex() })
-    == FULL_CASES.map(fn(c) { c.sha512 })
+  assert FULL_CASES.map(|c| Lib.hmac_sha512(c.key, c.data).to_hex()) == FULL_CASES.map(|c| c.sha512)
 }
 
 @test

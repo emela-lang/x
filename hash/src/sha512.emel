@@ -12,7 +12,7 @@ import Word
 pub fn hash(message: Bytes) -> Bytes {
   s = blocks(Word.pad(message, 128, 16), 0, INITIAL)
   Word.to_bytes(
-    [s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h].flat_map(fn(x) {
+    [s.a, s.b, s.c, s.d, s.e, s.f, s.g, s.h].flat_map(|x| {
       Word.to_big_endian(x.hi).append(Word.to_big_endian(x.lo))
     }),
   )
@@ -204,7 +204,7 @@ fn small_sigma_1(x: Long) -> Long {
 # The words of `b`, 8 bytes each. Most constants are above 2^63 and cannot be written as Int64
 # literals, so they are written in hexadecimal.
 fn words(b: Bytes) -> List[Long] {
-  List.range(0, b.size() / 8).map(fn(i) { read(b, i * 8) })
+  List.range(0, b.size() / 8).map(|i| read(b, i * 8))
 }
 
 const INITIAL: State = initial(

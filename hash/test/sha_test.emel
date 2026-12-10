@@ -22,7 +22,7 @@ fn hex_of(f: fn(Bytes) -> Bytes, text: String) -> String {
 
 # `n` bytes 0, 1, ..., 250, 0, 1, ...
 fn counting(n: Int) -> Bytes {
-  Bytes.from_list(List.range(0, n).map(fn(i) { i % 251 })).or(Bytes.empty())
+  Bytes.from_list(List.range(0, n).map(|i| i % 251)).or(Bytes.empty())
 }
 
 # `b` repeated `n` times.
@@ -60,7 +60,7 @@ fn sha256_of_a_million_a() {
 
 @test
 fn sha256_around_the_end_of_a_block() {
-  digests = [55, 56, 63, 64, 119, 120, 128].map(fn(n) {
+  digests = [55, 56, 63, 64, 119, 120, 128].map(|n| {
     Lib.sha256(counting(n)).to_hex()
   })
   assert digests
@@ -120,7 +120,7 @@ fn sha512_of_a_million_a() {
 
 @test
 fn sha512_around_the_end_of_a_block() {
-  digests = [111, 112, 119, 120, 128].map(fn(n) { Lib.sha512(counting(n)).to_hex() })
+  digests = [111, 112, 119, 120, 128].map(|n| Lib.sha512(counting(n)).to_hex())
   assert digests
     == [
       String.concat(
@@ -171,7 +171,7 @@ fn sha1_of_a_million_a() {
 
 @test
 fn sha1_around_the_end_of_a_block() {
-  digests = [55, 56, 63, 64, 128].map(fn(n) { Lib.sha1(counting(n)).to_hex() })
+  digests = [55, 56, 63, 64, 128].map(|n| Lib.sha1(counting(n)).to_hex())
   assert digests
     == [
       "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2",

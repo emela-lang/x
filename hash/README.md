@@ -98,7 +98,7 @@ emela test --target wasm
 
 ## 必要な emela
 
-`Std.Bytes` を使うので emela 0.26.0 以降．
+emela 0.29.0 以降．
 
 ## 依存して使う
 

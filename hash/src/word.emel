@@ -74,6 +74,6 @@ pub fn pad(message: Bytes, block_size: Int, length_size: Int) -> Bytes {
   bits = to_big_endian(Int.shift_right_unsigned(size, 29)).append(
     to_big_endian(Int.shift_left(size, 3)),
   )
-  tail = List.flatten([[0x80], List.range(0, zeros + length_size - 8).map(fn(_) { 0 }), bits])
+  tail = List.flatten([[0x80], List.range(0, zeros + length_size - 8).map(|_| 0), bits])
   message.append(to_bytes(tail))
 }
