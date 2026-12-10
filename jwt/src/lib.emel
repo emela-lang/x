@@ -104,13 +104,19 @@ pub fn check(claims: Map[String, Dynamic], expected: Expected) -> () fails Inval
     fail InvalidToken(reason: WrongAudience)
   }
   now = seconds(expected.now)
-  seconds_of(claims, "exp") match {
-    Some(exp) where now < exp -> ()
-    _                         -> fail InvalidToken(reason: Expired)
+  unexpired = seconds_of(claims, "exp") match {
+    Some(exp) -> now < exp
+    None      -> False
   }
-  seconds_of(claims, "nbf") match {
-    Some(nbf) where now < nbf -> fail InvalidToken(reason: NotYetValid)
-    _                         -> ()
+  if !unexpired {
+    fail InvalidToken(reason: Expired)
+  }
+  early = seconds_of(claims, "nbf") match {
+    Some(nbf) -> now < nbf
+    None      -> False
+  }
+  if early {
+    fail InvalidToken(reason: NotYetValid)
   }
 }
 
