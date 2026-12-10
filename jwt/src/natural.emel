@@ -1,0 +1,269 @@
+# Natural numbers of a fixed number of 32-bit limbs, and modular exponentiation by Montgomery
+# multiplication: what RSA signature verification needs, and no more. It is `pub` only so that Rsa
+# in the same Pome can call it; it is not part of the API of this Pome.
+#
+# A number is a List[Int64] of limbs, the lowest first, each in 0 to 2^32 - 1. The product of two
+# limbs, plus two more limbs, is at most 2^64 - 1, so it fits in the 64 bits of an Int64 read as
+# unsigned. `*` and `+` on Int64 wrap around modulo 2^64, so their bits are exact, and the halves
+# are read with `bit_and` and `shift_right_unsigned`.
+#
+# The limbs are a List, not an Array: `Array.set` copies the whole array on the JS target, and each
+# step of Montgomery multiplication reads the limbs in order anyway.
+
+import Std.Bytes.{Bytes}
+
+const BASE: Int64 = 0x100000000
+const MASK: Int64 = 0xFFFFFFFF
+
+## An odd modulus `n` of `size` limbs, with what Montgomery multiplication needs: `inverse` is
+## -n^-1 mod 2^32, and `r2` is R^2 mod n, where R is 2^(32 * size).
+pub opaque type Modulus(n: List[Int64], size: Int, inverse: Int64, r2: List[Int64])
+
+## The number that the big-endian bytes `b` write, in `size` limbs. `b` must fit in them.
+pub fn from_bytes(b: Bytes, size: Int) -> List[Int64] {
+  zeros = List.range(0, 4 * size - b.size()).map(|_| 0)
+  limbs_of(zeros.append(b.to_list()), [])
+}
+
+# Reads 4 bytes at a time from the highest, so the last limb read ends up first.
+fn limbs_of(bytes: List[Int], read: List[Int64]) -> List[Int64] {
+  bytes match {
+    [a, b, c, d, ..rest] -> {
+      limb = Int64.from_int(a) * 0x1000000 + Int64.from_int(b * 0x10000 + c * 0x100 + d)
+      limbs_of(rest, [limb, ..read])
+    }
+    _ -> read
+  }
+}
+
+## The `size` big-endian bytes of `x`. The bytes above them must be 0.
+pub fn to_bytes(x: List[Int64], size: Int) -> Bytes {
+  bytes = x.fold([], |written, limb| {
+    [
+      Int64.to_int(Int64.shift_right_unsigned(limb, 24)),
+      Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(limb, 16), 0xFF)),
+      Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(limb, 8), 0xFF)),
+      Int64.to_int(Int64.bit_and(limb, 0xFF)),
+      ..written,
+    ]
+  })
+  Bytes.from_list(bytes.drop(bytes.length() - size)).or(Bytes.empty())
+}
+
+## The number of bits of `x` up to its highest 1 bit; 0 for 0.
+pub fn bit_length(x: List[Int64]) -> Int {
+  highest_bit(x.reverse(), 32 * x.length())
+}
+
+fn highest_bit(highest_first: List[Int64], bits: Int) -> Int {
+  highest_first match {
+    [] -> 0
+    [limb, ..rest] -> {
+      if limb == 0 { highest_bit(rest, bits - 32) } else { bits - 32 + width(limb, 0) }
+    }
+  }
+}
+
+fn width(limb: Int64, bits: Int) -> Int {
+  if limb == 0 { bits } else { width(Int64.shift_right_unsigned(limb, 1), bits + 1) }
+}
+
+## Whether `a` is less than `b`. They have the same number of limbs.
+pub fn less_than(a: List[Int64], b: List[Int64]) -> Bool {
+  a.reverse() < b.reverse()
+}
+
+## Whether `x` is odd.
+pub fn is_odd(x: List[Int64]) -> Bool {
+  x match {
+    [low, ..] -> Int64.bit_and(low, 1) == 1
+    []        -> False
+  }
+}
+
+## The modulus `n`, which must be odd and have a 1 bit in its highest limb.
+pub fn modulus(n: List[Int64]) -> Modulus {
+  size = n.length()
+  low = n.head().or(1)
+  without_r2 = Modulus(n:, size:, inverse: negated_inverse(low), r2: [])
+  Modulus(r2: r_squared(without_r2), ..without_r2)
+}
+
+# -n^-1 mod 2^32 for an odd `n`. Newton's iteration `x * (2 - n * x)` doubles the number of correct
+# low bits, and `n` itself is the inverse modulo 8 (an odd square is 1 modulo 8), so 4 steps give
+# 48 bits.
+fn negated_inverse(n: Int64) -> Int64 {
+  x = List.range(0, 4).fold(n, |x, _| x * (2 - n * x))
+  Int64.bit_and(0 - x, MASK)
+}
+
+# R^2 mod n. 2^(bits - 1) is less than n, and doubling it modulo n `33 * size - bits + 1` times
+# gives 2^(33 * size) mod n, which is the Montgomery form of 2^size. Squaring that 5 times in
+# Montgomery form gives the Montgomery form of 2^(32 * size) = R, which is R^2 mod n.
+fn r_squared(m: Modulus) -> List[Int64] {
+  bits = bit_length(m.n)
+  start = power_of_two(bits - 1, m.size)
+  doubled = List.range(0, 33 * m.size - bits + 1).fold(start, |x, _| double(m.n, x))
+  List.range(0, 5).fold(doubled, |x, _| multiply(m, x, x))
+}
+
+# 2^k in `size` limbs.
+fn power_of_two(k: Int, size: Int) -> List[Int64] {
+  List.range(0, size).map(|i| {
+    if i == k / 32 { Int64.shift_left(1, k % 32) } else { 0 }
+  })
+}
+
+# 2x mod n, for x less than n.
+fn double(n: List[Int64], x: List[Int64]) -> List[Int64] {
+  shifted = shift_one(x, 0, [])
+  reduce(n, shifted)
+}
+
+# 2x in one more limb than x.
+fn shift_one(x: List[Int64], carry: Int64, written: List[Int64]) -> List[Int64] {
+  x match {
+    [] -> [carry, ..written].reverse()
+    [limb, ..rest] -> {
+      s = Int64.shift_left(limb, 1) + carry
+      shift_one(rest, Int64.shift_right_unsigned(s, 32), [Int64.bit_and(s, MASK), ..written])
+    }
+  }
+}
+
+# `t` (one more limb than n, less than 2n) modulo n, in the limbs of n.
+fn reduce(n: List[Int64], t: List[Int64]) -> List[Int64] {
+  low = t.take(n.length())
+  top = t.drop(n.length()).head().or(0)
+  if top == 0 && less_than(low, n) { low } else { subtract(low, n, 0, []) }
+}
+
+# a - b modulo 2^(32 * limbs). The borrow out of the highest limb is dropped: `reduce` calls this
+# only when the dropped top limb pays for it.
+fn subtract(a: List[Int64], b: List[Int64], borrow: Int64, written: List[Int64]) -> List[Int64] {
+  (a, b) match {
+    ([x, ..xs], [y, ..ys]) -> {
+      d = x - y - borrow
+      if d < 0 {
+        subtract(xs, ys, 1, [d + BASE, ..written])
+      } else {
+        subtract(xs, ys, 0, [d, ..written])
+      }
+    }
+    _ -> written.reverse()
+  }
+}
+
+## a * b * R^-1 mod n (Montgomery multiplication, CIOS). `a` and `b` are less than n.
+pub fn multiply(m: Modulus, a: List[Int64], b: List[Int64]) -> List[Int64] {
+  zeros = List.range(0, m.size + 1).map(|_| 0)
+  reduce(m.n, rows(m, a, b, zeros))
+}
+
+# For each limb b_i, lowest first: t = (t + a * b_i + u * n) / 2^32, with u chosen so that the
+# division is exact. `t` has size + 1 limbs and stays less than 2n.
+fn rows(m: Modulus, a: List[Int64], b: List[Int64], t: List[Int64]) -> List[Int64] {
+  b match {
+    []           -> t
+    [bi, ..rest] -> rows(m, a, rest, shift_out(m, add_product(t, a, bi, 0, [])))
+  }
+}
+
+# t + a * bi, in size + 2 limbs.
+fn add_product(
+  t: List[Int64],
+  a: List[Int64],
+  bi: Int64,
+  carry: Int64,
+  written: List[Int64],
+) -> List[Int64] {
+  (t, a) match {
+    ([tj, ..ts], [aj, ..rest]) -> {
+      p = tj + aj * bi + carry
+      add_product(
+        ts,
+        rest,
+        bi,
+        Int64.shift_right_unsigned(p, 32),
+        [Int64.bit_and(p, MASK), ..written],
+      )
+    }
+    ([top], _) -> {
+      s = top + carry
+      [Int64.shift_right_unsigned(s, 32), Int64.bit_and(s, MASK), ..written].reverse()
+    }
+    _ -> panic("Natural.add_product was given limbs of the wrong lengths")
+  }
+}
+
+# (t + u * n) / 2^32 with u = t_0 * inverse mod 2^32, in size + 1 limbs.
+fn shift_out(m: Modulus, t: List[Int64]) -> List[Int64] {
+  (t, m.n) match {
+    ([t0, ..ts], [n0, ..ns]) -> {
+      u = Int64.bit_and(t0 * m.inverse, MASK)
+      add_multiple(ts, ns, u, Int64.shift_right_unsigned(t0 + u * n0, 32), [])
+    }
+    _ -> panic("Natural.shift_out was given no limbs")
+  }
+}
+
+fn add_multiple(
+  t: List[Int64],
+  n: List[Int64],
+  u: Int64,
+  carry: Int64,
+  written: List[Int64],
+) -> List[Int64] {
+  (t, n) match {
+    ([tj, ..ts], [nj, ..rest]) -> {
+      p = tj + u * nj + carry
+      add_multiple(
+        ts,
+        rest,
+        u,
+        Int64.shift_right_unsigned(p, 32),
+        [Int64.bit_and(p, MASK), ..written],
+      )
+    }
+    ([second, top], []) -> {
+      s = second + carry
+      [top + Int64.shift_right_unsigned(s, 32), Int64.bit_and(s, MASK), ..written].reverse()
+    }
+    _ -> panic("Natural.add_multiple was given limbs of the wrong lengths")
+  }
+}
+
+## base^e mod n, where `base` is less than n and the big-endian bytes `e` are the exponent, which
+## is not 0.
+pub fn power(m: Modulus, base: List[Int64], e: Bytes) -> List[Int64] {
+  x = multiply(m, base, m.r2)
+  bits = e.to_list().flat_map(|byte| List.range(0, 8).map(|i| byte / Int.shift_left(1, 7 - i) % 2))
+  one = power_of_two(0, m.size)
+  without_leading_zeros(bits) match {
+    [] -> one
+    [_, ..rest] -> {
+      raised = rest.fold(x, |acc, bit| {
+        squared = multiply(m, acc, acc)
+        if bit == 1 { multiply(m, squared, x) } else { squared }
+      })
+      multiply(m, raised, one)
+    }
+  }
+}
+
+## The number of limbs of `m`.
+pub fn limb_count(m: Modulus) -> Int {
+  m.size
+}
+
+## The limbs of n.
+pub fn value(m: Modulus) -> List[Int64] {
+  m.n
+}
+
+fn without_leading_zeros(bits: List[Int]) -> List[Int] {
+  bits match {
+    [0, ..rest] -> without_leading_zeros(rest)
+    _           -> bits
+  }
+}

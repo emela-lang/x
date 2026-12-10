@@ -1,0 +1,197 @@
+# Verification of a JSON Web Token (RFC 7519) in the JWS compact serialization, signed with RS256
+# (RSASSA-PKCS1-v1_5 with SHA-256).
+#
+# ```emela
+# import Std.Dynamic.{Dynamic}
+# import Std.Instant.{Instant}
+# import Std.Map.{Map}
+# import Jwt.{Expected, InvalidToken}
+# import Jwt
+# import Jwt.Jwk
+#
+# fn claims(token: String, jwks: String, now: Instant) -> Map[String, Dynamic]
+#   fails InvalidToken | Jwk.JwkError {
+#   expected = Expected(issuer: "https://example.cloudflareaccess.com", audience: "4714c1358e65", now:)
+#   Jwt.verify(token, Jwk.parse_set(jwks), expected)
+# }
+# ```
+#
+# These are pure functions. The current time is passed in `Expected`, and fetching and keeping the
+# JWK Set is left to the caller.
+
+import Std.Bytes.{Bytes}
+import Std.Dynamic.{Dynamic, Text, Items, Fields, Number}
+import Std.Dynamic.Number.{OutOfRange}
+import Std.Dynamic.Number
+import Std.Instant.{Instant}
+import Std.Instant
+import Std.Json.{SyntaxError}
+import Std.Json
+import Std.Map.{Map}
+import Base64.{Base64Error}
+import Base64
+import Jwk.{Key}
+import Rsa
+
+## Why `verify` did not accept a token.
+pub error InvalidToken(reason: Reason)
+
+pub enum Reason {
+  ## The token is not three base64url parts, or its header or claims are not JSON objects of the
+  ## right form.
+  Malformed(String)
+  ## The "alg" of the header is not "RS256", or the header has "crit".
+  UnsupportedAlgorithm(String)
+  ## No key in the set has the "kid" of the header. `None` if the header has no "kid" and the set
+  ## does not have exactly one key.
+  UnknownKey(Option[String])
+  ## The signature does not verify with the key.
+  BadSignature
+  ## "exp" is not later than the current time, or is missing.
+  Expired
+  ## "nbf" is later than the current time.
+  NotYetValid
+  ## "iss" is not the expected issuer.
+  WrongIssuer
+  ## "aud" does not have the expected audience.
+  WrongAudience
+}
+  derive Eq, Show
+
+## What the claims must say. `now` is the current time.
+pub type Expected(issuer: String, audience: String, now: Instant)
+
+## The claims of `token`, after checking, in this order, that it is three base64url parts, that the
+## header has "alg": "RS256" and no "crit", that the key with the "kid" of the header is in `keys`,
+## that the signature verifies with it, and that the claims have the expected "iss" and "aud",
+## an "exp" later than `expected.now`, and an "nbf", if there is one, not later than it.
+##
+## "exp" is required. "aud" may be a string or an array of strings. "exp" and "nbf" must be whole
+## seconds. There is no leeway for the difference between clocks.
+pub fn verify(token: String, keys: List[Key], expected: Expected) -> Map[String, Dynamic]
+  fails InvalidToken {
+  (header, payload, signature) = token.split(".") match {
+    [h, p, s] -> (h, p, s)
+    _         -> fail malformed("a token is three parts separated by `.`")
+  }
+  fields = object(decode(header, "header"), "header")
+  algorithm(fields)
+  key = key_of(fields, keys)
+  if !Rsa.verify_sha256(
+    key.public_key,
+    Bytes.encode_utf8("#{header}.#{payload}"),
+    part(signature, "signature"),
+  ) {
+    fail InvalidToken(reason: BadSignature)
+  }
+  claims = object(decode(payload, "claims"), "claims")
+  check(claims, expected)
+  claims
+}
+
+## Only the checks on the claims that `verify` makes, for claims whose signature is already
+## verified.
+pub fn check(claims: Map[String, Dynamic], expected: Expected) -> () fails InvalidToken {
+  if claims.get("iss") != Some(Text(expected.issuer)) {
+    fail InvalidToken(reason: WrongIssuer)
+  }
+  audience = claims.get("aud") match {
+    Some(Text(aud))   -> aud == expected.audience
+    Some(Items(auds)) -> auds.any(|aud| aud == Text(expected.audience))
+    _                 -> False
+  }
+  if !audience {
+    fail InvalidToken(reason: WrongAudience)
+  }
+  now = seconds(expected.now)
+  seconds_of(claims, "exp") match {
+    Some(exp) where now < exp -> ()
+    _                         -> fail InvalidToken(reason: Expired)
+  }
+  seconds_of(claims, "nbf") match {
+    Some(nbf) where now < nbf -> fail InvalidToken(reason: NotYetValid)
+    _                         -> ()
+  }
+}
+
+fn malformed(message: String) -> InvalidToken {
+  InvalidToken(reason: Malformed(message))
+}
+
+# JWS forbids the padding of base64 (RFC 7515 section 2), and a token with it is not the text that
+# was signed.
+fn part(text: String, what: String) -> Bytes fails InvalidToken {
+  if text.contains("=") {
+    fail malformed("the #{what} has `=`")
+  }
+  Base64.decode_url(text) escape {
+    Base64Error(message:, offset:) -> fail malformed(
+      "the #{what} is not base64url at #{offset}: #{message}",
+    )
+  }
+}
+
+fn decode(text: String, what: String) -> Dynamic fails InvalidToken {
+  json = Bytes.decode_utf8(part(text, what)) match {
+    Some(s) -> s
+    None    -> fail malformed("the #{what} is not UTF-8")
+  }
+  Json.parse(json) escape {
+    SyntaxError(message:, offset:) -> fail malformed(
+      "the #{what} is not JSON at #{offset}: #{message}",
+    )
+  }
+}
+
+fn object(value: Dynamic, what: String) -> Map[String, Dynamic] fails InvalidToken {
+  value match {
+    Fields(fields) -> fields
+    _              -> fail malformed("the #{what} is not an object")
+  }
+}
+
+# RS256 only. An attacker who can choose the algorithm could make an HMAC with the public key, or
+# send "none", so the header is not trusted to pick it. "crit" names extensions that must be
+# understood (RFC 7515 section 4.1.11); none are.
+fn algorithm(header: Map[String, Dynamic]) -> () fails InvalidToken {
+  header.get("alg") match {
+    Some(Text("RS256")) -> ()
+    Some(Text(alg))     -> fail InvalidToken(reason: UnsupportedAlgorithm(alg))
+    _                   -> fail malformed("the header has no \"alg\" string")
+  }
+  if header.contains("crit") {
+    fail InvalidToken(reason: UnsupportedAlgorithm("crit"))
+  }
+}
+
+fn key_of(header: Map[String, Dynamic], keys: List[Key]) -> Key fails InvalidToken {
+  header.get("kid") match {
+    Some(Text(kid)) -> Jwk.find(keys, kid) match {
+      Some(key) -> key
+      None      -> fail InvalidToken(reason: UnknownKey(Some(kid)))
+    }
+    Some(_) -> fail malformed("\"kid\" is not a string")
+    None -> keys match {
+      [key] -> key
+      _     -> fail InvalidToken(reason: UnknownKey(None))
+    }
+  }
+}
+
+# Whole seconds since the Unix epoch, rounded down.
+fn seconds(t: Instant) -> Int64 {
+  ms = Instant.to_unix_milliseconds(t)
+  if ms < 0 && ms % 1000 != 0 { ms / 1000 - 1 } else { ms / 1000 }
+}
+
+fn seconds_of(claims: Map[String, Dynamic], name: String) -> Option[Int64] fails InvalidToken {
+  claims.get(name) match {
+    Some(Number(n)) -> {
+      Some(Number.to_int64(n)) escape {
+        OutOfRange(_) -> fail malformed("\"#{name}\" is not a whole number of seconds")
+      }
+    }
+    Some(_) -> fail malformed("\"#{name}\" is not a number")
+    None    -> None
+  }
+}

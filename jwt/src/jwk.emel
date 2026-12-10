@@ -1,0 +1,113 @@
+# RSA public keys from a JSON Web Key (RFC 7517) and a JWK Set.
+#
+# ```emela
+# import Jwt.Jwk
+#
+# fn key_of(jwks: String, kid: String) -> Option[Jwk.Key] fails Jwk.JwkError {
+#   Jwk.parse_set(jwks) |> Jwk.find(kid)
+# }
+# ```
+#
+# Only the public part of an RSA key is read ("kty", "n", "e", and "kid", "use" and "alg" if they
+# are there). Private members such as "d" are ignored.
+
+import Std.Bytes.{Bytes}
+import Std.Dynamic.{Dynamic, Text, Items, Fields}
+import Std.Json.{SyntaxError}
+import Std.Json
+import Std.Map.{Map}
+import Base64.{Base64Error}
+import Base64
+import Rsa.{PublicKey, KeyError}
+import Rsa
+
+## Why a JWK or a JWK Set was not read.
+pub error JwkError(message: String)
+
+## An RSA public key, and its "kid" if the JWK has one.
+pub type Key(id: Option[String], public_key: PublicKey)
+
+## The key of the JWK `text`.
+pub fn parse(text: String) -> Key fails JwkError {
+  from_dynamic(json(text))
+}
+
+## The key of a JWK that is already read as JSON. It must be an object with "kty": "RSA" and the
+## members "n" and "e" in base64url.
+pub fn from_dynamic(jwk: Dynamic) -> Key fails JwkError {
+  fields = object(jwk, "a JWK")
+  kty = string(fields, "kty")
+  if kty != Some("RSA") {
+    fail JwkError(message: "\"kty\" is #{inspect(kty)}, not \"RSA\"")
+  }
+  n = bytes(fields, "n")
+  e = bytes(fields, "e")
+  public_key = Rsa.public_key(n, e) escape {
+    KeyError(message:) -> fail JwkError(message:)
+  }
+  Key(id: string(fields, "kid"), public_key:)
+}
+
+## The keys of the JWK Set `text` (`{"keys": [...]}`) that can verify an RS256 signature. A JWK
+## whose "kty" is not "RSA", whose "use" is not "sig", or whose "alg" is not "RS256" is left out.
+## A JWK that is not left out but cannot be read fails the whole set, so that a broken key is not
+## dropped without notice.
+pub fn parse_set(text: String) -> List[Key] fails JwkError {
+  fields = object(json(text), "a JWK Set")
+  fields.get("keys") match {
+    Some(Items(jwks)) -> jwks.filter(is_for_rs256).map(from_dynamic)
+    Some(_)           -> fail JwkError(message: "\"keys\" is not an array")
+    None              -> fail JwkError(message: "a JWK Set has no \"keys\"")
+  }
+}
+
+## The first key in `keys` whose "kid" is `id`.
+pub fn find(keys: List[Key], id: String) -> Option[Key] {
+  keys.find(|key| key.id == Some(id))
+}
+
+fn is_for_rs256(jwk: Dynamic) -> Bool {
+  jwk match {
+    Fields(fields) -> {
+      member = |name| fields.get(name)
+      member("kty") == Some(Text("RSA"))
+        && (member("use") == None || member("use") == Some(Text("sig")))
+        && (member("alg") == None || member("alg") == Some(Text("RS256")))
+    }
+    _ -> True
+  }
+}
+
+fn json(text: String) -> Dynamic fails JwkError {
+  Json.parse(text) escape {
+    SyntaxError(message:, offset:) -> fail JwkError(message: "not JSON at #{offset}: #{message}")
+  }
+}
+
+fn object(value: Dynamic, what: String) -> Map[String, Dynamic] fails JwkError {
+  value match {
+    Fields(fields) -> fields
+    _              -> fail JwkError(message: "#{what} is not an object")
+  }
+}
+
+fn string(fields: Map[String, Dynamic], name: String) -> Option[String] fails JwkError {
+  fields.get(name) match {
+    Some(Text(s)) -> Some(s)
+    Some(_)       -> fail JwkError(message: "\"#{name}\" is not a string")
+    None          -> None
+  }
+}
+
+fn bytes(fields: Map[String, Dynamic], name: String) -> Bytes fails JwkError {
+  string(fields, name) match {
+    Some(s) -> {
+      Base64.decode_url(s) escape {
+        Base64Error(message:, offset:) -> {
+          fail JwkError(message: "\"#{name}\" is not base64url at #{offset}: #{message}")
+        }
+      }
+    }
+    None -> fail JwkError(message: "the JWK has no \"#{name}\"")
+  }
+}

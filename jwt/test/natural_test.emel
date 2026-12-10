@@ -1,0 +1,74 @@
+# The expected values were computed with Python's `pow(base, e, n)`.
+
+import Std.Bytes.{Bytes}
+import Natural
+
+# base^e mod n, all in hexadecimal with an even number of digits.
+fn power(n: String, base: String, e: String) -> String {
+  modulus_bytes = Bytes.hex(n)
+  size = (modulus_bytes.size() + 3) / 4
+  m = Natural.modulus(Natural.from_bytes(modulus_bytes, size))
+  Natural.power(m, Natural.from_bytes(Bytes.hex(base), size), Bytes.hex(e))
+    |> Natural.to_bytes(modulus_bytes.size())
+    |> Bytes.to_hex()
+}
+
+@test
+fn bytes_are_read_and_written_back() {
+  b = Bytes.hex("0102030405060708090a")
+  assert Natural.to_bytes(Natural.from_bytes(b, 3), 10) == b
+  assert Natural.from_bytes(b, 3) == [0x0708090a, 0x03040506, 0x0102]
+}
+
+@test
+fn bit_length_counts_up_to_the_highest_1_bit() {
+  assert Natural.bit_length([0, 0]) == 0
+  assert Natural.bit_length([1, 0]) == 1
+  assert Natural.bit_length([0xFFFFFFFF, 0x1]) == 33
+  assert Natural.bit_length([0, 0x80000000]) == 64
+}
+
+@test
+fn power_of_one_limb() {
+  assert power("3b9aca07", "075bcd15", "010001") == "2169d366"
+}
+
+@test
+fn power_of_several_limbs() {
+  assert power("0fedcba9876543210fedcba987654321", "0123456789abcdef0123", "010001")
+    == "0c336b3e4dd9e036a0e1e9bfd2e03989"
+}
+
+@test
+fn power_when_the_top_limb_is_small() {
+  assert power(
+    "8000000000000000000000000000000000000001",
+    "7fffffffffffffffffffffffffffffffffffffff",
+    "03",
+  )
+    == "7ffffffffffffffffffffffffffffffffffffff9"
+}
+
+@test
+fn power_with_an_exponent_of_one_gives_the_base() {
+  assert power("3b9aca07", "075bcd15", "0001") == "075bcd15"
+}
+
+# The modulus and the signature of RFC 7515 appendix A.2. s^65537 mod n is the padded DigestInfo.
+const RFC_N: String = "a1f8160ae2e3c9b465ce8d2d656263362b927dbe29e1f02477fc1625cc90a136e38bd93497c5b6ea63dd7711e67c7429f956b0fb8a8f089adc4b69893cc1333f53edd019b87784252fec914fe4857769594bea4280d32c0f55bf62944f130396bc6e9bdf6ebdd2bda3678eeca0c668f701b38dbffb38c8342ce2fe6d27fade4a5a4874979dd4b9cf9adec4c75b05852c2c0f5ef8a5c1750392f944e8ed64c110c6b647609aa4783aeb9c6c9ad755313050638b83665c6f6f7a82a396702a1f641b82d3ebf2392219491fb686872c5716f50af8358d9a8b9d17c340728f7f87d89a18d8fcab67ad84590c2ecf759339363c07034d6f606f9e21e05456cae5e9a1"
+
+const RFC_S: String = "702e218943e88fd11eb5d82dbf7845f34106ae1b81fff7731116add1717d83656d420afd3c96eedd73a2663e5166687b000b87226e0187ed1073f945e582adfcef16d85a798ee8c66ddb3db8975b17d09402beedd5d9d97007108db28160d5f8040ca7445762b81fbe7ff9d92e0ae76f24f25b33bbe6f44ae61eb1040acb20044d3ef9128ed40130795bd4bd3b41eecad066ab651981fde48df77f372dc38b9fafdd3befb18b5da3cc3c2eb02f9e3a41d612caad15911273a05f23b9e838faaf849d698429ef5a1e88798236c3d40e604522a544c8f27a7a2db80663d16cf7caea56de405cb2215a45b2c25566b55ac1a748a070dfc8a32a469543d019eefb47"
+
+@test
+fn power_of_2048_bits() {
+  ff = List.range(0, 202).map(|_| "ff") |> String.concat()
+  digest_info = "3031300d060960864801650304020105000420"
+  hash = "c88a34847b4ffb12a9326e540f144b3dcc4d5515f18701e7d6e0ee7866c9c705"
+  assert power(RFC_N, RFC_S, "010001") == "0001#{ff}00#{digest_info}#{hash}"
+}
+
+@test
+fn power_of_2048_bits_with_a_small_exponent() {
+  assert power(RFC_N, RFC_S, "03")
+    == "1475f10454fed587b12b8fb9bc7af6a993e39d1f6fb6927a944410265fd68d1792adafe0f79d846e8f4eb347cd0c77cbe4139e0c55ccfe742829ed69b2318a7e68d22a7fccc5c6af7487863c57c7d1f859a3d57a7b76771837ef1d3be67ed299cda80bf02f27ebf61ef998740e3f13bdefb321ecdb86ea1fc9ccf5b51ea914fc2ecb543ad1519d5ff074375ee31655f8a532646c81196b4a328f6a9368b920f0efe2b3a36c380e316a1d9ba145c2ae1666b5a38e1716cfde7e616f68c864d13850e8255ca6d21af29e3607693cee6ec2ac603364d782ee58de735e5e69664fb9b95343a0d651c6482bac5f6f9b070799c18da943dacd74c5be86247905da770f"
+}
