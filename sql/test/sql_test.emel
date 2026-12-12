@@ -249,3 +249,18 @@ fn a_blob_is_passed_and_read_as_binary() {
   assert files == [FileRow(name: "logo.png", data: b)]
   assert after.sent == [Ran(Statement(text: "select ? as data", params: [Binary(b)]))]
 }
+
+@test
+fn rows_and_row_take_a_statement() {
+  statement = Statement(text: "select id, title from todos", params: [])
+  ((all, one), after) = State.run(answering([row(1, "a"), row(2, "b")]), || {
+    with TestSql {
+      all: List[TodoRow] = statement |> Lib.rows
+      one: Option[TodoRow] = statement |> Lib.row
+      (all, one)
+    }
+  })
+  assert all == [TodoRow(id: 1, title: "a"), TodoRow(id: 2, title: "b")]
+  assert one == Some(TodoRow(id: 1, title: "a"))
+  assert after.sent == [Ran(statement), Ran(statement)]
+}

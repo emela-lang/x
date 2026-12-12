@@ -183,3 +183,14 @@ fn a_blob_written_in_sql_comes_back_as_binary() {
   }
   assert rows == [Dynamic.object([("data", Binary(Bytes.hex("00ff"))), ("kind", Text("blob"))])]
 }
+
+@test
+fn a_column_is_named_by_its_alias_or_as_the_table_declares_it() {
+  rows = with BunSqlite(path: ":memory:") {
+    Sql.execute("create table due (id integer primary key, dueAt text)", [])
+    Sql.execute("insert into due (dueAt) values ('x')", [])
+    sql <- Sql
+    sql.query(Statement(text: "select dueat, dueat as DueAT from due", params: []))
+  }
+  assert rows == [Dynamic.object([("dueAt", Text("x")), ("DueAT", Text("x"))])]
+}

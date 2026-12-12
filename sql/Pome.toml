@@ -1,4 +1,4 @@
 [pome]
 name = "github.com/emela-lang/x/sql"
-version = "0.4.1"
+version = "0.5.0"
 emela = "0.29.0"
