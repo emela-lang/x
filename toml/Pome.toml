@@ -2,6 +2,7 @@
 name = "github.com/emela-lang/x/toml"
 version = "0.2.1"
 emela = "0.29.0"
+license = "Apache-2.0"
 
 [dependencies]
 "github.com/emela-lang/x/base64" = "v0.1.3"
