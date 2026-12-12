@@ -33,6 +33,11 @@
 # - A date, a time or a UUID is Text, for Decode to read
 # - Binary data (BLOB) is Binary, and a Binary parameter is passed as binary data
 #
+# A column named with `as` has its alias as its name, spelled as the statement writes it. A column
+# without an alias has the name the database gives it, which differs between databases: SQLite
+# (and D1) names a column of a table as the table declares it, whatever the statement writes, and
+# an expression by its text. Give an alias to every column whose name a type reads.
+#
 # What a handler does beyond this is in its documentation.
 
 import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Items, Fields}
@@ -68,16 +73,28 @@ pub effect Transaction {
 pub fn all[A: Decode](text: String, params: List[Dynamic]) -> List[A]
   fails SqlError | DecodeErrors
   uses { Sql } {
-  sql <- Sql
-  sql.query(Statement(text:, params:)).map(Decode.from_dynamic_all)
+  rows(Statement(text:, params:))
 }
 
 ## The first row of `text` read as A, or `None` if it gives no rows.
 pub fn first[A: Decode](text: String, params: List[Dynamic]) -> Option[A]
   fails SqlError | DecodeErrors
   uses { Sql } {
+  row(Statement(text:, params:))
+}
+
+## The rows of `statement` read as A: `statement |> Sql.rows`.
+pub fn rows[A: Decode](statement: Statement) -> List[A] fails SqlError | DecodeErrors uses { Sql } {
   sql <- Sql
-  sql.query(Statement(text:, params:)).head().map(Decode.from_dynamic_all)
+  sql.query(statement).map(Decode.from_dynamic_all)
+}
+
+## The first row of `statement` read as A, or `None` if it gives no rows.
+pub fn row[A: Decode](statement: Statement) -> Option[A]
+  fails SqlError | DecodeErrors
+  uses { Sql } {
+  sql <- Sql
+  sql.query(statement).head().map(Decode.from_dynamic_all)
 }
 
 ## Runs `text`, and gives the number of rows it changed.
