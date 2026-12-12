@@ -2,6 +2,7 @@
 name = "github.com/emela-lang/x/json"
 version = "0.3.2"
 emela = "0.27.0"
+license = "Apache-2.0"
 
 [dependencies]
 "github.com/emela-lang/x/dynamic" = "v0.5.1"
