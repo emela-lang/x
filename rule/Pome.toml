@@ -2,3 +2,4 @@
 name = "github.com/emela-lang/x/rule"
 version = "0.1.1"
 emela = "0.29.0"
+license = "Apache-2.0"
