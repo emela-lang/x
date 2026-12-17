@@ -1,0 +1,67 @@
+# Lists with at least one element. The shape holds the invariant: a head and a possibly empty
+# tail, so no value of the type is empty and `head`, `last` and `reduce` need no Option. The only
+# place that can find no element is `from_list`, which returns an Option. Values are immutable.
+#
+# ```emela
+# import NonEmptyList.{NonEmptyList}
+#
+# xs = NonEmptyList(1, [2, 3])
+# xs.head     # 1
+# xs.last()   # 3
+# NonEmptyList.from_list([]) # None
+# ```
+#
+# The constructor is public: the shape is the invariant, so there is nothing to hide, and callers
+# can take a value apart with a pattern (`NonEmptyList(head:, tail:) = xs`). A function cannot be
+# named after a field of the type (E3109), so the head is the field `head`, not a function.
+
+## A list with at least one element: `head` followed by `tail`.
+pub type NonEmptyList[A](head: A, tail: List[A])
+  derive Eq, Ord, Show
+
+## `None` if `xs` is empty.
+pub fn from_list[A](xs: List[A]) -> Option[NonEmptyList[A]] {
+  xs match {
+    []             -> None
+    [head, ..tail] -> Some(NonEmptyList(head:, tail:))
+  }
+}
+
+## The elements, from the head.
+pub fn to_list[A](xs: NonEmptyList[A]) -> List[A] {
+  [xs.head, ..xs.tail]
+}
+
+## The list with only `x`.
+pub fn singleton[A](x: A) -> NonEmptyList[A] {
+  NonEmptyList(x, [])
+}
+
+## The number of elements. At least 1.
+pub fn length[A](xs: NonEmptyList[A]) -> Int {
+  1 + xs.tail.length()
+}
+
+## The last element. Never absent.
+pub fn last[A](xs: NonEmptyList[A]) -> A {
+  xs.tail.last() match {
+    Some(x) -> x
+    None    -> xs.head
+  }
+}
+
+## Applies `f` to each element, from the head.
+pub fn map[A, B](xs: NonEmptyList[A], f: fn(A) -> B) -> NonEmptyList[B] {
+  head = f(xs.head)
+  NonEmptyList(head, xs.tail.map(f))
+}
+
+## The elements of `xs` followed by those of `ys`.
+pub fn append[A](xs: NonEmptyList[A], ys: NonEmptyList[A]) -> NonEmptyList[A] {
+  NonEmptyList(xs.head, xs.tail.append(ys.to_list()))
+}
+
+## Folds from the head, starting from the head: `f(f(x0, x1), x2)`.
+pub fn reduce[A](xs: NonEmptyList[A], f: fn(A, A) -> A) -> A {
+  xs.tail.fold(from: xs.head, f:)
+}
