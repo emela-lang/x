@@ -1,0 +1,61 @@
+import Lib.{NonEmptyList}
+
+@test
+fn from_list_of_empty_is_none() {
+  empty: List[Int] = []
+  assert Lib.from_list(empty) == None
+}
+
+@test
+fn from_list_and_to_list_round_trip() {
+  assert Lib.from_list([1, 2, 3]) == Some(NonEmptyList(1, [2, 3]))
+  assert NonEmptyList(1, [2, 3]).to_list() == [1, 2, 3]
+}
+
+@test
+fn head_and_last_need_no_option() {
+  xs = NonEmptyList(1, [2, 3])
+  assert xs.head == 1
+  assert xs.last() == 3
+  assert Lib.singleton(7).last() == 7
+}
+
+@test
+fn a_binding_can_take_it_apart() {
+  NonEmptyList(head:, tail:) = NonEmptyList("a", ["b"])
+  assert head == "a"
+  assert tail == ["b"]
+}
+
+@test
+fn length_counts_the_head() {
+  assert Lib.singleton("a").length() == 1
+  assert NonEmptyList(1, [2, 3]).length() == 3
+}
+
+@test
+fn map_keeps_the_order() {
+  assert NonEmptyList(1, [2, 3]).map(|x| x * 10) == NonEmptyList(10, [20, 30])
+}
+
+@test
+fn append_joins_in_order() {
+  assert NonEmptyList(1, [2]).append(NonEmptyList(3, [4])) == NonEmptyList(1, [2, 3, 4])
+}
+
+@test
+fn reduce_starts_from_the_head() {
+  assert NonEmptyList(1, [2, 3]).reduce(|a, b| a - b) == -4
+  assert Lib.singleton(5).reduce(|a, b| a + b) == 5
+}
+
+@test
+fn order_is_the_order_of_lists() {
+  assert NonEmptyList(1, [2]) < NonEmptyList(1, [2, 0])
+  assert NonEmptyList(1, [9]) < NonEmptyList(2, [])
+}
+
+@test
+fn show_is_the_constructor_form() {
+  assert "#{NonEmptyList(1, [2, 3])}" == "NonEmptyList(head: 1, tail: [2, 3])"
+}
