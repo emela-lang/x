@@ -63,7 +63,7 @@ fn scalar(value: Dynamic) -> String {
 # `s` plain when that reads back as the same string, and in double quotes otherwise. A key is
 # never typed, so `resolve` is only asked for a value.
 fn text(s: String, typed: Bool) -> String {
-  chars = s.chars()
+  chars = s.code_points().filter_map(String.from_code_point)
   safe = chars match {
     [first, ..] -> is_safe_start(first) && chars.all(is_safe)
     []          -> False
@@ -81,7 +81,7 @@ fn is_safe_start(c: String) -> Bool {
 
 # Characters a plain scalar can hold anywhere, in block and flow context.
 fn is_safe(c: String) -> Bool {
-  is_word(c) || "./-+=~@ ()".chars().any(|s| s == c)
+  is_word(c) || "./-+=~@ ()".code_points().filter_map(String.from_code_point).any(|s| s == c)
 }
 
 fn is_word(c: String) -> Bool {
@@ -96,7 +96,7 @@ fn is_word(c: String) -> Bool {
 }
 
 fn quote(s: String) -> String {
-  "\"#{s.chars().map(escaped).join("")}\""
+  "\"#{s.code_points().filter_map(String.from_code_point).map(escaped).join("")}\""
 }
 
 fn escaped(c: String) -> String {
@@ -118,7 +118,7 @@ fn escaped(c: String) -> String {
 }
 
 fn hex4(p: Int) -> String {
-  digits = "0123456789abcdef".chars()
+  digits = "0123456789abcdef".code_points().filter_map(String.from_code_point)
   [p / 4096, p / 256 % 16, p / 16 % 16, p % 16].map(|d| digits.get(d).or("0")).join("")
 }
 
