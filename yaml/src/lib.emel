@@ -265,11 +265,11 @@ fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
 }
 
 fn is_indicator(c: String) -> Bool {
-  "-?:,[]{}#&*!|>'\"%@`".chars().any(|i| i == c)
+  "-?:,[]{}#&*!|>'\"%@`".code_points().filter_map(String.from_code_point).any(|i| i == c)
 }
 
 fn is_flow_indicator(c: String) -> Bool {
-  ",[]{}".chars().any(|i| i == c)
+  ",[]{}".code_points().filter_map(String.from_code_point).any(|i| i == c)
 }
 
 # A plain scalar on one line. It ends before `: `, ` #` and the line end, and in flow context

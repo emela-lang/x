@@ -15,13 +15,13 @@ pub fn resolve(s: String) -> Option[Dynamic] {
   } else if is_special(s) {
     None
   } else {
-    Some(number(s.chars()).map(|n| Number(n)).or(Text(s)))
+    Some(number(s.code_points().filter_map(String.from_code_point)).map(|n| Number(n)).or(Text(s)))
   }
 }
 
 # `.inf`, `-.inf` and `.nan` in their three spellings.
 fn is_special(s: String) -> Bool {
-  body = s.chars() match {
+  body = s.code_points().filter_map(String.from_code_point) match {
     [sign, ..rest] if sign == "-" || sign == "+" -> rest.join("")
     _                                            -> s
   }
