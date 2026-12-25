@@ -1,0 +1,67 @@
+import Lib
+import Lib.{PI}
+import Numeric.{Num, Real}
+
+fn sum_of_squares[T: Num](x: T, y: T) -> T {
+  x.mul(x).add(y.mul(y))
+}
+
+fn norm[T: Real](x: T, y: T) -> T {
+  Real.sqrt(sum_of_squares(x, y))
+}
+
+@test
+fn a_function_over_num_takes_every_number() {
+  assert sum_of_squares(3, 4) == 25
+  a: Int64 = 3
+  b: Int64 = 25
+  assert sum_of_squares(a, 4) == b
+  assert sum_of_squares(1.5, 2.0) == 6.25
+}
+
+@test
+fn a_function_over_real_takes_a_float() {
+  assert norm(3.0, 4.0) == 5.0
+}
+
+@test
+fn real_gives_the_functions_of_lib() {
+  assert Real.sin(0.7) == Lib.sin(0.7)
+  assert Real.atan2(1.0, -2.0) == Lib.atan2(1.0, -2.0)
+  pi: Float = Real.pi()
+  assert pi == PI
+}
+
+@test
+fn every_type_has_its_own_num() {
+  zero: Int = Num.zero()
+  one: Int = Num.one()
+  assert (zero, one) == (0, 1)
+  assert one.sub(3) == -2
+  zero64: Int64 = Num.zero()
+  one64: Int64 = Num.one()
+  three64: Int64 = 3
+  minus_two64: Int64 = -2
+  assert one64.sub(three64) == minus_two64
+  assert zero64.add(one64) == one64
+  assert one64.mul(three64) == three64
+  zero_float: Float = Num.zero()
+  one_float: Float = Num.one()
+  assert (zero_float, one_float) == (0.0, 1.0)
+  assert one_float.sub(3.0) == -2.0
+}
+
+@test
+fn real_gives_the_rest_of_the_functions_of_lib() {
+  a: Float = Real.from_int(3)
+  b: Float = Real.from_float(0.25)
+  assert (a, b) == (3.0, 0.25)
+  assert a.neg() == -3.0
+  assert a.div(b) == 12.0
+  assert b.less_than(a) && !a.less_than(b) && !a.less_than(a)
+  assert Real.cos(b) == Lib.cos(b)
+  assert Real.tan(b) == Lib.tan(b)
+  assert Real.asin(b) == Lib.asin(b)
+  assert Real.acos(b) == Lib.acos(b)
+  assert Real.atan(b) == Lib.atan(b)
+}

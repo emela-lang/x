@@ -1,0 +1,104 @@
+# The traits that the numeric types share, for functions that work for every type of number. The
+# operators do not go through them.
+#
+# ```emela
+# import Math.Numeric.{Num, Real}
+#
+# fn norm[T: Real](x: T, y: T) -> T {
+#   Real.sqrt(x.mul(x).add(y.mul(y)))
+# }
+# ```
+#
+# A function that takes no `self`, such as `sqrt`, is called as `Real.sqrt(x)`.
+
+import Lib
+import Lib.{PI}
+
+## A number that can be added, subtracted and multiplied.
+pub trait Num {
+  ## The identity of `add`: `0`.
+  fn zero() -> Self
+  ## The identity of `mul`: `1`.
+  fn one() -> Self
+  ## `self + other`.
+  fn add(self, other: Self) -> Self
+  ## `self - other`.
+  fn sub(self, other: Self) -> Self
+  ## `self * other`.
+  fn mul(self, other: Self) -> Self
+}
+
+## A number that also has negation, division, an order, the square root and the trigonometric
+## functions. An integer type does not satisfy it: convert an `Int` with `Real.from_int` first.
+pub trait Real: Num {
+  ## The value of the type nearest to `n`.
+  fn from_int(n: Int) -> Self
+  ## The value of the type nearest to `x`.
+  fn from_float(x: Float) -> Self
+  ## `-self`.
+  fn neg(self) -> Self
+  ## `self / other`.
+  fn div(self, other: Self) -> Self
+  ## Whether `self` is less than `other`. `False` when either value is not a number. All other
+  ## values are in one order: if neither of two is less than the other, they are equal.
+  fn less_than(self, other: Self) -> Bool
+  ## The square root.
+  fn sqrt(x: Self) -> Self
+  ## The sine of `x` radians.
+  fn sin(x: Self) -> Self
+  ## The cosine of `x` radians.
+  fn cos(x: Self) -> Self
+  ## The tangent of `x` radians.
+  fn tan(x: Self) -> Self
+  ## The arcsine, in radians from `-pi() / 2` to `pi() / 2`.
+  fn asin(x: Self) -> Self
+  ## The arccosine, in radians from 0 to `pi()`.
+  fn acos(x: Self) -> Self
+  ## The arctangent, in radians from `-pi() / 2` to `pi() / 2`.
+  fn atan(x: Self) -> Self
+  ## The angle of the point `(x, y)`, in radians from `-pi()` to `pi()`.
+  fn atan2(y: Self, x: Self) -> Self
+  ## The value of the type nearest to `π`.
+  fn pi() -> Self
+}
+
+impl Int: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Int64: Num {
+  fn zero() { 0 }
+  fn one() { 1 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Float: Num {
+  fn zero() { 0.0 }
+  fn one() { 1.0 }
+  fn add(self, other) { self + other }
+  fn sub(self, other) { self - other }
+  fn mul(self, other) { self * other }
+}
+
+impl Float: Real {
+  fn from_int(n) { Float.from_int(n) }
+  fn from_float(x) { x }
+  fn neg(self) { -self }
+  fn div(self, other) { self / other }
+  fn less_than(self, other) { self < other }
+  fn sqrt(x) { Lib.sqrt(x) }
+  fn sin(x) { Lib.sin(x) }
+  fn cos(x) { Lib.cos(x) }
+  fn tan(x) { Lib.tan(x) }
+  fn asin(x) { Lib.asin(x) }
+  fn acos(x) { Lib.acos(x) }
+  fn atan(x) { Lib.atan(x) }
+  fn atan2(y, x) { Lib.atan2(y, x) }
+  fn pi() { PI }
+}

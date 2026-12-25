@@ -1,0 +1,298 @@
+# The expected values are the exact ones rounded to the nearest Float. They were computed with 1300
+# bits by mpmath 1.3.0.
+
+import Lib.{PI}
+import Lib
+
+const SQRT_VALUES: List[(Float, Float)] = [
+  (2.0, 1.4142135623730951),
+  (3.0, 1.7320508075688772),
+  (1.0000000000000002, 1.0),
+  (1.0000000000000004, 1.0000000000000002),
+  (3.9999999999999996, 1.9999999999999998),
+  (3.999999999999999, 1.9999999999999998),
+  (0.9999999999999999, 0.9999999999999999),
+  (0.1, 0.31622776601683794),
+  (10000000000.0, 100000.0),
+  (1.7976931348623157e308, 1.3407807929942596e154),
+  (2.2250738585072014e-308, 1.4916681462400413e-154),
+  (5.0e-324, 2.2227587494850775e-162),
+  (1.0e-310, 9.999999999999986e-156),
+  (1.4142135623730951, 1.189207115002721),
+  (2.0000000000000004, 1.4142135623730951),
+  (1.9999999999999998, 1.414213562373095),
+]
+
+const SIN_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.5, 0.479425538604203),
+  (0.7853981633974483, 0.7071067811865475),
+  (1.0, 0.8414709848078965),
+  (3.141592653589793, 1.2246467991473532e-16),
+  (-2.5, -0.5984721441039565),
+  (100.0, -0.5063656411097588),
+  (1647099.0, -0.3232532403530771),
+  (1647100.0, 0.6216400379214212),
+  (10000000000.0, -0.4875060250875107),
+  (5.319372648326541e255, 1.0),
+  (1.7976931348623157e308, 0.004961954789184062),
+]
+
+const COS_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0),
+  (0.5, 0.8775825618903728),
+  (0.7853981633974483, 0.7071067811865476),
+  (1.0, 0.5403023058681398),
+  (3.141592653589793, -1.0),
+  (-2.5, -0.8011436155469337),
+  (100.0, 0.8623188722876839),
+  (1647099.0, 0.9463124973290988),
+  (1647100.0, 0.7833030468809974),
+  (10000000000.0, 0.873119622676856),
+  (5.319372648326541e255, -4.687165924254628e-19),
+  (1.7976931348623157e308, -0.9999876894265599),
+]
+
+const TAN_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.5, 0.5463024898437905),
+  (0.7853981633974483, 0.9999999999999999),
+  (1.0, 1.5574077246549023),
+  (3.141592653589793, -1.2246467991473532e-16),
+  (-2.5, 0.7470222972386603),
+  (100.0, -0.5872139151569291),
+  (1647099.0, -0.34159248796294767),
+  (1647100.0, 0.7936137110620269),
+  (10000000000.0, -0.5583496378112418),
+  (5.319372648326541e255, -2.133485385753704e18),
+  (1.7976931348623157e308, -0.004962015874444895),
+]
+
+const ASIN_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.25, 0.25268025514207865),
+  (0.4999999999999999, 0.5235987755982987),
+  (0.5, 0.5235987755982989),
+  (-0.7, -0.775397496610753),
+  (0.9, 1.1197695149986342),
+  (0.975, 1.3467210414930773),
+  (0.98, 1.3704614844717768),
+  (0.9999999999999999, 1.5707963118937354),
+]
+
+const ACOS_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.5707963257948967),
+  (0.25, 1.318116071652818),
+  (0.4999999999999999, 1.0471975511965979),
+  (0.5, 1.0471975511965979),
+  (-0.7, 2.3461938234056494),
+  (0.9, 0.45102681179626236),
+  (0.975, 0.22407528530181936),
+  (0.98, 0.20033484232311968),
+  (0.9999999999999999, 1.4901161193847656e-8),
+]
+
+const ATAN_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.3, 0.2914567944778671),
+  (0.4375, 0.4124104415973873),
+  (0.5, 0.4636476090008061),
+  (0.6875, 0.6022873461349642),
+  (1.0, 0.7853981633974483),
+  (1.1875, 0.870903457075653),
+  (2.0, 1.1071487177940904),
+  (2.4375, 1.1814796049617557),
+  (10.0, 1.4711276743037347),
+  (-1000000.0, -1.5707953267948966),
+  (1.0e20, 1.5707963267948966),
+]
+
+const ATAN2_VALUES: List[(Float, Float, Float)] = [
+  (1.0, 1.0, 0.7853981633974483),
+  (1.0, -1.0, 2.356194490192345),
+  (-1.0, -1.0, -2.356194490192345),
+  (-1.0, 1.0, -0.7853981633974483),
+  (1.0, 2.0, 0.4636476090008061),
+  (3.0, -0.5, 1.7359450042095235),
+  (1.0e-20, 1.0, 1.0e-20),
+  (1.0e-20, -1.0, 3.141592653589793),
+  (-2.5, 1.0e-10, -1.5707963267548966),
+]
+
+const INFINITY: Float = 1.0 / 0.0
+
+# The distance from `a` to the next Float away from zero, for a normal `a` (0 has no such place).
+fn place(a: Float) -> Float {
+  power_of_two(Float.abs(a), 1.0) * 2.220446049250313e-16
+}
+
+# The greatest power of 2 that is at most `a`, going from `p`.
+fn power_of_two(a: Float, p: Float) -> Float {
+  if p > a {
+    power_of_two(a, p * 0.5)
+  } else if p * 2.0 <= a {
+    power_of_two(a, p * 2.0)
+  } else {
+    p
+  }
+}
+
+# The arguments whose result is farther than `places` from the expected value.
+fn far(values: List[(Float, Float)], places: Float, f: fn(Float) -> Float) -> List[Float] {
+  values
+    |> List.filter(|(x, expected)| !(Float.abs(f(x) - expected) <= places * place(expected)))
+    |> List.map(|(x, _)| x)
+}
+
+# Whether `x` is a zero with the sign of `sign`.
+fn is_zero(x: Float, sign: Float) -> Bool {
+  x == 0.0 && 1.0 / x == sign / 0.0
+}
+
+@test
+fn sqrt_is_correctly_rounded() {
+  assert far(SQRT_VALUES, 0.0, Lib.sqrt) == []
+}
+
+@test
+fn trigonometric_functions_are_within_a_place() {
+  assert far(SIN_VALUES, 1.0, Lib.sin) == []
+  assert far(COS_VALUES, 1.0, Lib.cos) == []
+  assert far(TAN_VALUES, 1.0, Lib.tan) == []
+}
+
+@test
+fn inverse_trigonometric_functions_are_within_a_place() {
+  assert far(ASIN_VALUES, 1.0, Lib.asin) == []
+  assert far(ACOS_VALUES, 1.0, Lib.acos) == []
+  assert far(ATAN_VALUES, 1.0, Lib.atan) == []
+}
+
+@test
+fn atan2_is_within_two_places() {
+  wrong = ATAN2_VALUES
+    |> List.filter(
+      |(y, x, expected)| !(Float.abs(Lib.atan2(y, x) - expected) <= 2.0 * place(expected)),
+    )
+  assert wrong == []
+}
+
+@test
+fn sqrt_at_the_edges() {
+  assert is_zero(Lib.sqrt(0.0), 1.0)
+  assert is_zero(Lib.sqrt(-0.0), -1.0)
+  assert Lib.sqrt(INFINITY) == INFINITY
+  assert Float.is_nan(Lib.sqrt(-1.0))
+  assert Float.is_nan(Lib.sqrt(-INFINITY))
+  assert Float.is_nan(Lib.sqrt(0.0 / 0.0))
+}
+
+@test
+fn trigonometric_functions_at_the_edges() {
+  assert is_zero(Lib.sin(-0.0), -1.0)
+  assert is_zero(Lib.tan(-0.0), -1.0)
+  assert Lib.cos(-0.0) == 1.0
+  assert Float.is_nan(Lib.sin(INFINITY))
+  assert Float.is_nan(Lib.cos(-INFINITY))
+  assert Float.is_nan(Lib.tan(INFINITY))
+  assert Float.is_nan(Lib.asin(1.0000000000000002))
+  assert Float.is_nan(Lib.acos(-1.0000000000000002))
+  assert Lib.asin(-1.0) == -PI / 2.0
+  assert is_zero(Lib.acos(1.0), 1.0)
+  assert Lib.acos(-1.0) == PI
+  assert Lib.atan(-INFINITY) == -PI / 2.0
+}
+
+@test
+fn atan2_takes_the_quadrant_from_the_signs() {
+  assert is_zero(Lib.atan2(0.0, 1.0), 1.0)
+  assert is_zero(Lib.atan2(-0.0, 1.0), -1.0)
+  assert Lib.atan2(0.0, -1.0) == PI
+  assert Lib.atan2(-0.0, -1.0) == -PI
+  assert Lib.atan2(0.0, -0.0) == PI
+  assert Lib.atan2(1.0, 0.0) == PI / 2.0
+  assert Lib.atan2(INFINITY, INFINITY) == PI / 4.0
+  assert Lib.atan2(-INFINITY, -INFINITY) == -2.356194490192345
+  assert Float.is_nan(Lib.atan2(0.0 / 0.0, 1.0))
+}
+
+@test
+fn pow_int_multiplies() {
+  assert Lib.pow_int(2.0, 10) == 1024.0
+  assert Lib.pow_int(-2.0, 3) == -8.0
+  assert Lib.pow_int(2.0, -2) == 0.25
+  assert Lib.pow_int(0.0 / 0.0, 0) == 1.0
+  assert Lib.pow_int(0.0, -1) == INFINITY
+  assert Lib.pow_int(-1.0, -2147483647 - 1) == 1.0
+}
+
+const ACOS_NEAREST: List[(Float, Float)] = [
+  (-0.25, 1.8234765819369754),
+  (-0.67780068037486, 2.3155635495803404),
+]
+
+const ASIN_NEAREST: List[(Float, Float)] = [
+  (0.17265194988763, 0.17352141903234786),
+  (0.537247314741119, 0.5671700041671393),
+  (0.9753933814609115, 1.34849832735374),
+]
+
+const ATAN_NEAREST: List[(Float, Float)] = [
+  (0.085337112388509, 0.08513085921200812),
+  (0.4375, 0.4124104415973873),
+  (0.947830874725978, 0.7586213744082607),
+  (1.56880357586516, 1.0033095923840596),
+]
+
+const ATAN2_NEAREST: List[(Float, Float, Float)] = [
+  (3.04e-321, -1.16e-321, 1.935789138989602),
+  (9.0847968057558, 3.813063895743474e-15, 1.5707963267948961),
+]
+
+const COS_NEAREST: List[(Float, Float)] = [
+  (0.7853981633974486, 0.7071067811865474),
+  (1572.36712310679, 1.490161150956778e-08),
+  (3.9284892964148e84, 0.028649248384229383),
+]
+
+const SIN_NEAREST: List[(Float, Float)] = [
+  (3.56236411948129e-08, 3.5623641194812896e-08),
+  (0.896396326794896, 0.7810817489727399),
+  (471244.2848274495, -0.7810817489072028),
+  (1647093.045979978, -2.867840291506283e-10),
+]
+
+const SQRT_NEAREST: List[(Float, Float)] = [(1.5e-323, 3.849931087076416e-162)]
+
+const TAN_NEAREST: List[(Float, Float)] = [
+  (0.324537640589191, 0.3364329834593974),
+  (0.8963963267948969, 1.2508740369768587),
+  (7.06858347057704, 1.0000000000000102),
+  (-46066.74387591393, 7356689629894628.0),
+  (1647098.43276896, -1.2508740336550759),
+  (7666483.53042661, 4920679425962767.0),
+  (3.20511527698482e19, 6706417697895162.0),
+  (8.06348490984822e70, -3017526943211024.5),
+  (1.29373845240202e91, -5226304243888778.0),
+  (7.2488824230639e136, 3313371561824865.0),
+  (9.476813892259166e186, 1.8449926700459078),
+  (2.72121082927257e221, -1.806747531334196e-16),
+  (3.4622310392507e274, -0.1088903776591305),
+  (7.7482685136757e293, 5446510994565366.0),
+  (-6.20836253806771e307, 1.293143752605224e-17),
+]
+
+# At these arguments the functions give the nearest value, and a small mistake does not.
+@test
+fn hard_arguments_give_the_nearest_value() {
+  assert far(ACOS_NEAREST, 0.0, Lib.acos) == []
+  assert far(ASIN_NEAREST, 0.0, Lib.asin) == []
+  assert far(ATAN_NEAREST, 0.0, Lib.atan) == []
+  assert far(COS_NEAREST, 0.0, Lib.cos) == []
+  assert far(SIN_NEAREST, 0.0, Lib.sin) == []
+  assert far(SQRT_NEAREST, 0.0, Lib.sqrt) == []
+  assert far(TAN_NEAREST, 0.0, Lib.tan) == []
+  wrong = ATAN2_NEAREST |> List.filter(|(y, x, expected)| Lib.atan2(y, x) != expected)
+  assert wrong == []
+  assert Float.is_nan(Lib.atan2(0.0, 0.0 / 0.0))
+}
