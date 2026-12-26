@@ -1,0 +1,254 @@
+# The values of the words of a command line, as the `Dynamic` that the Decode of the type reads, and
+# what is wrong with them. Not part of the API of this Pome.
+
+import Std.Dynamic
+import Std.Dynamic.{Dynamic, DecodeError, Segment, Index, Null, Bool, Number, Items}
+import Std.Dynamic.Number
+import Std.Map.{Map}
+import Names
+import Spec
+import Spec.{Node, Route, Arg, Presence, Count, One, Many, Nothing, Fields, Boxed}
+import Value
+import Value.{Unreadable, Plain}
+import Words.{Fault}
+
+## A command with the values of its arguments.
+pub type Level(node: Node, values: List[Filled])
+
+## An argument with its value. `texts` is what the value is read from, and `value` is None when it
+## is left out of the Dynamic.
+pub type Filled(
+  arg: Arg,
+  source: Source,
+  texts: List[String],
+  value: Option[Dynamic],
+  faults: List[Fault],
+)
+
+## Where a value is from.
+pub enum Source {
+  Typed
+  Variable(String)
+  Unsaid
+}
+
+## The values of the arguments of the commands of `route`, from the words in `given`. The level of
+## the program itself comes first.
+pub fn fill[R](
+  route: Route,
+  given: Map[String, List[String]],
+  variables: fn(String) -> Option[String] uses { R },
+) -> List[Level] uses { R } {
+  route.nodes().map(|node| {
+    Level(
+      node:,
+      values: node.args.map(|arg| {
+        value_of(arg, given.get(Spec.key(arg)).or([]).reverse(), variables)
+      }),
+    )
+  })
+}
+
+# The value of `arg` from the words typed for it, or else from its variable, its default or the
+# empty value of its type.
+fn value_of[R](
+  arg: Arg,
+  words: List[String],
+  variables: fn(String) -> Option[String] uses { R },
+) -> Filled uses { R } {
+  if words.is_empty() {
+    variable = arg.note.variable.and_then(|name| variables(name).map(|text| (name, text)))
+    (variable, arg.note.fallback) match {
+      (Some((name, text)), _) where text != "" -> read_all(arg, Variable(name), parts(arg, text))
+      (_, Some(text))      -> read_all(arg, Unsaid, parts(arg, text))
+      _ where arg.required -> wrong(arg, "is missing")
+      _                    -> Filled(arg:, source: Unsaid, texts: [], value: empty(arg), faults: [])
+    }
+  } else {
+    (arg.takes, words) match {
+      (Count, _)        -> read_all(arg, Typed, [words.length().to_string()])
+      (Presence, [word, ..rest]) -> {
+        if rest.all(|w| w == word) {
+          read_all(arg, Typed, [word])
+        } else {
+          wrong(arg, "given together with --no-#{arg.name}")
+        }
+      }
+      (One, [_, _, ..]) -> wrong(arg, "given more than once")
+      (Many, _) where arg.note.separator != None -> read_all(
+        arg,
+        Typed,
+        words.flat_map(|word| parts(arg, word)),
+      )
+      _                 -> read_all(arg, Typed, words)
+    }
+  }
+}
+
+# Splitting is explicit on every source so a comma in a file name stays data by default.
+fn parts(arg: Arg, text: String) -> List[String] {
+  arg.note.separator match {
+    Some(sep)                     -> text.split(sep).map(String.trim)
+    None where arg.value == Plain -> [text]
+    None                          -> [text.trim()]
+  }
+}
+
+fn empty(arg: Arg) -> Option[Dynamic] {
+  arg.takes match {
+    _ where arg.optional -> None
+    Presence             -> Some(Bool(False))
+    Count                -> Some(Number(Number.from_int(0)))
+    Many                 -> Some(Items([]))
+    One                  -> None
+  }
+}
+
+fn fault(arg: Arg, message: String) -> Fault {
+  Fault(argument: Spec.shown(arg), message:)
+}
+
+fn wrong(arg: Arg, message: String) -> Filled {
+  Filled(arg:, source: Unsaid, texts: [], value: None, faults: [fault(arg, message)])
+}
+
+fn read_all(arg: Arg, source: Source, texts: List[String]) -> Filled {
+  attempts = texts.map(|text| {
+    (Some(read_one(arg, text)), []) escape {
+      Unreadable(expected:, meant:) -> {
+        (
+          None,
+          [
+            fault(
+              arg,
+              "#{expected_of(arg, source, expected, Some(text))}#{Names.did_you_mean(meant)}",
+            ),
+          ],
+        )
+      }
+    }
+  })
+  faults = attempts.flat_map(|(_, faults)| faults)
+  values = attempts.filter_map(|(value, _)| value)
+  value = if faults.is_empty() {
+    if arg.takes == Many { Some(Items(values)) } else { values.head() }
+  } else {
+    None
+  }
+  Filled(arg:, source:, texts:, value:, faults:)
+}
+
+fn read_one(arg: Arg, word: String) -> Dynamic fails Unreadable {
+  allowed = arg.note.allowed
+  if allowed != [] && !allowed.any(|w| w == word) {
+    Value.none_of(allowed, word)
+  } else {
+    Value.read(arg.value, word)
+  }
+}
+
+# The text of a variable is left out, as in x/config: nobody typed it, and it may be a secret.
+fn expected_of(arg: Arg, source: Source, expected: String, text: Option[String]) -> String {
+  (source, text) match {
+    (Variable(name), _)               -> "expected #{expected} in the variable #{name}"
+    (_, Some(text)) where !arg.secret -> "expected #{expected}, got #{inspect(text)}"
+    _                                 -> "expected #{expected}"
+  }
+}
+
+## The Dynamic of a command line. The level of the program itself comes first.
+pub fn dynamic(levels: List[Level]) -> Dynamic {
+  levels match {
+    [] -> Null
+    [level, ..inner] -> {
+      command = inner.head().map(|next| {
+        contents = next.node.holds match {
+          Nothing -> None
+          Fields  -> Some(dynamic(inner))
+          Boxed   -> Some(Items([dynamic(inner)]))
+        }
+        Dynamic.variant(next.node.tag, contents)
+      })
+      values = level.values.filter_map(|f| f.value.map(|value| (f.arg.note.name, value)))
+      (level.node.slot, command) match {
+        (Some(field), Some(command)) -> Dynamic.object([(field, command), ..values])
+        (None, Some(command))        -> command
+        _                            -> Dynamic.object(values)
+      }
+    }
+  }
+}
+
+## Every mistake in the values, in the order of the arguments: those found by `fill`, and
+## `errors`, those of the Decode of the type.
+pub fn faults(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
+  found = levels.flat_map(|level| level.values).flat_map(|f| {
+    if f.faults.is_empty() { errors.filter_map(|e| of_error(f, e)) } else { f.faults }
+  }).append(levels.last().map(|level| no_command(level.node)).or([]))
+  if found.is_empty() {
+    # A Decode written by the program can fail for the arguments together.
+    errors.map(|e| Fault(argument: "", message: "expected #{e.expected}"))
+  } else {
+    found
+  }
+}
+
+# The fault of the words of `f`, if `e` is about them.
+fn of_error(f: Filled, e: DecodeError) -> Option[Fault] {
+  below(f.arg.path, e.path).map(|rest| {
+    text = rest match {
+      [Index(i), ..] -> f.texts.get(i)
+      _              -> f.texts.head()
+    }
+    expected = e.expected match {
+      "duration"  -> "a duration such as 1h30m"
+      "date-time" -> "a time such as 2026-01-31T09:00:00Z"
+      other       -> other
+    }
+    fault(f.arg, expected_of(f.arg, f.source, expected, text))
+  })
+}
+
+# What follows `start` in `path`.
+fn below(start: List[Segment], path: List[Segment]) -> Option[List[Segment]] {
+  (start, path) match {
+    ([], _)                                  -> Some(path)
+    ([a, ..start], [b, ..path]) where a == b -> below(start, path)
+    _                                        -> None
+  }
+}
+
+fn no_command(node: Node) -> List[Fault] {
+  if node.commands.is_empty() || node.may_omit {
+    []
+  } else {
+    names = Names.alternatives(node.commands.map(|command| command.name))
+    [Fault(argument: "<COMMAND>", message: "is missing; expected #{names}")]
+  }
+}
+
+## Panics if a default or a choice does not read, of the last command of `route` or of a subcommand
+## in it. `errors` are the errors of the Decode of the type.
+pub fn check(route: Route, errors: fn(Dynamic) -> List[DecodeError]) -> () {
+  route.node.args.each(|arg| {
+    fallback = arg.note.fallback.map(|text| [("default", parts(arg, text))]).or([])
+    choices = arg.note.allowed.map(|text| ("choice", [text]))
+    fallback.append(choices).each(|(what, texts)| {
+      filled = read_all(arg, Unsaid, texts)
+      around = route.outer.reverse().map(|node| Level(node:, values: []))
+      levels = around.append([Level(node: route.node, values: [filled])])
+      faults = if filled.faults.is_empty() {
+        errors(dynamic(levels)).filter_map(|e| of_error(filled, e))
+      } else {
+        filled.faults
+      }
+      faults match {
+        [] -> ()
+        [fault, ..] -> {
+          panic("x/cli: the #{what} of #{fault.argument} does not read: #{fault.message}")
+        }
+      }
+    })
+  })
+  route.node.commands.each(|node| check(route.into(node), errors))
+}

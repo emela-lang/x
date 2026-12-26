@@ -1,0 +1,83 @@
+import Layout
+
+@test
+fn wide_characters_take_two_columns() {
+  assert [
+    "abc",
+    "é",
+    "日本語",
+    "ｱｲｳ",
+    "（）",
+    "한글",
+    "…—",
+    "が",
+    "e\u{301}",
+    "か\u{3099}",
+    "\u{1f600}",
+  ].map(Layout.columns)
+    == [3, 1, 6, 3, 4, 4, 2, 2, 1, 2, 2]
+}
+
+@test
+fn lines_break_at_spaces() {
+  assert Layout.wrap("the quick brown fox", 9) == ["the quick", "brown fox"]
+  assert Layout.wrap("the quick brown fox", 10) == ["the quick", "brown fox"]
+  assert Layout.wrap("a verylongword b", 6) == ["a", "verylongword", "b"]
+}
+
+@test
+fn line_breaks_and_spaces_in_the_text_are_kept() {
+  assert Layout.wrap("a\n\n  b  c", 80) == ["a", "", "  b  c"]
+  assert Layout.wrap("", 80) == [""]
+}
+
+@test
+fn no_line_ends_at_a_no_break_space() {
+  assert Layout.wrap("level [default:\u{a0}6]", 16) == ["level", "[default: 6]"]
+  # Unless the words do not fit in a line.
+  assert Layout.wrap("a [b\u{a0}c\u{a0}d]", 6) == ["a [b c", "d]"]
+}
+
+@test
+fn lines_break_between_wide_characters() {
+  assert Layout.wrap("圧縮の強さを選ぶ", 10) == ["圧縮の強さ", "を選ぶ"]
+  # An odd limit leaves one column empty, and a word in Latin letters stays whole.
+  assert Layout.wrap("圧縮の強さ", 7) == ["圧縮の", "強さ"]
+  assert Layout.wrap("出力はJSONにする", 8) == ["出力は", "JSONにす", "る"]
+}
+
+@test
+fn punctuation_stays_with_its_text() {
+  # `。` and `）` do not start a line, and `（` does not end one.
+  assert Layout.wrap("読む。書く", 4) == ["読", "む。", "書く"]
+  assert Layout.wrap("強さ（1から9）", 6) == ["強さ", "（1か", "ら9）"]
+  # Nor does a wide space start one.
+  assert Layout.wrap("強さ\u{3000}弱さ", 4) == ["強", "さ\u{3000}", "弱さ"]
+}
+
+@test
+fn a_table_has_its_second_cells_in_one_column() {
+  assert Layout.table([("-a", "first"), ("--long", "second"), ("-c", "")])
+    == ["  -a      first", "  --long  second", "  -c"].join("\n")
+}
+
+@test
+fn a_long_cell_has_its_text_below() {
+  text = "a text that is long enough to need more than one line of the help"
+  assert Layout.table([("--verbose", text), ("--a-very-long-option-name <VALUE>", text)])
+    == [
+      "  --verbose  a text that is long enough to need more than one line of the help",
+      "  --a-very-long-option-name <VALUE>",
+      "             a text that is long enough to need more than one line of the help",
+    ].join("\n")
+}
+
+@test
+fn a_table_wraps_to_eighty_columns() {
+  text = "words and more words and still more words that go on until the line is full"
+  assert Layout.table([("--name <NAME>", text)])
+    == [
+      "  --name <NAME>  words and more words and still more words that go on until the",
+      "                 line is full",
+    ].join("\n")
+}

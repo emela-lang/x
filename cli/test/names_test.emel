@@ -1,0 +1,73 @@
+import Names
+
+@test
+fn a_name_is_written_in_kebab_case() {
+  assert [
+    "level",
+    "dry_run",
+    "DryRun",
+    "HTTPServer",
+    "Sha256Sum",
+    "UTF8",
+    "type_",
+    "_a__b",
+    "Content-Type",
+    "",
+  ].map(Names.kebab)
+    == [
+      "level",
+      "dry-run",
+      "dry-run",
+      "http-server",
+      "sha256-sum",
+      "utf8",
+      "type",
+      "a-b",
+      "content-type",
+      "",
+    ]
+}
+
+@test
+fn a_value_is_named_in_capitals() {
+  assert ["level", "output_dir", "JsonLines"].map(Names.label)
+    == ["LEVEL", "OUTPUT_DIR", "JSON_LINES"]
+}
+
+@test
+fn a_slip_finds_the_name() {
+  names = ["level", "output", "dry-run", "verbose"]
+  # Swapped, left out, added, changed, and two slips in a longer name.
+  assert ["levle", "leve", "levell", "lavel", "outptu"].map(|word| Names.closest(names, word))
+    == [Some("level"), Some("level"), Some("level"), Some("level"), Some("output")]
+  # Another way to write the same name, and the start of one.
+  assert Names.closest(names, "dry_run") == Some("dry-run")
+  assert Names.closest(names, "dryRun") == Some("dry-run")
+  assert Names.closest(names, "verb") == Some("verbose")
+}
+
+@test
+fn a_word_like_no_name_finds_none() {
+  names = ["level", "output"]
+  assert ["", "l3v3l", "color", "input", "-"].map(|word| Names.closest(names, word))
+    == [None, None, None, None, None]
+}
+
+@test
+fn the_nearest_name_wins() {
+  assert Names.closest(["color", "colors"], "colorz") == Some("color")
+  assert Names.closest(["text", "test"], "tets") == Some("test")
+}
+
+@test
+fn alternatives_are_joined_with_or() {
+  assert Names.alternatives(["a"]) == "a"
+  assert Names.alternatives(["a", "b"]) == "a or b"
+  assert Names.alternatives(["a", "b", "c"]) == "a, b or c"
+}
+
+@test
+fn a_word_starts_after_a_digit() {
+  assert Names.kebab("Http2Server") == "http2-server"
+  assert Names.kebab("V2API") == "v2-api"
+}

@@ -1,0 +1,119 @@
+# A wrapper owns options only up to the name of the wrapped program.
+import Std.Dynamic.{Decode}
+import Std.Shape.{Shaped}
+import Lib
+import Lib.{Command, Part, option, positional, subcommand}
+import Programs.{answer, TOOL}
+
+type Forward(command: String, args: List[String], name: Option[String]) derive Eq, Shaped, Decode
+
+const FORWARD: Command[Forward] = Lib.command(
+  "run",
+  "",
+  [positional("command", ""), positional("args", "").trailing(), option("name", "")],
+).version("1.0")
+
+@test
+fn wrapper_leaves_every_word_after_the_command_alone() {
+  assert FORWARD.parse(["python", "--version"])
+    == Forward(command: "python", args: ["--version"], name: None)
+  assert FORWARD.parse(["--name", "a", "cmd", "--name", "b", "--", "-h"])
+    == Forward(command: "cmd", args: ["--name", "b", "--", "-h"], name: Some("a"))
+}
+
+type Tail(args: List[String], short: Bool) derive Eq, Shaped, Decode
+
+@test
+fn when_the_list_is_alone_options_end_at_its_first_word() {
+  cmd: Command[Tail] = Lib.command("run", "", [positional("args", "").trailing()])
+  assert cmd.parse(["--short", "go", "--help"]) == Tail(args: ["go", "--help"], short: True)
+  assert cmd.parse(["--", "--short", "go"]) == Tail(args: ["--short", "go"], short: False)
+}
+
+enum Sub { Post(name: String) } derive Eq, Show, Shaped, Decode
+type Client(name: Option[String], sub: Sub) derive Eq, Show, Shaped, Decode
+
+const CLIENT: Command[Client] = Lib.command(
+  "client",
+  "",
+  [option("name", "").short("h"), subcommand("Post", "", [option("name", "").short("n")])],
+)
+
+@test
+fn options_of_the_inner_command_win_and_the_outer_short_stays_taken() {
+  assert CLIENT.parse(["--name", "outer", "post", "--name", "inner"])
+    == Client(name: Some("outer"), sub: Post(name: "inner"))
+  assert !CLIENT.help(["post"]).contains("-h, --help")
+  assert answer(CLIENT, ["post"]) == "--name: is missing"
+}
+
+@test
+fn misplaced_options_leave_their_values_out_of_the_message() {
+  assert answer(TOOL, ["--target", "private", "build"])
+    == "--target: no such option here; write it after build"
+  assert answer(CLIENT, ["-n", "private", "post"]) == "-n: no such option here; write it after post"
+  assert answer(CLIENT, ["-nprivate", "post"]) == "-n: no such option here; write it after post"
+  assert answer(CLIENT, ["--namee", "private", "post"])
+    == "--namee: no such option; did you mean --name?"
+}
+
+@test
+fn unknown_option_names_do_not_send_control_bytes_to_the_terminal() {
+  assert !answer(TOOL, ["--\u{1b}[31mred"]).contains("\u{1b}")
+  assert !answer(TOOL, ["-\u{1b}"]).contains("\u{1b}")
+}
+
+type Tags(names: List[String]) derive Shaped, Decode
+
+fn tags(part: Part, words: List[String], env: Option[String]) {
+  cmd: Command[Tags] = Lib.command("tags", "", [part])
+  cmd.parse_with_env(words, |_| env).names
+}
+
+@test
+fn a_comma_is_data_until_a_separator_is_requested() {
+  part = option("names", "").default("a, b").env("TAGS")
+  assert tags(part, [], None) == ["a, b"]
+  assert tags(part, [], Some("a, b")) == ["a, b"]
+  assert tags(part, ["--names=a, b"], None) == ["a, b"]
+  assert tags(part, ["--names="], Some("x")) == [""]
+  split = part.separator(",")
+  assert tags(split, [], None) == ["a", "b"]
+  assert tags(split, [], Some("a, b")) == ["a", "b"]
+  assert tags(split, ["--names=a, b", "--names", "c,d"], Some("x")) == ["a", "b", "c", "d"]
+  assert tags(split, ["--names=a,,c"], None) == ["a", "", "c"]
+  cmd: Command[Tags] = Lib.command("tags", "", [split])
+  assert cmd.help([]).contains("[separator: \",\"]")
+}
+
+type Color(no_color: Option[Bool]) derive Eq, Shaped, Decode, Show
+
+@test
+fn a_negative_flag_has_no_double_negative() {
+  cmd: Command[Color] = Lib.command("paint", "", [])
+  assert cmd.parse(["--no-color"]) == Color(no_color: Some(True))
+  assert !cmd.help([]).contains("[no-]no-")
+  assert answer(cmd, ["--no-no-color"]).contains("no such option")
+}
+
+enum Method {
+  @tag("GET")
+  Get
+  @tag("POST")
+  PostRequest
+} derive Shaped, Decode, Eq
+type Request(method: Method) derive Shaped, Decode, Eq
+
+@test
+fn the_tag_itself_is_a_valid_choice() {
+  cmd: Command[Request] = Lib.command("request", "", [])
+  assert cmd.parse(["--method=GET"]) == Request(method: Get)
+  assert cmd.parse(["--method=get"]) == Request(method: Get)
+  assert cmd.parse(["--method=POST"]) == Request(method: PostRequest)
+}
+
+@test
+fn a_blank_help_line_has_no_indent() {
+  cmd: Command[Tags] = Lib.command("tags", "", [option("names", "One\n\nTwo")])
+  assert cmd.help([]).contains("One\n\n")
+}
