@@ -1,0 +1,167 @@
+# Reads and writes numbers of a few bits (RFC 8878, 4). A stream fills its bytes from the lowest bit
+# up, so the number in `n` bits is read in one way everywhere: the entropy-coded streams are read
+# from their end to their start and the descriptions of tables from their start to their end, and
+# both go through `read`.
+
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+## The data breaks a rule of the format. `message` says which one.
+pub error Damaged(message: String)
+
+const BLANK: Array[Int] = Array.concat(List.range(0, 128).map(|_| Array.repeat(0, 1024)))
+
+## An array of `n` zeros to write into. It is cut out of one that is made once: that is a copy of
+## memory, while `Array.repeat` takes a step for each element.
+pub fn zeros(n: Int) -> Array[Int] {
+  if n <= BLANK.size() {
+    BLANK.slice(0, n)
+  } else {
+    Array.concat(List.range(0, n / BLANK.size() + 1).map(|_| BLANK)).slice(0, n)
+  }
+}
+
+## The 32 bits that start at each byte of `data` from `from` to `to`, with zeros after the end.
+## With them every read is one step into an array and one shift, wherever it starts.
+pub fn words(data: Bytes, from: Int, to: Int) -> Array[Int] {
+  words_down(data, from, to - from - 1, 0, zeros(to - from))
+}
+
+fn words_down(data: Bytes, from: Int, i: Int, above: Int, acc: Array[Int]) -> Array[Int] {
+  if i < 0 {
+    acc
+  } else {
+    word = above * 256 + data.get(from + i).or(0)
+    words_down(data, from, i - 1, word, acc.set(i, word))
+  }
+}
+
+## The number in the `n` bits (0 to 25) from bit `at` up. Bits outside of `words` are zeros.
+pub fn read(words: Array[Int], at: Int, n: Int) -> Int {
+  Int.bit_and(
+    Int.shift_right_unsigned(words.get(at / 8).or(0), Int.bit_and(at, 7)),
+    Int.shift_left(1, n) - 1,
+  )
+}
+
+## The bit after the last useful one of a stream that is read backwards and takes the bytes `from`
+## to `to`. Its last byte has a 1 above the last useful bit and zeros above that (4.2.2).
+pub fn end_of_stream(words: Array[Int], from: Int, to: Int) -> Int fails Damaged {
+  if to <= from {
+    fail Damaged(message: "a bit stream has no bytes")
+  }
+  last = read(words, (to - 1) * 8, 8)
+  if last == 0 {
+    fail Damaged(message: "a bit stream has no end mark")
+  }
+  (to - 1) * 8 + length(last) - 1
+}
+
+## The number of bits that `n` (0 or more) takes: 0 for 0, 1 for 1, 3 for 4 to 7.
+pub fn length(n: Int) -> Int {
+  loop count(n:, bits: 0) {
+    if n >= 0x100 {
+      count(n / 0x100, bits + 8)
+    } else if n == 0 {
+      bits
+    } else {
+      count(n / 2, bits + 1)
+    }
+  }
+}
+
+# ---- Writing ----
+
+## A stream that is being written. `bytes` are the full ones, the last one first, and `rest` holds
+## the `count` bits (0 to 15) after them.
+pub type Writer(bytes: List[Int], rest: Int, count: Int)
+
+pub fn writer() -> Writer {
+  Writer(bytes: [], rest: 0, count: 0)
+}
+
+## Adds `number` in `n` bits (0 to 16).
+pub fn put(w: Writer, number: Int, n: Int) -> Writer {
+  rest = w.rest + Int.shift_left(number, w.count)
+  count = w.count + n
+  if count < 16 {
+    Writer(bytes: w.bytes, rest:, count:)
+  } else {
+    bytes = [Int.bit_and(rest / 0x100, 0xFF), Int.bit_and(rest, 0xFF), ..w.bytes]
+    Writer(bytes:, rest: rest / 0x10000, count: count - 16)
+  }
+}
+
+## The bytes written, the last one filled up with zeros.
+pub fn finish(w: Writer) -> Bytes {
+  bytes = if w.count > 8 {
+    [w.rest / 0x100, Int.bit_and(w.rest, 0xFF), ..w.bytes]
+  } else if w.count > 0 {
+    [w.rest, ..w.bytes]
+  } else {
+    w.bytes
+  }
+  to_bytes(bytes.reverse())
+}
+
+## The bytes of a stream that is read backwards: a 1 marks its end (see `end_of_stream`).
+pub fn finish_backward(w: Writer) -> Bytes {
+  finish(put(w, 1, 1))
+}
+
+# A list of many numbers does not fit into the caches of a processor, so bytes are made from pieces
+# of this many.
+const PIECE: Int = 1024
+
+## The first `size` numbers of `xs`, each of which is 0 to 255 already, as bytes.
+pub fn array_to_bytes(xs: Array[Int], size: Int) -> Bytes {
+  Bytes.concat(
+    List.range(0, (size + PIECE - 1) / PIECE).map(|i| {
+      to_bytes(xs.slice(i * PIECE, Int.min((i + 1) * PIECE, size)).to_list())
+    }),
+  )
+}
+
+## The bytes of a stream that is read backwards: the first `count` numbers of `units`, which have 16
+## bits each, and then the low `bits` bits (0 to 15) of `rest`, which has no others.
+pub fn stream(units: Array[Int], count: Int, rest: Int, bits: Int) -> Bytes {
+  # The end mark comes after the last bit.
+  last = rest + Int.shift_left(1, bits)
+  end = if bits < 8 { [last] } else { [Int.bit_and(last, 0xFF), last / 0x100] }
+  pieces = List.range(0, (count + PIECE - 1) / PIECE).map(|i| {
+    from = i * PIECE
+    to_bytes(split(units, from, Int.min(from + PIECE, count) - 1, []))
+  })
+  Bytes.concat(pieces.append([to_bytes(end)]))
+}
+
+fn split(units: Array[Int], from: Int, i: Int, acc: List[Int]) -> List[Int] {
+  if i < from {
+    acc
+  } else {
+    unit = units.get(i).or(0)
+    split(units, from, i - 1, [Int.bit_and(unit, 0xFF), unit / 0x100, ..acc])
+  }
+}
+
+## The bytes of `xs`, each of which is 0 to 255 already.
+pub fn to_bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("a byte outside 0 to 255")
+  }
+}
+
+@test
+fn numbers_written_are_read_back() {
+  w = writer().put(5, 3).put(0xFFFF, 16).put(0, 0).put(1, 14).put(0x2BCD, 15)
+  b = finish_backward(w)
+  words = words(b, 0, b.size())
+  end = 3 + 16 + 14 + 15
+  assert (end_of_stream(words, 0, b.size()) escape { Damaged(_) -> -1 }) == end
+  assert read(words, 0, 3) == 5
+  assert read(words, 3, 16) == 0xFFFF
+  assert read(words, 19, 14) == 1
+  assert read(words, 33, 15) == 0x2BCD
+}

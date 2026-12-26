@@ -1,0 +1,192 @@
+# XXH64 with seed 0, the checksum of a frame's content (RFC 8878, 3.1.1). It mixes 32 bytes at a
+# time into four lanes of 64 bits, joins the lanes, and adds the bytes left over in words of 8, 4
+# and 1 bytes.
+#
+# A 64-bit word is a pair of Ints (Long) rather than an Int64. On JS an Int64 is a BigInt, and every
+# operation on it allocates; the halves of a pair stay in the numbers the engine computes on
+# directly. The constants are functions and not consts, because a type that a const holds lives on
+# the heap in the whole program on native.
+
+import Std.Bytes.{Bytes}
+
+## The low 32 bits of the XXH64 of `content`: the part of it that a frame keeps.
+pub fn low_bits(content: Bytes) -> Int {
+  size = content.size()
+  whole = size - size % 32
+  start = if whole == 0 {
+    p5()
+  } else {
+    lanes(content, 0, whole, p1().add(p2()), p2(), int(0), long(0x61C8, 0x864E, 0x7A14, 0x3579))
+  }
+  finish(eights(content, whole, start.add(int(size))))
+}
+
+# A 64-bit word: its high 32 bits and its low 32 bits.
+type Long(hi: Int, lo: Int)
+
+# The word of four 16-bit digits, the highest first.
+fn long(a: Int, b: Int, c: Int, d: Int) -> Long {
+  Long(hi: a * 65536 + b, lo: c * 65536 + d)
+}
+
+fn int(n: Int) -> Long {
+  Long(hi: 0, lo: n)
+}
+
+fn p1() -> Long {
+  long(0x9E37, 0x79B1, 0x85EB, 0xCA87)
+}
+
+fn p2() -> Long {
+  long(0xC2B2, 0xAE3D, 0x27D4, 0xEB4F)
+}
+
+fn p3() -> Long {
+  long(0x1656, 0x67B1, 0x9E37, 0x79F9)
+}
+
+fn p4() -> Long {
+  long(0x85EB, 0xCA77, 0xC2B2, 0xAE63)
+}
+
+fn p5() -> Long {
+  long(0x27D4, 0xEB2F, 0x1656, 0x67C5)
+}
+
+# The four lanes over the whole blocks of 32 bytes, joined into one word.
+fn lanes(b: Bytes, i: Int, end: Int, v1: Long, v2: Long, v3: Long, v4: Long) -> Long {
+  if i >= end {
+    joined = v1.rotate(1).add(v2.rotate(7)).add(v3.rotate(12)).add(v4.rotate(18))
+    joined.merge(v1).merge(v2).merge(v3).merge(v4)
+  } else {
+    lanes(
+      b,
+      i + 32,
+      end,
+      v1.round(read(b, i)),
+      v2.round(read(b, i + 8)),
+      v3.round(read(b, i + 16)),
+      v4.round(read(b, i + 24)),
+    )
+  }
+}
+
+fn round(lane: Long, word: Long) -> Long {
+  lane.add(word.times(p2())).rotate(31).times(p1())
+}
+
+fn merge(joined: Long, lane: Long) -> Long {
+  joined.xor(int(0).round(lane)).times(p1()).add(p4())
+}
+
+fn eights(b: Bytes, i: Int, acc: Long) -> Long {
+  if i + 8 > b.size() {
+    fours(b, i, acc)
+  } else {
+    eights(b, i + 8, acc.xor(int(0).round(read(b, i))).rotate(27).times(p1()).add(p4()))
+  }
+}
+
+fn fours(b: Bytes, i: Int, acc: Long) -> Long {
+  if i + 4 > b.size() {
+    ones(b, i, acc)
+  } else {
+    ones(b, i + 4, acc.xor(int(half(b, i)).times(p1())).rotate(23).times(p2()).add(p3()))
+  }
+}
+
+fn ones(b: Bytes, i: Int, acc: Long) -> Long {
+  b.get(i) match {
+    None       -> acc
+    Some(byte) -> ones(b, i + 1, acc.xor(int(byte).times(p5())).rotate(11).times(p1()))
+  }
+}
+
+# The last mixing, `x ^= x >> 33; x *= P2; x ^= x >> 29; x *= P3; x ^= x >> 32`, of which only the
+# low half is needed.
+fn finish(x: Long) -> Int {
+  a = Long(hi: x.hi, lo: Int.bit_xor(x.lo, Int.shift_right_unsigned(x.hi, 1))).times(p2())
+  b = Long(
+    hi: Int.bit_xor(a.hi, Int.shift_right_unsigned(a.hi, 29)),
+    lo: Int.bit_xor(a.lo, Int.shift_right_unsigned(a.lo, 29) + a.hi * 8),
+  ).times(p3())
+  Int.bit_xor(b.lo, b.hi)
+}
+
+fn read(b: Bytes, i: Int) -> Long {
+  Long(hi: half(b, i + 4), lo: half(b, i))
+}
+
+# The 32 bits of the 4 bytes at `i`, the first byte lowest.
+fn half(b: Bytes, i: Int) -> Int {
+  (b.get(i).or(0)
+    + b.get(i + 1).or(0) * 0x100
+    + b.get(i + 2).or(0) * 0x10000
+    + b.get(i + 3).or(0) * 0x1000000)
+}
+
+fn xor(x: Long, y: Long) -> Long {
+  Long(hi: Int.bit_xor(x.hi, y.hi), lo: Int.bit_xor(x.lo, y.lo))
+}
+
+# Addition modulo 2^64. The low halves are added in digits of 16 bits, because their sum as an Int
+# does not show the carry.
+fn add(x: Long, y: Long) -> Long {
+  carry = (digit_1(x.lo) + digit_1(y.lo) + (digit_0(x.lo) + digit_0(y.lo)) / 65536) / 65536
+  Long(hi: x.hi + y.hi + carry, lo: x.lo + y.lo)
+}
+
+# Multiplication modulo 2^64. The product of the low halves needs all of its 64 bits, so its high
+# half is put together from products of 16-bit digits.
+fn times(x: Long, y: Long) -> Long {
+  x0 = digit_0(x.lo)
+  x1 = digit_1(x.lo)
+  y0 = digit_0(y.lo)
+  y1 = digit_1(y.lo)
+  low = x0 * y0
+  a = x1 * y0
+  b = x0 * y1
+  middle = digit_1(low) + digit_0(a) + digit_0(b)
+  high = x1 * y1 + digit_1(a) + digit_1(b) + middle / 65536
+  Long(hi: high + x.lo * y.hi + x.hi * y.lo, lo: x.lo * y.lo)
+}
+
+# Rotates left by `n` (1 to 31).
+fn rotate(x: Long, n: Int) -> Long {
+  Long(
+    hi: Int.bit_or(Int.shift_left(x.hi, n), Int.shift_right_unsigned(x.lo, 32 - n)),
+    lo: Int.bit_or(Int.shift_left(x.lo, n), Int.shift_right_unsigned(x.hi, 32 - n)),
+  )
+}
+
+fn digit_0(n: Int) -> Int {
+  Int.bit_and(n, 0xFFFF)
+}
+
+# Written without a shift, which is a call into the runtime on native and wasm.
+fn digit_1(n: Int) -> Int {
+  Int.bit_and((n - digit_0(n)) / 65536, 0xFFFF)
+}
+
+# The checksums that the command `zstd` 1.5.7 writes for the bytes 0, 1, 2 and so on. The sizes go
+# through all the ways in which bytes are left over.
+@test
+fn low_bits_of_known_hashes() {
+  wrong = [
+    (0, 0x51D8, 0xE999),
+    (1, 0xDB05, 0x2768),
+    (3, 0x33BC, 0x65DD),
+    (4, 0x4453, 0xCC1E),
+    (7, 0x630C, 0x72D2),
+    (8, 0x14B8, 0x1B8D),
+    (31, 0x9B4D, 0x8EE1),
+    (32, 0x16FF, 0x32B4),
+    (33, 0xCAFB, 0x8EAD),
+    (100, 0x3216, 0x6597),
+    (255, 0x7CAA, 0xD693),
+  ].filter(|(size, high, low)| {
+    content = Bytes.from_list(List.range(0, size)).or(Bytes.empty())
+    low_bits(content) != high * 65536 + low
+  })
+  assert wrong == []
+}

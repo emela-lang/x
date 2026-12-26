@@ -1,0 +1,417 @@
+# Huffman coding of the literals (RFC 8878, 4.2).
+#
+# A tree is described by a weight for each literal: 0 for one that has no code, and otherwise 1 for
+# the longest codes of the tree and 1 more for each bit that a code is shorter.
+
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+import Bits
+import Bits.{Damaged}
+import Fse
+
+## The most bits that a code may have (4.2.1).
+pub const MOST_BITS: Int = 11
+
+## The codes of a tree for reading. Each number of `log` bits has a cell with the literal whose code
+## the number starts with, times 16, plus how many bits that code has.
+pub type Decoder(log: Int, cells: Array[Int])
+
+## Reads the description of a tree (4.2.1) in the bytes from `from` to `to` of `words`. The Int is
+## the byte after it.
+pub fn read(words: Array[Int], from: Int, to: Int) -> (Decoder, Int) fails Damaged {
+  # Up to 127 the first byte is the size of the FSE stream with the weights. Above that the weights
+  # come as they are, in 4 bits each, and it says how many they are.
+  head = Bits.read(words, from * 8, 8)
+  count = Int.max(head - 127, 0)
+  end = from + 1 + (if head < 128 { head } else { (count + 1) / 2 })
+  if end > to {
+    fail Damaged(message: "the description of a Huffman tree is cut off")
+  }
+  weights = if head < 128 {
+    read_weights(words, from + 1, end)
+  } else {
+    List.range(0, count).map(|i| Bits.read(words, (from + 1) * 8 + i * 4 + 4 - i % 2 * 8, 4))
+  }
+  (decoder(weights), end)
+}
+
+# The weights in an FSE stream (4.2.1.2), in which two states of the same table take turns.
+fn read_weights(words: Array[Int], from: Int, to: Int) -> List[Int] fails Damaged {
+  (distribution, stream) = Fse.read(words, from, 6, MOST_BITS + 1)
+  table = Fse.table(distribution)
+  start = stream * 8
+  at = Bits.end_of_stream(words, stream, to) - 2 * table.log
+  if at < start {
+    fail Damaged(message: "the weights of a Huffman tree are cut off")
+  }
+  state = Bits.read(words, at + table.log, table.log)
+  other = Bits.read(words, at, table.log)
+  take_turns(table.cells, words, start, at, state, other, 0, []).reverse()
+}
+
+# `state` gives the next weight and `other` the one after it. The number of weights is not written:
+# they end when there are not enough bits left to get to the next state.
+fn take_turns(
+  cells: Array[Int],
+  words: Array[Int],
+  start: Int,
+  at: Int,
+  state: Int,
+  other: Int,
+  count: Int,
+  acc: List[Int],
+) -> List[Int] fails Damaged {
+  if count + 2 > 255 {
+    fail Damaged(message: "a Huffman tree has more weights than there are literals")
+  }
+  cell = cells.get(state).or(0)
+  next = at - Fse.bits(cell)
+  if next < start {
+    [Fse.symbol(cells.get(other).or(0)), Fse.symbol(cell), ..acc]
+  } else {
+    after = Fse.base(cell) + Bits.read(words, next, Fse.bits(cell))
+    take_turns(cells, words, start, next, other, after, count + 1, [Fse.symbol(cell), ..acc])
+  }
+}
+
+# The tree with the weights `known`, and one more that is not written: the codes of a tree take up
+# every number of `log` bits, and the last one takes what the others leave.
+fn decoder(known: List[Int]) -> Decoder fails Damaged {
+  taken = known.fold(from: 0, f: |sum, weight| sum + share(weight))
+  log = Bits.length(taken)
+  if log > MOST_BITS {
+    fail Damaged(message: "a Huffman code has #{log} bits, but #{MOST_BITS} is the most")
+  }
+  left = Int.shift_left(1, log) - taken
+  last = Bits.length(left)
+  weights = Array.from_list(known.append([last]))
+  counts = Fse.tally(weights, MOST_BITS + 1)
+  # Two of the longest codes differ in their last bit only, so there are at least two of them.
+  if left != share(last) || counts.get(1).or(0) < 2 {
+    fail Damaged(message: "the weights of a Huffman tree do not make a tree")
+  }
+  Decoder(
+    log:,
+    cells: cells(weights, log, 0, 0, 0, 0, starts(counts), Bits.zeros(Int.shift_left(1, log))),
+  )
+}
+
+# How many of the numbers of `log` bits start with a code of this weight.
+fn share(weight: Int) -> Int {
+  Int.shift_left(1, weight) / 2
+}
+
+# The first cell of each weight: the codes are given out from the lowest weight up (4.2.1.3).
+fn starts(counts: Array[Int]) -> Array[Int] {
+  (_, acc) = List.range(0, counts.size()).fold(from: (0, []), f: |(at, acc), weight| {
+    (at + counts.get(weight).or(0) * share(weight), [at, ..acc])
+  })
+  Array.from_list(acc.reverse())
+}
+
+# Writes `cell` at `at` up to `stop`, and goes on with the code of `literal`.
+fn cells(
+  weights: Array[Int],
+  log: Int,
+  literal: Int,
+  at: Int,
+  stop: Int,
+  cell: Int,
+  starts: Array[Int],
+  acc: Array[Int],
+) -> Array[Int] {
+  if at < stop {
+    cells(weights, log, literal, at + 1, stop, cell, starts, acc.set(at, cell))
+  } else if literal >= weights.size() {
+    acc
+  } else {
+    weight = weights.get(literal).or(0)
+    from = starts.get(weight).or(0)
+    to = from + share(weight)
+    cell = literal * 16 + log + 1 - weight
+    cells(weights, log, literal + 1, from, to, cell, starts.set(weight, to), acc)
+  }
+}
+
+## Decodes literals (4.2.2) into `acc` from `at` to its end. The bytes from `from` to `to` of
+## `words` hold one stream, or four with their sizes in front (3.1.1.3.1.6).
+pub fn decode(
+  d: Decoder,
+  words: Array[Int],
+  from: Int,
+  to: Int,
+  streams: Int,
+  at: Int,
+  acc: Array[Int],
+) -> Array[Int] fails Damaged {
+  count = acc.size() - at
+  if streams == 1 {
+    end = Bits.end_of_stream(words, from, to)
+    ends = Array.from_list([end])
+    starts = Array.from_list([from * 8])
+    literals(d.cells, d.log, words, starts, ends, count, 0, end, at, acc.size(), acc)
+  } else {
+    if to - from < 6 || count < 6 {
+      fail Damaged(message: "four streams of literals need more bytes")
+    }
+    first = from + 6
+    second = first + Bits.read(words, from * 8, 16)
+    third = second + Bits.read(words, from * 8 + 16, 16)
+    fourth = third + Bits.read(words, from * 8 + 32, 16)
+    end = Bits.end_of_stream(words, first, second)
+    ends = Array.from_list(
+      [
+        end,
+        Bits.end_of_stream(words, second, third),
+        Bits.end_of_stream(words, third, fourth),
+        Bits.end_of_stream(words, fourth, to),
+      ],
+    )
+    starts = Array.from_list([first * 8, second * 8, third * 8, fourth * 8])
+    segment = (count + 3) / 4
+    literals(d.cells, d.log, words, starts, ends, segment, 0, end, at, at + segment, acc)
+  }
+}
+
+# Decodes one literal after the other up to `stop`, where the next stream begins. `bit` is the bit
+# after the next code of the stream.
+fn literals(
+  cells: Array[Int],
+  log: Int,
+  words: Array[Int],
+  starts: Array[Int],
+  ends: Array[Int],
+  segment: Int,
+  stream: Int,
+  bit: Int,
+  at: Int,
+  stop: Int,
+  acc: Array[Int],
+) -> Array[Int] fails Damaged {
+  if at < stop {
+    cell = cells.get(Bits.read(words, bit - log, log)).or(0)
+    rest = bit - Int.bit_and(cell, 15)
+    literals(
+      cells,
+      log,
+      words,
+      starts,
+      ends,
+      segment,
+      stream,
+      rest,
+      at + 1,
+      stop,
+      acc.set(at, cell / 16),
+    )
+  } else if bit != starts.get(stream).or(0) {
+    fail Damaged(message: "a stream of literals does not end with its last code")
+  } else if stream + 1 >= starts.size() {
+    acc
+  } else {
+    next = stream + 1
+    end = Int.min(stop + segment, acc.size())
+    literals(cells, log, words, starts, ends, segment, next, ends.get(next).or(0), at, end, acc)
+  }
+}
+
+# ---- Writing ----
+
+## The codes of a tree for writing. `codes` has the code of each literal, times 16, plus how many
+## bits it has.
+pub type Encoder(weights: Array[Int], codes: Array[Int])
+
+## The tree that makes literals that come up as often as `counts` says the shortest. At least two of
+## the counts must be more than 0.
+pub fn encoder(counts: Array[Int]) -> Encoder {
+  used = List.range(0, counts.size()).filter(|literal| counts.get(literal).or(0) > 0).sort_by(
+    |a, b| Ord.compare(counts.get(a).or(0), counts.get(b).or(0)),
+  )
+  lengths = lengths(used.map(|literal| counts.get(literal).or(0)))
+  log = lengths.head().or(0)
+  by_literal = used.zip(lengths).fold(from: Bits.zeros(counts.size()), f: |acc, (literal, length)| {
+    acc.set(literal, length)
+  })
+  weights = by_literal.map(|length| if length == 0 { 0 } else { log + 1 - length })
+  starts = starts(Fse.tally(weights, MOST_BITS + 1))
+  Encoder(weights:, codes: codes(weights, log, 0, starts, Bits.zeros(counts.size())))
+}
+
+# The codes of one weight follow each other. They are the numbers that a decoder looks up without
+# the bits after the code.
+fn codes(
+  weights: Array[Int],
+  log: Int,
+  literal: Int,
+  next: Array[Int],
+  acc: Array[Int],
+) -> Array[Int] {
+  weights.get(literal) match {
+    None    -> acc
+    Some(0) -> codes(weights, log, literal + 1, next, acc)
+    Some(weight) -> {
+      at = next.get(weight).or(0)
+      code = at / share(weight) * 16 + log + 1 - weight
+      codes(weights, log, literal + 1, next.set(weight, at + share(weight)), acc.set(literal, code))
+    }
+  }
+}
+
+# The number of bits of the best code for each of `counts`, which go up, when no code may have more
+# than MOST_BITS (package-merge). A tree is a choice of 2n - 2 items from the last of MOST_BITS
+# levels. A level has the counts and the pairs of the items of the level before it, the smallest
+# first, and choosing a pair is choosing both of its items. A code is as long as the number of
+# levels in which its count is chosen.
+fn lengths(counts: List[Int]) -> List[Int] {
+  # An item is twice its sum, plus 1 if it is a count.
+  leaves = counts.map(|count| count * 2 + 1)
+  levels = List.range(1, MOST_BITS).fold(from: [leaves], f: |levels, _| {
+    [merge(leaves, levels.head().or([]), []), ..levels]
+  })
+  (_, chosen) = levels.fold(from: (2 * counts.length() - 2, []), f: |(take, acc), level| {
+    leaves = level.take(take).filter(|item| item % 2 == 1).length()
+    (2 * (take - leaves), [leaves, ..acc])
+  })
+  List.range(0, counts.length()).map(|i| chosen.filter(|n| i < n).length())
+}
+
+fn merge(leaves: List[Int], below: List[Int], acc: List[Int]) -> List[Int] {
+  (leaves, below) match {
+    ([leaf, ..more], [a, b, ..rest]) -> {
+      pair = (a / 2 + b / 2) * 2
+      if leaf < pair {
+        merge(more, below, [leaf, ..acc])
+      } else {
+        merge(leaves, rest, [pair, ..acc])
+      }
+    }
+    ([leaf, ..more], _)  -> merge(more, below, [leaf, ..acc])
+    ([], [a, b, ..rest]) -> merge(leaves, rest, [(a / 2 + b / 2) * 2, ..acc])
+    ([], _)              -> acc.reverse()
+  }
+}
+
+## The description of the tree that `read` reads, in the shorter one of its two forms. None if it
+## has neither: more than 128 weights cannot be written as they are, and FSE needs two different
+## ones.
+pub fn describe(e: Encoder) -> Option[Bytes] {
+  last = List.range(0, e.weights.size()).fold(from: 0, f: |last, i| {
+    if e.weights.get(i).or(0) > 0 { i } else { last }
+  })
+  # The last weight is not written.
+  known = e.weights.slice(0, last)
+  plain = if last > 128 { [] } else { [write_plain(known)] }
+  different = Fse.tally(known, MOST_BITS + 1).to_list().filter(|n| n > 0).length()
+  packed = if different < 2 { [] } else { [5, 6].map(|log| write_weights(known, log)) }
+  packed.filter(|body| body.size() < 128).map(
+    |body| Bits.to_bytes([body.size()]).append(body),
+  ).append(plain).sort_by(|a, b| Ord.compare(a.size(), b.size())).head()
+}
+
+fn write_plain(weights: Array[Int]) -> Bytes {
+  pairs = List.range(0, (weights.size() + 1) / 2).map(|i| {
+    weights.get(2 * i).or(0) * 16 + weights.get(2 * i + 1).or(0)
+  })
+  Bits.to_bytes([127 + weights.size(), ..pairs])
+}
+
+fn write_weights(weights: Array[Int], log: Int) -> Bytes {
+  size = weights.size()
+  d = Fse.share_out(Fse.tally(weights, MOST_BITS + 1), size, log)
+  e = Fse.encoder(d)
+  last = Fse.start(e, weights.get(size - 1).or(0))
+  before = Fse.start(e, weights.get(size - 2).or(0))
+  # The states take turns, so a step for weight `i` leads to the state of weight `i` + 2.
+  stream = loop back(i: size - 3, near: before, far: last, w: Bits.writer()) {
+    if i < 0 {
+      w.put(far, log).put(near, log)
+    } else {
+      weight = weights.get(i).or(0)
+      width = Fse.width(e, weight, far)
+      bits = Int.bit_and(far, Int.shift_left(1, width) - 1)
+      back(i - 1, Fse.before(e, weight, far, width), near, w.put(bits, width))
+    }
+  }
+  Fse.write(d).append(stream.finish_backward())
+}
+
+## The number of bits that the literals of `counts` take.
+pub fn cost(e: Encoder, counts: Array[Int]) -> Int {
+  List.range(0, counts.size()).fold(from: 0, f: |sum, i| {
+    sum + counts.get(i).or(0) * Int.bit_and(e.codes.get(i).or(0), 15)
+  })
+}
+
+## The stream with the literals from `from` to `to` of `literals` (4.2.2). It is read backwards, so
+## the last one is written first.
+pub fn write(e: Encoder, literals: Array[Int], from: Int, to: Int) -> Bytes {
+  room = Bits.zeros((to - from) * MOST_BITS / 16 + 1)
+  write_back(e.codes, literals, from, to - 1, 0, 0, 0, room)
+}
+
+fn write_back(
+  codes: Array[Int],
+  literals: Array[Int],
+  from: Int,
+  i: Int,
+  rest: Int,
+  bits: Int,
+  count: Int,
+  units: Array[Int],
+) -> Bytes {
+  if bits >= 16 {
+    unit = Int.bit_and(rest, 0xFFFF)
+    after = rest / 0x10000
+    write_back(codes, literals, from, i, after, bits - 16, count + 1, units.set(count, unit))
+  } else if i < from {
+    Bits.stream(units, count, rest, bits)
+  } else {
+    code = codes.get(literals.get(i).or(0)).or(0)
+    more = rest + Int.shift_left(code / 16, bits)
+    write_back(codes, literals, from, i - 1, more, bits + Int.bit_and(code, 15), count, units)
+  }
+}
+
+@test
+fn lengths_of_codes() {
+  assert lengths([1, 1]) == [1, 1]
+  assert lengths([1, 2, 3, 10]) == [3, 3, 2, 1]
+  assert lengths(List.range(0, 256).map(|_| 5)).all(|n| n == 8)
+}
+
+@test
+fn no_code_is_longer_than_the_limit() {
+  # Without a limit the codes for these counts, each the sum of the ones before, have up to 15 bits.
+  counts = List.range(0, 16).map(|i| Int.shift_left(1, i))
+  lengths = lengths(counts)
+  assert lengths.all(|n| n >= 1 && n <= MOST_BITS)
+  assert lengths.fold(from: 0, f: |sum, n| sum + Int.shift_left(1, MOST_BITS - n)) == 2048
+}
+
+# Whether the tree for `counts` has the same codes after it was described and read.
+fn comes_back(counts: List[Int]) -> Bool {
+  e = encoder(Array.from_list(counts))
+  b = describe(e).or(Bytes.empty())
+  words = Bits.words(b, 0, b.size())
+  (d, end) = read(words, 0, b.size()) escape { Damaged(_) -> (Decoder(log: 0, cells: words), 0) }
+  end == b.size()
+    && List.range(0, counts.length()).all(|literal| {
+      code = e.codes.get(literal).or(0)
+      bits = Int.bit_and(code, 15)
+      cell = d.cells.get(Int.shift_left(code / 16, d.log - bits))
+      bits == 0 || cell == Some(literal * 16 + bits)
+    })
+}
+
+@test
+fn trees_come_back() {
+  assert comes_back([1, 1])
+  assert comes_back([0, 7, 0, 0, 1, 3])
+  assert comes_back(List.range(0, 256).map(|i| 1 + i * i))
+  # Nearly all weights are the same, so that weight has more than half of the states.
+  assert comes_back(List.range(0, 128).map(|i| if i % 50 == 3 { 9 } else { 1 }))
+  assert comes_back(List.range(0, 200).map(|i| if i == 199 { 1 } else { 2 }))
+  assert comes_back(List.range(0, 256).map(|i| if i < 8 { 300 } else { 1 }))
+}

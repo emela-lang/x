@@ -1,0 +1,126 @@
+# What is compressed comes back, at every level, and has about the size that one can expect.
+
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Lib.{Best, Default, Fast, Level}
+import Lib
+import Support.{hex, lines, noise, repeated, text}
+import Xxh64
+
+const LEVELS: List[Level] = [Fast, Default, Best]
+
+# The levels at which `data` does not come back.
+fn failures(data: Bytes) -> List[Level] {
+  LEVELS.filter(|level| {
+    back = Some(Lib.decompress(Lib.compress(data, level), limit: data.size())) escape { _ -> None }
+    back != Some(data)
+  })
+}
+
+fn times(data: Bytes, count: Int) -> Bytes {
+  Bytes.concat(List.range(0, count).map(|_| data))
+}
+
+@test
+fn short_data_comes_back() {
+  kinds = [lines(3), repeated("a", 70), repeated("abc", 24), noise(1, 70, 2), noise(2, 70, 256)]
+  wrong = kinds.flat_map(|data| List.range(0, 71).map(|n| data.slice(0, n))).filter(|data| {
+    failures(data) != []
+  })
+  assert wrong == []
+}
+
+@test
+fn every_byte_comes_back() {
+  all = Bytes.from_list(List.range(0, 256)).or(Bytes.empty())
+  assert failures(all) == []
+  assert failures(times(all, 3)) == []
+}
+
+@test
+fn repetitions_come_back() {
+  wrong = [1, 2, 3, 4, 5, 31, 32, 33, 1000, 131071, 131072, 131073].filter(|period| {
+    failures(times(noise(period, period, 256), 3000 / period + 2)) != []
+  })
+  assert wrong == []
+}
+
+# How often the literals come up decides which of the forms of a Huffman code is the shorter one,
+# and how many there are decides how their sizes are written.
+@test
+fn literals_of_all_kinds_come_back() {
+  wrong = [2, 3, 5, 16, 100, 128, 129, 200, 255].flat_map(|below| {
+    [20, 255, 256, 1023, 1024, 16383, 16384, 40000].map(|count| (count, below))
+  }).filter(|(count, below)| failures(noise(count, count, below)) != [])
+  assert wrong == []
+}
+
+@test
+fn data_around_the_size_of_a_block_comes_back() {
+  # A block has at most 131072 bytes.
+  kinds = [repeated("a", 131073), noise(1, 131073, 256), noise(2, 131073, 3)]
+  wrong = kinds.flat_map(|data| [131071, 131072, 131073].map(|n| data.slice(0, n))).filter(
+    |data| failures(data) != [],
+  ).map(|data| data.size())
+  assert wrong == []
+}
+
+@test
+fn a_mixture_comes_back() {
+  data = Bytes.concat(
+    [
+      lines(500),
+      noise(1, 140000, 256),
+      repeated("a", 300000),
+      lines(3000),
+      noise(2, 70000, 16),
+      lines(500),
+    ],
+  )
+  assert failures(data) == []
+}
+
+# ---- What is found and how it is written ----
+
+@test
+fn a_repetition_is_found_up_to_1_mib_back() {
+  start = noise(1, 1048576, 256)
+  again = start.slice(0, 50000)
+  near = Lib.compress(start.append(again), Best)
+  far = Lib.compress(Bytes.concat([start, text("a"), again]), Best)
+  assert near.size() < 1048576 + 200
+  assert far.size() > 1048576 + 50000
+  assert Some(Lib.decompress(near, limit: 1098576)) == Some(start.append(again))
+}
+
+@test
+fn what_does_not_get_shorter_stays_as_it_is() {
+  # The header, the size, a header for each block and the checksum are what is added.
+  assert Lib.compress(noise(1, 200, 256), Best).size() == 200 + 5 + 1 + 3 + 4
+  assert Lib.compress(noise(1, 60000, 256), Best).size() == 60000 + 5 + 2 + 3 + 4
+  assert Lib.compress(noise(1, 200000, 256), Best).size() == 200000 + 5 + 4 + 2 * 3 + 4
+}
+
+@test
+fn a_block_of_the_same_bytes_takes_4_bytes() {
+  one = Lib.compress(repeated("a", 131072), Default).size()
+  assert Lib.compress(repeated("a", 131072 * 6), Default).size() == one + 5 * 4
+}
+
+# A text of words in no order, which is what the levels differ in.
+fn prose(count: Int) -> Bytes {
+  words = ["a ", "the ", "cat ", "dog ", "bird ", "runs ", "sees ", "after ", "and ", "near "]
+  text(noise(3, count, 10).to_list().map(|i| words.get(i).or("")).join(""))
+}
+
+# These numbers change when what `compress` does changes. They must be the same on every target.
+@test
+fn a_higher_level_gives_less_and_the_same_on_every_target() {
+  results = LEVELS.map(|level| {
+    data = Lib.compress(prose(50000), level)
+    (data.size(), Xxh64.low_bits(data))
+  })
+  assert results == [(45833, 828380439), (39198, -1769912173), (33406, -910801237)]
+  assert Lib.compress(text("hello, hello, hello!\n"), Default)
+    == hex("28b52ffd 24 15 850000 48 68656c6c6f2c20210a 01 54 0703 090a 0ddf49f6")
+}

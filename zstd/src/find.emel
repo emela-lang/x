@@ -1,0 +1,293 @@
+# Finds what repeats in the data, and cuts a block into sequences: a run of literals, and then a
+# match, which is a copy of bytes from before.
+#
+# Every position is linked to the last one before it whose five bytes have the same hash. That is
+# done for a whole segment at once, so that the search for matches only reads: an array can only be
+# written in place on JS where a single loop writes it and nothing else does.
+
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes
+import Std.Bytes.{Bytes}
+
+import Bits
+
+## How hard to look for matches.
+pub type Effort(
+  ## The number of earlier positions that are looked at.
+  tries: Int,
+  ## The number of positions after a match at which a better one is looked for.
+  waits: Int,
+  ## A match of this many bytes is taken without looking further.
+  enough: Int,
+  ## After this many bytes without a match, only every second position is searched, after twice as
+  ## many every third, and so on.
+  patience: Int,
+)
+
+## A match goes back at most this many bytes.
+pub const WINDOW: Int = 1048576
+
+## So many bytes are added to an index at once.
+pub const SEGMENT: Int = 1048576
+
+## What is known of the data up to `to`. `words` has the four bytes from each position on, and
+## `links` the last position before it with the same hash, plus 1, or 0. Both have a power of two of
+## places that positions use in turns: enough for what was added last and the WINDOW before it.
+## `heads` has the last position for each hash as `links` has it.
+pub type Index(to: Int, words: Array[Int], links: Array[Int], heads: Array[Int])
+
+## Nothing yet, of data with `size` bytes.
+pub fn empty(size: Int) -> Index {
+  places = Bits.zeros(at_least(256, Int.min(size, WINDOW + SEGMENT)))
+  heads = Bits.zeros(Int.min(places.size(), 131072))
+  Index(to: 0, words: places, links: places, heads:)
+}
+
+# The first of `n`, 2 `n`, 4 `n` and so on that is not less than `size`.
+fn at_least(n: Int, size: Int) -> Int {
+  if n >= size { n } else { at_least(n * 2, size) }
+}
+
+## Adds the bytes of `data` up to `to`, which are at most SEGMENT more.
+pub fn advance(x: Index, data: Bytes, to: Int) -> Index {
+  # What the last four positions have was made without the bytes that come now.
+  start = Int.max(x.to - 4, 0)
+  Index(words:, links:, heads:, ..) = x
+  three = byte_of(data, start)
+    + byte_of(data, start + 1) * 0x100
+    + byte_of(data, start + 2) * 0x10000
+  (words, links, heads) = link(data, start, to, start, three, 0, words, links, heads)
+  Index(to:, words:, links:, heads:)
+}
+
+fn byte_of(data: Bytes, at: Int) -> Int {
+  data.get(at).or(0)
+}
+
+# Fills in the word of the position `at`, whose first three bytes are `three`, and the link of the
+# position before it, whose word is `before`: the hash is of five bytes, and the last one is the
+# byte that is read for the word.
+fn link(
+  data: Bytes,
+  start: Int,
+  to: Int,
+  at: Int,
+  three: Int,
+  before: Int,
+  words: Array[Int],
+  links: Array[Int],
+  heads: Array[Int],
+) -> (Array[Int], Array[Int], Array[Int]) {
+  if at >= to {
+    (words, links, heads)
+  } else {
+    byte = byte_of(data, at + 3)
+    word = three + byte * 0x1000000
+    after = three / 0x100 + byte * 0x10000
+    place = Int.bit_and(at, words.size() - 1)
+    if at == start || at + 3 >= to {
+      link(data, start, to, at + 1, after, word, words.set(place, word), links, heads)
+    } else {
+      # The multiplier is odd and close to 2^32 divided by the golden ratio, which spreads the bits.
+      mixed = (before * 0x61C88647 + byte) * 0x61C88647
+      hash = Int.bit_and(mixed / 0x8000, heads.size() - 1)
+      last = Int.bit_and(at - 1, links.size() - 1)
+      link(
+        data,
+        start,
+        to,
+        at + 1,
+        after,
+        word,
+        words.set(place, word),
+        links.set(last, heads.get(hash).or(0)),
+        heads.set(hash, at),
+      )
+    }
+  }
+}
+
+## The number of bytes, up to `end`, that are the same from `a` and from `b` on, where `a` < `b`.
+pub fn common(x: Index, a: Int, b: Int, end: Int) -> Int {
+  loop go(n: 0) {
+    if b + n >= end {
+      end - b
+    } else {
+      difference = Int.bit_xor(word(x, a + n), word(x, b + n))
+      if difference == 0 {
+        go(n + 4)
+      } else if Int.bit_and(difference, 0xFFFFFF) == 0 {
+        Int.min(n + 3, end - b)
+      } else if Int.bit_and(difference, 0xFFFF) == 0 {
+        Int.min(n + 2, end - b)
+      } else if Int.bit_and(difference, 0xFF) == 0 {
+        Int.min(n + 1, end - b)
+      } else {
+        n
+      }
+    }
+  }
+}
+
+fn word(x: Index, at: Int) -> Int {
+  x.words.get(Int.bit_and(at, x.words.size() - 1)).or(0)
+}
+
+# The last position before `at` with the same hash, or -1.
+fn linked(x: Index, at: Int) -> Int {
+  x.links.get(Int.bit_and(at, x.links.size() - 1)).or(0) - 1
+}
+
+## The byte at `at`.
+pub fn byte(x: Index, at: Int) -> Int {
+  Int.bit_and(word(x, at), 0xFF)
+}
+
+## The sequences of a block, `count` of them.
+pub type Sequences(count: Int, runs: Array[Int], offsets: Array[Int], lengths: Array[Int])
+
+# A match for the bytes at `at`. `gain` is about how many bits it saves. A length of 0 is no match.
+type Match(at: Int, length: Int, offset: Int, gain: Int)
+
+fn nothing() -> Match {
+  Match(at: 0, length: 0, offset: 0, gain: 0)
+}
+
+# What a byte takes as a literal, in bits. This and MATCH are rough: a finer guess hardly changes
+# the size of the result.
+const LITERAL: Int = 6
+
+# What the codes of a match take, in bits. An offset takes as many again as it has.
+const MATCH: Int = 12
+
+## Cuts the bytes from `at` to `end` into sequences. `first` and `second` are the last offsets
+## before them.
+pub fn sequences(
+  x: Index,
+  effort: Effort,
+  at: Int,
+  end: Int,
+  first: Int,
+  second: Int,
+) -> Sequences {
+  # The shortest match has 4 bytes.
+  room = Bits.zeros((end - at) / 4)
+  parse(x, effort, end, at, at, nothing(), first, second, 0, room, room, room)
+}
+
+# Looks for a match at `at`. The bytes before `anchor` are in sequences already. A match that was
+# found is held for a while, because one that starts a little later may save more.
+fn parse(
+  x: Index,
+  effort: Effort,
+  end: Int,
+  at: Int,
+  anchor: Int,
+  held: Match,
+  first: Int,
+  second: Int,
+  count: Int,
+  runs: Array[Int],
+  offsets: Array[Int],
+  lengths: Array[Int],
+) -> Sequences {
+  is_last = at + 4 > end
+  if held.length > 0 && (is_last || at > held.at + effort.waits || held.length >= effort.enough) {
+    # The match can start earlier when the bytes before it are the same too.
+    back = common_before(x, held.at - held.offset, held.at, anchor)
+    next = held.at + held.length
+    is_first = held.offset == first
+    parse(
+      x,
+      effort,
+      end,
+      next,
+      next,
+      nothing(),
+      held.offset,
+      if is_first { second } else { first },
+      count + 1,
+      runs.set(count, held.at - back - anchor),
+      offsets.set(count, held.offset),
+      lengths.set(count, held.length + back),
+    )
+  } else if is_last {
+    Sequences(count:, runs:, offsets:, lengths:)
+  } else {
+    # Right after a match, going on with the same offset would only make that match longer.
+    found = search(x, effort, at, end, if at > anchor { first } else { second })
+    if held.length > 0 {
+      # The bytes that are passed over become literals.
+      is_better = found.gain > held.gain + LITERAL * (at - held.at)
+      held = if is_better { found } else { held }
+      parse(x, effort, end, at + 1, anchor, held, first, second, count, runs, offsets, lengths)
+    } else {
+      # Where nothing has been found for long, the next match is likely far away.
+      step = if found.length > 0 { 1 } else { 1 + (at - anchor) / effort.patience }
+      parse(x, effort, end, at + step, anchor, found, first, second, count, runs, offsets, lengths)
+    }
+  }
+}
+
+# How many bytes before `a` and `b` are the same, without going before `start` from `b`.
+fn common_before(x: Index, a: Int, b: Int, start: Int) -> Int {
+  loop go(n: 0) {
+    if b - n > start && a - n > 0 && byte(x, a - n - 1) == byte(x, b - n - 1) {
+      go(n + 1)
+    } else {
+      n
+    }
+  }
+}
+
+# The best match for the bytes at `at`. The offset `recent` takes no bits of its own.
+fn search(x: Index, effort: Effort, at: Int, end: Int, recent: Int) -> Match {
+  again = if at >= recent && word(x, at - recent) == word(x, at) {
+    length = common(x, at - recent, at, end)
+    Match(at:, length:, offset: recent, gain: length * LITERAL - MATCH / 2)
+  } else {
+    nothing()
+  }
+  if again.length >= effort.enough {
+    again
+  } else {
+    follow(x, effort, at, end, effort.tries, linked(x, at), 3, again)
+  }
+}
+
+# Follows the links from `next` on. `longest` is the length of the longest match so far.
+fn follow(
+  x: Index,
+  effort: Effort,
+  at: Int,
+  end: Int,
+  tries: Int,
+  next: Int,
+  longest: Int,
+  best: Match,
+) -> Match {
+  if next < 0 || next < at - WINDOW || tries == 0 {
+    best
+  } else {
+    after = linked(x, next)
+    # A match that is longer has the same byte after the longest one too.
+    length = if word(x, next + longest - 3) == word(x, at + longest - 3) {
+      common(x, next, at, end)
+    } else {
+      0
+    }
+    if length <= longest {
+      follow(x, effort, at, end, tries - 1, after, longest, best)
+    } else {
+      offset = at - next
+      gain = length * LITERAL - MATCH - Bits.length(offset)
+      found = if gain > best.gain { Match(at:, length:, offset:, gain:) } else { best }
+      if length >= effort.enough {
+        found
+      } else {
+        follow(x, effort, at, end, tries - 1, after, length, found)
+      }
+    }
+  }
+}

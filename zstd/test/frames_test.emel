@@ -1,0 +1,68 @@
+# Frames made by hand, for what the command `zstd` never writes or writes only for large data. It
+# reads each of them to the same content.
+
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Lib
+import Support.{compressed, frame, frame_with, hex, raw, repeated, rle, text}
+
+@test
+fn reads_a_size_in_8_bytes() {
+  data = frame_with("e0 0500000000000000", [raw("hello", True)])
+  assert Lib.decompress(data, limit: 5) == text("hello")
+}
+
+@test
+fn a_dictionary_with_the_number_0_is_none() {
+  data = frame_with("21 00 05", [raw("hello", True)])
+  assert Lib.decompress(data, limit: 5) == text("hello")
+}
+
+@test
+fn blocks_can_be_empty() {
+  data = frame([raw("", False), rle("a", 0, False), raw("hello", False), compressed("00 00")])
+  assert Lib.decompress(data, limit: 5) == text("hello")
+}
+
+@test
+fn reads_frames_one_after_another() {
+  a = frame([raw("ab", True)])
+  b = frame([raw("cd", False), raw("e", True)])
+  assert Lib.decompress(a.append(b), limit: 5) == text("abcde")
+}
+
+@test
+fn skips_what_programs_wrote_for_themselves() {
+  a = frame([raw("ab", True)])
+  first = hex("502a4d18 03000000").append(text("xyz"))
+  last = hex("5f2a4d18 00000000")
+  assert Lib.decompress(Bytes.concat([first, a, last, first, a]), limit: 4) == text("abab")
+  assert Lib.decompress(first, limit: 0) == Bytes.empty()
+}
+
+# The size of the literals has 20 bits.
+@test
+fn reads_the_same_literal_many_times() {
+  data = frame([compressed("8d3801 78 00")])
+  assert Lib.decompress(data, limit: 5000) == repeated("x", 5000)
+}
+
+# The number of sequences has 3 bytes. All of them are the same and have no bits of their own: no
+# literals, the second one of the last offsets, 3 bytes. That offset is 4 at first, and then 1 and 4
+# in turns.
+@test
+fn reads_40000_sequences() {
+  data = frame([raw("abcdefgh", False), compressed("00 ff401d 54 000000 01")])
+  content = text("abcdefghef").append(repeated("g", 119998))
+  assert Lib.decompress(data, limit: 120008) == content
+}
+
+# The window has 1152 bytes, and 1153 come before the match. The offset is written as 3 more than it
+# is: 1024, which the code 10 stands for, and 131 in 10 bits.
+@test
+fn a_match_can_start_at_the_start_of_the_window() {
+  before = [raw("cb", False), rle("a", 1024, False), rle("a", 127, False)]
+  data = frame_with("00 01", before.append([compressed("00 01 54 000a00 8304")]))
+  content = Bytes.concat([text("cb"), repeated("a", 1151), text("baa")])
+  assert Lib.decompress(data, limit: 1156) == content
+}

@@ -1,0 +1,44 @@
+# What a frame has given so far. The matches of a block may copy from anywhere in it, so the bytes
+# are kept in pages of one size, in which a byte is found by its position alone. A page is small
+# because the last one is copied for each block that is added, and a block can be a few bytes.
+
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes
+import Std.Bytes.{Bytes}
+
+const PAGE: Int = 32768
+
+## `last` is the page that is not full yet.
+pub opaque type History(pages: Array[Bytes], last: Bytes)
+
+pub fn empty() -> History {
+  History(pages: Array.empty(), last: Bytes.empty())
+}
+
+pub fn size(h: History) -> Int {
+  h.pages.size() * PAGE + h.last.size()
+}
+
+pub fn add(h: History, block: Bytes) -> History {
+  last = h.last.append(block)
+  full = last.size() / PAGE
+  if full == 0 {
+    History(last:, ..h)
+  } else {
+    pages = List.range(0, full).map(|i| last.slice(i * PAGE, (i + 1) * PAGE))
+    History(
+      pages: h.pages.append(Array.from_list(pages)),
+      last: last.slice(full * PAGE, last.size()),
+    )
+  }
+}
+
+## The byte at `position`, which is less than the size.
+pub fn byte(h: History, position: Int) -> Int {
+  h.pages.get(position / PAGE).or(h.last).get(position % PAGE).or(0)
+}
+
+pub fn to_bytes(h: History) -> Bytes {
+  Bytes.concat(h.pages.to_list().append([h.last]))
+}

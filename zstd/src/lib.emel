@@ -1,0 +1,354 @@
+# Compressed data in the format Zstandard (RFC 8878).
+#
+# ```emela
+# import Std.Bytes.{Bytes}
+# import Zstd.{Default}
+# import Zstd
+#
+# fn pack(text: String) -> Bytes {
+#   Zstd.compress(Bytes.encode_utf8(text), Default)
+# }
+#
+# fn unpack(data: Bytes) -> Option[Bytes] {
+#   Some(Zstd.decompress(data, limit: 10000000)) escape { _ -> None }
+# }
+# ```
+#
+# These are pure functions from Bytes to Bytes, with all of the data in memory. Decompressing takes
+# the most bytes that the result may have, because a small input can stand for a very large one:
+# 1 GB of zeros is 32 kB of Zstandard.
+
+import Std.Bytes
+import Std.Bytes.{Bytes}
+
+import Bits
+import Bits.{Damaged}
+import Block
+import Block.{Memory, Recent}
+import Encode
+import Find
+import Find.{Effort, Index, SEGMENT, WINDOW}
+import History
+import History.{History}
+import Xxh64
+
+## How much work to put into a small result. The result decompresses to the same data in any case.
+pub enum Level {
+  ## Looks for repetitions in few places.
+  Fast
+  ## Looks for repetitions where most of them are found.
+  Default
+  ## Looks for repetitions in many places.
+  Best
+}
+  derive Eq, Show
+
+## There is no Zstandard frame at the byte `offset`, where one has to start.
+pub error NotZstd(offset: Int)
+  derive Eq, Show
+
+## The data ends before the frame that starts at the byte `offset` is complete.
+pub error Truncated(offset: Int)
+  derive Eq, Show
+
+## The frame breaks a rule of the format in its header or its block at the byte `offset`.
+pub error Malformed(message: String, offset: Int)
+  derive Eq, Show
+
+## The frame that starts at the byte `offset` gives other bytes than the ones that were compressed.
+pub error ChecksumMismatch(offset: Int)
+  derive Eq, Show
+
+## The frame that starts at the byte `offset` was compressed with the dictionary that has this
+## number. A number of 2^31 or more is below 0 here.
+pub error DictionaryNeeded(id: Int, offset: Int)
+  derive Eq, Show
+
+## The data decompresses to more than `limit` bytes.
+pub error TooLarge(limit: Int)
+  derive Eq, Show
+
+# 0xFD2FB528, the lowest byte first (RFC 8878, 3.1.1).
+const MAGIC: Bytes = Bytes.hex("28b52ffd")
+
+# The end of 0x184D2A50 to 0x184D2A5F, one of which starts a skippable frame (3.1.2).
+const SKIPPABLE: Bytes = Bytes.hex("2a4d18")
+
+# A block gives at most this many bytes, or the size of the window if that is less (3.1.1.2.4).
+const MOST_BLOCK: Int = 131072
+
+## `data` as one Zstandard frame, which has the size and a checksum of the data. The result depends
+## only on the data and the level.
+pub fn compress(data: Bytes, level: Level) -> Bytes {
+  effort = level match {
+    Fast    -> Effort(tries: 1, waits: 0, enough: 32, patience: 32)
+    Default -> Effort(tries: 4, waits: 2, enough: 64, patience: 64)
+    Best    -> Effort(tries: 128, waits: 2, enough: 256, patience: 256)
+  }
+  write_frame(data, effort)
+}
+
+fn write_frame(data: Bytes, effort: Effort) -> Bytes {
+  checksum = Xxh64.low_bits(data)
+  start = Recent(first: 1, second: 4, third: 8)
+  parts = write_blocks(
+    data,
+    effort,
+    0,
+    0,
+    Find.empty(data.size()),
+    start,
+    [write_header(data.size())],
+  )
+  Bytes.concat([to_little_endian(checksum, 4), ..parts].reverse())
+}
+
+# The header of a frame with `size` bytes and a checksum (3.1.1.1).
+fn write_header(size: Int) -> Bytes {
+  is_single = size <= WINDOW
+  single = if is_single { 0x20 } else { 0 }
+  # The size of the window is written unless it is the size of the content.
+  window = if is_single { [] } else { [(Bits.length(WINDOW) - 11) * 8] }
+  (flag, number, width) = if size < 256 {
+    (0, size, 1)
+  } else if size < 65792 {
+    (1, size - 256, 2)
+  } else {
+    (2, size, 4)
+  }
+  head = Bits.to_bytes([flag * 64 + single + 4, ..window])
+  Bytes.concat([MAGIC, head, to_little_endian(number, width)])
+}
+
+# The blocks from `at` on, the last one first.
+fn write_blocks(
+  data: Bytes,
+  effort: Effort,
+  at: Int,
+  indexed: Int,
+  index: Index,
+  recent: Recent,
+  acc: List[Bytes],
+) -> List[Bytes] {
+  if at == indexed && at < data.size() {
+    to = Int.min(at + SEGMENT, data.size())
+    write_blocks(data, effort, at, to, Find.advance(index, data, to), recent, acc)
+  } else {
+    to = Int.min(at + MOST_BLOCK, data.size())
+    (kind, content, recent) = write_block(data, effort, at, to, index, recent)
+    last = if to == data.size() { 1 } else { 0 }
+    size = if kind == 2 { content.size() } else { to - at }
+    parts = [content, to_little_endian(last + kind * 2 + size * 8, 3), ..acc]
+    if last == 1 { parts } else { write_blocks(data, effort, to, indexed, index, recent, parts) }
+  }
+}
+
+# The type and the content of the block from `from` to `to`, and the last offsets after it. The
+# first block is not an RLE block (type 1) even when all of its bytes are the same: zstd 1.4.3 and
+# some releases before it do not read a frame of several blocks that starts with one.
+fn write_block(
+  data: Bytes,
+  effort: Effort,
+  from: Int,
+  to: Int,
+  index: Index,
+  recent: Recent,
+) -> (Int, Bytes, Recent) {
+  size = to - from
+  if from > 0 && size > 1 && index.common(from, from + 1, to) == size - 1 {
+    (1, data.slice(from, from + 1), recent)
+  } else {
+    Encode.encode(index, effort, from, to, recent) match {
+      Some((content, recent)) -> (2, content, recent)
+      None                    -> (0, data.slice(from, to), recent)
+    }
+  }
+}
+
+fn to_little_endian(number: Int, size: Int) -> Bytes {
+  Bits.to_bytes(
+    List.range(0, size).map(|i| {
+      Int.bit_and(Int.shift_right_unsigned(number, i * 8), 0xFF)
+    }),
+  )
+}
+
+## The content of `data`, at most `limit` bytes: of all its frames, one after another. Skippable
+## frames, which hold what a program wrote for itself, give nothing. The checksum of a frame that
+## has one is checked.
+pub fn decompress(data: Bytes, limit: Int) -> Bytes
+  fails NotZstd | Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
+  # A stream of skippable frames alone has no block at which to check the limit.
+  if limit < 0 { fail TooLarge(limit:) }
+  frames(data, 0, limit, limit, []) match {
+    [content] -> content
+    contents  -> Bytes.concat(contents.reverse())
+  }
+}
+
+# The contents of the frames from `at` on, the last one first. `left` is what is left of `limit`.
+fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List[Bytes]
+  fails NotZstd | Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
+  magic = data.slice(at, at + 4)
+  if magic.is_empty() && at > 0 {
+    acc
+  } else if magic == MAGIC.slice(0, magic.size()) {
+    if magic.size() < 4 {
+      fail Truncated(offset: at)
+    }
+    (content, end) = frame(data, at, limit, left)
+    frames(data, end, limit, left - content.size(), [content, ..acc])
+  } else if magic.get(0).or(0) / 16 == 5
+    && magic.slice(1, 4) == SKIPPABLE.slice(0, magic.size() - 1) {
+    size = little_endian(data, at + 4, 4)
+    if size < 0 || size > data.size() - at - 8 {
+      fail Truncated(offset: at)
+    }
+    frames(data, at + 8 + size, limit, left, acc)
+  } else {
+    fail NotZstd(offset: at)
+  }
+}
+
+# What the header of a frame says (3.1.1.1), and the offset of the first block.
+type Header(size: Option[Int], window: Int, has_checksum: Bool, end: Int)
+
+fn header(data: Bytes, start: Int, limit: Int, left: Int) -> Header
+  fails Truncated | Malformed | DictionaryNeeded | TooLarge {
+  at = start + 4
+  descriptor = data.get(at).or(0)
+  is_single = Int.bit_and(descriptor, 0x20) != 0
+  id_bytes = [0, 1, 2, 4].get(Int.bit_and(descriptor, 3)).or(0)
+  size_bytes = [if is_single { 1 } else { 0 }, 2, 4, 8].get(descriptor / 64).or(0)
+  id_at = at + (if is_single { 1 } else { 2 })
+  size_at = id_at + id_bytes
+  end = size_at + size_bytes
+  if end > data.size() {
+    fail Truncated(offset: start)
+  }
+  if Int.bit_and(descriptor, 8) != 0 {
+    fail Malformed(message: "the header has a reserved bit set", offset: at)
+  }
+  id = little_endian(data, id_at, id_bytes)
+  if id != 0 {
+    fail DictionaryNeeded(id:, offset: start)
+  }
+  size = if size_bytes == 0 {
+    None
+  } else {
+    low = little_endian(data, size_at, Int.min(size_bytes, 4))
+    size = if size_bytes == 2 { low + 256 } else { low }
+    if size < 0 || size > left || little_endian(data, size_at + 4, size_bytes - 4) != 0 {
+      fail TooLarge(limit:)
+    }
+    Some(size)
+  }
+  window = if is_single { size.or(0) } else { window_size(data.get(at + 1).or(0)) }
+  Header(size:, window:, has_checksum: Int.bit_and(descriptor, 4) != 0, end:)
+}
+
+# The size of the window (3.1.1.1.2), or the largest Int when it is more than that.
+fn window_size(descriptor: Int) -> Int {
+  exponent = descriptor / 8
+  if exponent > 20 {
+    0x7FFFFFFF
+  } else {
+    base = Int.shift_left(1, 10 + exponent)
+    base + base / 8 * Int.bit_and(descriptor, 7)
+  }
+}
+
+# The content of the frame at `start`, and the offset after the frame.
+fn frame(data: Bytes, start: Int, limit: Int, left: Int) -> (Bytes, Int)
+  fails Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
+  header = header(data, start, limit, left)
+  (history, end) = blocks(
+    data,
+    start,
+    header,
+    header.end,
+    limit,
+    left,
+    History.empty(),
+    Block.no_memory(),
+  )
+  if header.size.or(history.size()) != history.size() {
+    fail Malformed(message: "the frame gives fewer bytes than its header says", offset: start)
+  }
+  content = history.to_bytes()
+  if header.has_checksum {
+    if end + 4 > data.size() {
+      fail Truncated(offset: start)
+    }
+    if little_endian(data, end, 4) != Xxh64.low_bits(content) {
+      fail ChecksumMismatch(offset: start)
+    }
+    (content, end + 4)
+  } else {
+    (content, end)
+  }
+}
+
+# Adds the blocks from `at` on to `history`, and gives the offset after the last one.
+fn blocks(
+  data: Bytes,
+  start: Int,
+  header: Header,
+  at: Int,
+  limit: Int,
+  left: Int,
+  history: History,
+  memory: Memory,
+) -> (History, Int) fails Truncated | Malformed | TooLarge {
+  body = at + 3
+  head = little_endian(data, at, 3)
+  kind = Int.bit_and(head / 2, 3)
+  size = head / 8
+  end = body + (if kind == 1 { 1 } else { size })
+  if end > data.size() {
+    fail Truncated(offset: start)
+  }
+  most = Int.min(header.window, MOST_BLOCK)
+  if size > most {
+    fail Malformed(message: "a block has more than #{most} bytes", offset: at)
+  }
+  (block, memory) = if kind == 0 {
+    (data.slice(body, end), memory)
+  } else if kind == 1 {
+    (repeat(data.slice(body, end), size), memory)
+  } else if kind == 2 {
+    Block.decode(data, body, end, most, header.window, history, memory) escape {
+      Damaged(message:) -> fail Malformed(message:, offset: at)
+    }
+  } else {
+    fail Malformed(message: "a block has the reserved type 3", offset: at)
+  }
+  if block.size() > header.size.or(left) - history.size() {
+    header.size match {
+      Some(_) -> fail Malformed(
+        message: "the frame gives more bytes than its header says",
+        offset: at,
+      )
+      None -> fail TooLarge(limit:)
+    }
+  }
+  history = history.add(block)
+  if Int.bit_and(head, 1) == 1 {
+    (history, end)
+  } else {
+    blocks(data, start, header, end, limit, left, history, memory)
+  }
+}
+
+# `byte` `count` times. Doubling it takes few steps, and the rest is copying memory.
+fn repeat(byte: Bytes, count: Int) -> Bytes {
+  if byte.size() >= count { byte.slice(0, count) } else { repeat(byte.append(byte), count) }
+}
+
+# The number in the `size` bytes (up to 4) at `at`, the lowest byte first. The bits are taken as
+# they are, so 4 bytes can give a number below 0. Bytes that `data` does not have are zeros.
+fn little_endian(data: Bytes, at: Int, size: Int) -> Int {
+  loop add(i: size - 1, sum: 0) {
+    if i < 0 { sum } else { add(i - 1, sum * 256 + data.get(at + i).or(0)) }
+  }
+}
