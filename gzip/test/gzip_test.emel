@@ -1,0 +1,263 @@
+# The gzip format (RFC 1952). HELLO and NAMED were made by GNU gzip 1.14,
+#
+#   printf 'hello, hello, hello!\n' > hello.txt
+#   gzip -c < hello.txt
+#   gzip -9 -c hello.txt
+#
+# with 2026-01-02 03:04:05 UTC as the time of the file. The command does not write the other fields of
+# the header, so FULL and LATIN were put together with Python, which reads them, as `gzip -d` does.
+
+import Std.Bytes.{Bytes}
+import Std.Exit.{Failure, Success}
+import Std.Exit
+import Std.Instant.{Instant}
+import Std.Instant
+import Lib.{
+  BadBlock,
+  BadChecksum,
+  BadHeader,
+  BadSize,
+  Best,
+  Default,
+  Fast,
+  Header,
+  InvalidData,
+  NeedsDictionary,
+  Stored,
+  TooLarge,
+  TrailingData,
+  Truncated,
+}
+import Lib
+import Support.{Fine, Invalid, Larger, Outcome, filled, hex, outcome, text}
+
+const HELLO: Bytes = hex(["1f8b0800000000000003cb48cdc9c9d751c840a214b90063e29b7a15000000"])
+
+const NAMED: Bytes = hex(
+  ["1f8b0808a5355769020368656c6c6f2e74787400", "cb48cdc9c9d751c840a214b90063e29b7a15000000"],
+)
+
+# All flags, an extra field of 8 bytes, a name, a comment, and a checksum of the header.
+const FULL: Bytes = hex(
+  [
+    "1f8b081fa53557690003",
+    "0800456d040064617461",
+    "68656c6c6f2e74787400",
+    "6120636f6d6d656e7400",
+    "6890",
+    "cb48cdc9c9d751c840a214b90063e29b7a15000000",
+  ],
+)
+
+const LATIN: Bytes = hex(
+  ["1f8b0808000000000003", "636166e92e74787400", "cb48cdc9c9d751c840a214b90063e29b7a15000000"],
+)
+
+const EMPTY: Bytes = hex(["1f8b080000000000000303000000000000000000"])
+
+const NO_HEADER: Header = Header(name: None, comment: None, modified: None, extra: Bytes.empty())
+
+fn hello() -> Bytes {
+  text("hello, hello, hello!\n")
+}
+
+fn unpack(data: Bytes) -> Outcome {
+  outcome(|| Lib.decompress(data, 100000))
+}
+
+# `data` with another byte at `at`.
+fn with_byte(data: Bytes, at: Int, byte: String) -> Bytes {
+  Bytes.concat([data.slice(0, at), hex([byte]), data.slice(at + 1, data.size())])
+}
+
+@test
+fn reads_what_the_command_writes() {
+  assert unpack(HELLO) == Fine(hello())
+  assert unpack(NAMED) == Fine(hello())
+  assert unpack(EMPTY) == Fine(Bytes.empty())
+}
+
+@test
+fn reads_every_field_of_the_header() {
+  assert Lib.header(HELLO) == NO_HEADER
+  modified = seconds(1767323045)
+  assert Lib.header(NAMED) == Header(name: Some("hello.txt"), modified:, ..NO_HEADER)
+  assert Lib.header(FULL)
+    == Header(
+      name: Some("hello.txt"),
+      comment: Some("a comment"),
+      modified:,
+      extra: hex(["456d040064617461"]),
+    )
+  assert unpack(FULL) == Fine(hello())
+}
+
+@test
+fn reads_names_in_utf_8_and_in_latin_1() {
+  assert Lib.header(LATIN) == Header(name: Some("café.txt"), ..NO_HEADER)
+  assert unpack(LATIN) == Fine(hello())
+  utf8 = hex(["1f8b0808000000000003", "636166c3a92e74787400"]).append(HELLO.slice(10, HELLO.size()))
+  assert Lib.header(utf8) == Header(name: Some("café.txt"), ..NO_HEADER)
+}
+
+@test
+fn reads_times_after_2038() {
+  data = Bytes.concat([HELLO.slice(0, 4), hex(["ffffffff"]), HELLO.slice(8, HELLO.size())])
+  last = seconds(4294967295)
+  assert Lib.header(data) == Header(modified: last, ..NO_HEADER)
+}
+
+@test
+fn reads_all_members() {
+  assert unpack(Bytes.concat([HELLO, EMPTY, FULL, HELLO]))
+    == Fine(Bytes.concat([hello(), hello(), hello()]))
+}
+
+@test
+fn skips_zeros_between_and_after_the_members() {
+  zeros = filled(0, 1000)
+  assert unpack(HELLO.append(hex(["00"]))) == Fine(hello())
+  assert unpack(Bytes.concat([HELLO, zeros, HELLO, zeros])) == Fine(hello().append(hello()))
+}
+
+@test
+fn refuses_other_data_after_a_member() {
+  assert unpack(HELLO.append(text("more"))) == Invalid(TrailingData, 31)
+  assert unpack(Bytes.concat([HELLO, HELLO, hex(["0000"]), text("more")]))
+    == Invalid(TrailingData, 64)
+  assert unpack(HELLO.append(hex(["1f8c"]))) == Invalid(TrailingData, 31)
+}
+
+@test
+fn refuses_a_header_that_breaks_a_rule() {
+  other = BadHeader("this is not gzip data, which starts with 1f 8b")
+  assert unpack(text("hello")) == Invalid(other, 0)
+  assert unpack(with_byte(HELLO, 1, "9d")) == Invalid(other, 0)
+  assert unpack(with_byte(HELLO, 2, "07"))
+    == Invalid(BadHeader("the method 7 is not DEFLATE, 8"), 2)
+  assert unpack(with_byte(HELLO, 3, "20")) == Invalid(BadHeader("the header has unknown flags"), 3)
+  # Another byte in the name.
+  assert unpack(with_byte(FULL, 20, "48"))
+    == Invalid(BadHeader("the checksum of the header does not match"), 40)
+}
+
+@test
+fn refuses_what_does_not_match_the_data() {
+  assert unpack(with_byte(HELLO, 23, "64")) == Invalid(BadChecksum, 23)
+  assert unpack(with_byte(HELLO, 30, "01")) == Invalid(BadSize, 27)
+  assert unpack(with_byte(HELLO, 10, "07"))
+    == Invalid(BadBlock("a block has the reserved type 3"), 10)
+}
+
+@test
+fn header_reads_only_the_header() {
+  assert Lib.header(FULL.slice(0, 42)) == Lib.header(FULL)
+  assert outcome(|| {
+    Lib.header(text("hello"))
+    Bytes.empty()
+  })
+    == Invalid(BadHeader("this is not gzip data, which starts with 1f 8b"), 0)
+}
+
+@test
+fn notices_the_end_of_the_data_at_every_byte() {
+  data = FULL.append(HELLO)
+  others = List.range(0, data.size()).filter(|n| {
+    expected = if n == FULL.size() { Fine(hello()) } else { Invalid(Truncated, n) }
+    unpack(data.slice(0, n)) != expected
+  })
+  assert others == []
+}
+
+@test
+fn the_limit_is_for_all_members_together() {
+  data = HELLO.append(HELLO)
+  assert Lib.decompress(data, limit: 42).size() == 42
+  assert outcome(|| Lib.decompress(data, limit: 41)) == Larger(41)
+  assert outcome(|| Lib.decompress(data, limit: 0)) == Larger(0)
+  assert Lib.decompress(EMPTY, limit: 0) == Bytes.empty()
+}
+
+@test
+fn stops_a_bomb_at_the_limit() {
+  # 100 MB of zeros in less than 200 kB.
+  megabyte = Lib.compress(filled(0, 1000000), Default)
+  bomb = Bytes.concat(List.range(0, 100).map(|_| megabyte))
+  assert bomb.size() < 200000
+  assert outcome(|| Lib.decompress(bomb, limit: 1500000)) == Larger(1500000)
+}
+
+@test
+fn compress_writes_nothing_but_the_data_into_the_header() {
+  assert Lib.compress(hello(), Default)
+    == hex(["1f8b08000000000000ff", "cb48cdc9c9d75140a614b90063e29b7a15000000"])
+  assert Lib.compress(hello(), Stored)
+    == hex(
+      [
+        "1f8b08000000000004ff",
+        "011500eaff68656c6c6f2c2068656c6c6f2c2068656c6c6f210a",
+        "63e29b7a15000000",
+      ],
+    )
+  assert Lib.compress(hello(), Fast).slice(0, 10) == hex(["1f8b08000000000004ff"])
+  assert Lib.compress(hello(), Best).slice(0, 10) == hex(["1f8b08000000000002ff"])
+}
+
+@test
+fn compress_with_header_writes_what_header_reads() {
+  headers = [
+    NO_HEADER,
+    Header(name: Some("日本語.txt"), ..NO_HEADER),
+    Header(name: Some(""), comment: Some("two\nlines"), ..NO_HEADER),
+    Header(modified: seconds(4294967295), ..NO_HEADER),
+    Header(name: Some("a"), comment: Some("b"), modified: seconds(1), extra: filled(7, 65535)),
+  ]
+  wrong = headers.filter(|header| {
+    data = Lib.compress_with_header(hello(), Default, header)
+    Lib.header(data) != header || Lib.decompress(data, 100) != hello()
+  })
+  assert wrong == []
+}
+
+fn seconds(n: Int64) -> Option[Instant] {
+  Some(Instant.from_unix_milliseconds(n * 1000))
+}
+
+@test
+fn a_time_is_cut_to_whole_seconds() {
+  back = |ms| {
+    modified = Some(Instant.from_unix_milliseconds(ms))
+    Lib.header(Lib.compress_with_header(hello(), Fast, Header(modified:, ..NO_HEADER))).modified
+  }
+  assert back(1999) == seconds(1)
+  # 0 stands for no time.
+  assert back(999) == None
+}
+
+@test
+fn a_header_with_what_the_format_cannot_hold_is_a_defect() {
+  headers = [
+    Header(name: Some("a\u{0}b"), ..NO_HEADER),
+    Header(comment: Some("\u{0}"), ..NO_HEADER),
+    Header(modified: seconds(-1), ..NO_HEADER),
+    Header(modified: seconds(4294967296), ..NO_HEADER),
+    Header(extra: filled(0, 65536), ..NO_HEADER),
+  ]
+  taken = headers.filter(|header| {
+    Exit.attempt(|| Lib.compress_with_header(hello(), Fast, header)) match {
+      Success(_) -> True
+      Failure(_) -> False
+    }
+  })
+  assert taken == []
+}
+
+@test
+fn errors_say_what_is_wrong() {
+  shown = |reason| InvalidData(reason:, offset: 7).show()
+  assert shown(Truncated) == "the data ends before it is complete (at byte 7)"
+  assert shown(BadBlock("a block has the reserved type 3"))
+    == "a block has the reserved type 3 (at byte 7)"
+  assert shown(NeedsDictionary(-1))
+    == "the data needs the dictionary with the Adler-32 ffffffff (at byte 7)"
+}

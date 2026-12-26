@@ -1,0 +1,503 @@
+# The decoder of DEFLATE (RFC 1951).
+
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+import Huffman.{BadCode, Decoder, NONE}
+import Huffman
+import Symbols.{
+  DISTANCE_BASES,
+  DISTANCE_EXTRAS,
+  END_OF_BLOCK,
+  FIXED_DISTANCE_LENGTHS,
+  FIXED_LITERAL_LENGTHS,
+  LENGTH_BASES,
+  LENGTH_EXTRAS,
+  LENGTHS_ORDER,
+  repeat,
+}
+
+## The data ends before the stream does.
+pub error Truncated
+
+## The stream breaks a rule at the offset.
+pub error Malformed(message: String, offset: Int)
+
+## The stream has more in it than the limit allows.
+pub error Full
+
+## What a stream has in it, and the offset of the first byte after it.
+pub type Inflated(bytes: Bytes, end: Int)
+
+# A match goes back at most 32768 bytes.
+const WINDOW: Int = 32768
+
+const LAST: Int = 32767
+
+# The input. The low `count` bits of `bits` are loaded and not used yet, and `at` is the next byte
+# to load. Bytes after the end are loaded as 0, so that running out of input is looked at only where
+# the decoder stops for another reason.
+type Input(data: Bytes, at: Int, bits: Int, count: Int)
+
+# A block after its header. A stored one has no codes and `size` bytes.
+type Block(coded: Bool, literals: Decoder, distances: Decoder, size: Int, last: Bool)
+
+# Where the decoder is. `ring` has the last bytes of the output, the one at position `p` at
+# `p % WINDOW`. Positions start again at `WINDOW` when the ring is full, so `written` says only how
+# far a match may go back. `left` bytes are still to be copied, from the input if `distance` is 0.
+type State(
+  input: Input,
+  ring: Array[Int],
+  written: Int,
+  block: Block,
+  left: Int,
+  distance: Int,
+  ended: Bool,
+)
+
+## Decompresses the stream that starts at the offset `from` of `data`, as if `dictionary` had been
+## written before it. A zlib header may promise a shorter window than the ring.
+pub fn inflate(data: Bytes, from: Int, dictionary: Bytes, limit: Int, window: Int) -> Inflated
+  fails Truncated | Malformed | Full {
+  start = primed(Input(data:, at: from, bits: 0, count: 0), dictionary)
+  loop go(state: start, room: limit, chunks: []) {
+    now = filled(state, window)
+    if overrun(now.input) {
+      fail Truncated
+    }
+    size = now.written - state.written
+    if size > room {
+      fail Full
+    }
+    first = state.written.bit_and(LAST)
+    all = [bytes(now.ring.slice(first, first + size)), ..chunks]
+    if now.ended {
+      Inflated(bytes: Bytes.concat(all.reverse()), end: boundary(now.input))
+    } else if now.written < WINDOW {
+      ring = now.ring.append(repeat(0, now.ring.size()))
+      go(State(ring:, ..now), room - size, all)
+    } else {
+      go(State(written: WINDOW, ..now), room - size, all)
+    }
+  }
+}
+
+# The state before the first block, with the end of the dictionary in the ring. Without one, the
+# ring starts small and is doubled when it is full, so that a short stream does not pay for a whole
+# window.
+fn primed(input: Input, dictionary: Bytes) -> State {
+  size = dictionary.size()
+  n = Int.min(size, WINDOW)
+  ring = if n == 0 {
+    repeat(0, 1024)
+  } else {
+    Array.from_list(List.map(List.range(size - n, size - n + WINDOW), |i| dictionary.get(i).or(0)))
+  }
+  State(input:, ring:, written: n, block: NOTHING, left: 0, distance: 0, ended: False)
+}
+
+fn bytes(xs: Array[Int]) -> Bytes {
+  Bytes.from_list(xs.to_list()) match {
+    Some(b) -> b
+    None    -> panic("a value that is not a byte in the output")
+  }
+}
+
+# Decodes until the ring is full or the stream ends. One loop reads the blocks and what is in them,
+# because on js every loop that writes to an array copies it once: with a loop for each block, a
+# stream of small blocks would spend its time on copies of the ring.
+fn filled(state: State, window: Int) -> State fails Truncated | Malformed {
+  data = state.input.data
+  full = state.written + state.ring.size() - state.written.bit_and(LAST)
+  loop go(
+    ring: state.ring,
+    written: state.written,
+    at: state.input.at,
+    bits: state.input.bits,
+    count: state.input.count,
+    left: state.left,
+    distance: state.distance,
+    coded: state.block.coded,
+    last: state.block.last,
+    literals: state.block.literals,
+    distances: state.block.distances,
+  ) {
+    if written == full {
+      State(
+        input: Input(data:, at:, bits:, count:),
+        ring:,
+        written:,
+        block: Block(coded:, literals:, distances:, size: 0, last:),
+        left:,
+        distance:,
+        ended: False,
+      )
+    } else if left > 0 {
+      byte = if distance > 0 {
+        ring.get((written - distance).bit_and(LAST)).or(0)
+      } else {
+        data.get(at).or(0)
+      }
+      go(
+        ring.set(written.bit_and(LAST), byte),
+        written + 1,
+        if distance > 0 { at } else { at + 1 },
+        bits,
+        count,
+        left - 1,
+        distance,
+        coded,
+        last,
+        literals,
+        distances,
+      )
+    } else if coded {
+      bits1 = more_bits(data, at, bits, count)
+      at1 = more_at(at, count)
+      count1 = more_count(count)
+      e = entry(literals, bits1)
+      n = e.bit_and(15)
+      value = e.shift_right_unsigned(8)
+      if value < 256 {
+        go(
+          ring.set(written.bit_and(LAST), value),
+          written + 1,
+          at1,
+          bits1.shift_right_unsigned(n),
+          count1 - n,
+          0,
+          0,
+          coded,
+          last,
+          literals,
+          distances,
+        )
+      } else if value == 256 {
+        go(
+          ring,
+          written,
+          at1,
+          bits1.shift_right_unsigned(n),
+          count1 - n,
+          0,
+          0,
+          False,
+          last,
+          literals,
+          distances,
+        )
+      } else if e < 0 {
+        fail malformed(
+          Input(data:, at: at1, bits: bits1, count: count1),
+          n,
+          "a code stands for no literal and no length",
+        )
+      } else {
+        # The length: the rest of its value is in the extra bits.
+        bits2 = bits1.shift_right_unsigned(n)
+        count2 = count1 - n
+        bits3 = more_bits(data, at1, bits2, count2)
+        at3 = more_at(at1, count2)
+        count3 = more_count(count2)
+        x = e.shift_right(4).bit_and(15)
+        length = value - 256 + bits3.bit_and(Int.shift_left(1, x) - 1)
+        bits4 = bits3.shift_right_unsigned(x)
+        count4 = count3 - x
+        # The distance.
+        bits5 = more_bits(data, at3, bits4, count4)
+        at5 = more_at(at3, count4)
+        count5 = more_count(count4)
+        d = entry(distances, bits5)
+        m = d.bit_and(15)
+        if d < 0 {
+          fail malformed(
+            Input(data:, at: at5, bits: bits5, count: count5),
+            m,
+            "a code stands for no distance",
+          )
+        }
+        bits6 = bits5.shift_right_unsigned(m)
+        count6 = count5 - m
+        bits7 = more_bits(data, at5, bits6, count6)
+        at7 = more_at(at5, count6)
+        count7 = more_count(count6)
+        y = d.shift_right(4).bit_and(15)
+        distance = d.shift_right(8) + bits7.bit_and(Int.shift_left(1, y) - 1)
+        if distance > window {
+          fail malformed(
+            Input(data:, at: at7, bits: bits7, count: count7),
+            y,
+            "a match goes back #{distance} bytes, beyond the window of #{window} bytes",
+          )
+        }
+        if distance > written {
+          fail malformed(
+            Input(data:, at: at7, bits: bits7, count: count7),
+            y,
+            "a match goes back #{distance} bytes, to before the start of the data",
+          )
+        }
+        go(
+          ring,
+          written,
+          at7,
+          bits7.shift_right_unsigned(y),
+          count7 - y,
+          length,
+          distance,
+          coded,
+          last,
+          literals,
+          distances,
+        )
+      }
+    } else if last {
+      State(
+        input: Input(data:, at:, bits:, count:),
+        ring:,
+        written:,
+        block: NOTHING,
+        left: 0,
+        distance: 0,
+        ended: True,
+      )
+    } else {
+      (block, next) = opened(Input(data:, at:, bits:, count:))
+      go(
+        ring,
+        written,
+        next.at,
+        next.bits,
+        next.count,
+        block.size,
+        0,
+        block.coded,
+        block.last,
+        block.literals,
+        block.distances,
+      )
+    }
+  }
+}
+
+# Two more bytes when fewer than 16 bits are loaded: enough for a codeword, and for the extra bits.
+fn more_bits(data: Bytes, at: Int, bits: Int, count: Int) -> Int {
+  if count < 16 {
+    two = data.get(at).or(0) + data.get(at + 1).or(0) * 256
+    bits.bit_or(two.shift_left(count))
+  } else {
+    bits
+  }
+}
+
+fn more_at(at: Int, count: Int) -> Int {
+  if count < 16 { at + 2 } else { at }
+}
+
+fn more_count(count: Int) -> Int {
+  if count < 16 { count + 16 } else { count }
+}
+
+# The error for a rule that the next `n` bits break. If some of them are after the end of the data,
+# they are not known, and the error is that the data ends.
+fn malformed(input: Input, n: Int, message: String) -> Malformed fails Truncated {
+  if overrun(skip(input, n)) {
+    fail Truncated
+  }
+  Malformed(message:, offset: input.at - (input.count + 7) / 8)
+}
+
+# Whether bits after the end of the data were used.
+fn overrun(input: Input) -> Bool {
+  input.at - input.data.size() > input.count / 8
+}
+
+# The offset of the first byte of which no bit was used.
+fn boundary(input: Input) -> Int {
+  input.at - input.count / 8
+}
+
+# With at least 25 bits loaded.
+fn loaded(input: Input) -> Input {
+  if input.count > 24 {
+    input
+  } else {
+    byte = input.data.get(input.at).or(0)
+    loaded(
+      Input(
+        at: input.at + 1,
+        bits: input.bits.bit_or(byte.shift_left(input.count)),
+        count: input.count + 8,
+        ..input,
+      ),
+    )
+  }
+}
+
+fn skip(input: Input, n: Int) -> Input {
+  Input(bits: input.bits.shift_right_unsigned(n), count: input.count - n, ..input)
+}
+
+# The next block, and the input after its header.
+fn opened(input: Input) -> (Block, Input) fails Truncated | Malformed {
+  start = loaded(input)
+  last = start.bits.bit_and(1) == 1
+  body = skip(start, 3)
+  start.bits.shift_right(1).bit_and(3) match {
+    0 -> {
+      (size, next) = stored(body)
+      (Block(size:, last:, ..NOTHING), next)
+    }
+    1 -> (
+      Block(coded: True, literals: FIXED_LITERALS, distances: FIXED_DISTANCES, size: 0, last:),
+      body,
+    )
+    2 -> {
+      (literals, distances, next) = codes(body)
+      (Block(coded: True, literals:, distances:, size: 0, last:), next)
+    }
+    _ -> fail malformed(start, 3, "a block has the reserved type 3")
+  }
+}
+
+const NOTHING: Block = Block(
+  coded: False,
+  literals: FIXED_LITERALS,
+  distances: FIXED_DISTANCES,
+  size: 0,
+  last: False,
+)
+
+# The size of a stored block (RFC 1951, 3.2.4), and the input at its first byte, which is known to
+# have all of them.
+fn stored(input: Input) -> (Int, Input) fails Truncated | Malformed {
+  at = boundary(input)
+  byte = |i| input.data.get(at + i).or(0)
+  size = byte(0) + byte(1) * 256
+  check = byte(2) + byte(3) * 256
+  if at + 4 > input.data.size() {
+    fail Truncated
+  }
+  if size + check != 0xFFFF {
+    fail Malformed(message: "the size of a stored block does not match its complement", offset: at)
+  }
+  if at + 4 + size > input.data.size() {
+    fail Truncated
+  }
+  (size, Input(data: input.data, at: at + 4, bits: 0, count: 0))
+}
+
+const LITERAL_ENTRIES: Array[Int] = Array.from_list(List.map(List.range(0, 288), literal_entry))
+
+const DISTANCE_ENTRIES: Array[Int] = Array.from_list(List.map(List.range(0, 32), distance_entry))
+
+const LENGTH_ENTRIES: Array[Int] = Array.from_list(List.map(List.range(0, 19), |s| s * 256))
+
+# What the symbols mean, as numbers whose low 4 bits are free for the length of the codeword
+# (`Huffman.Decoder`): the value from bit 8 up, and the number of extra bits in bits 4 to 7. The
+# value of a literal is its byte, 256 ends the block, and a length is `256 + length`.
+fn literal_entry(s: Int) -> Int {
+  if s <= END_OF_BLOCK {
+    s * 256
+  } else if s <= 285 {
+    base = LENGTH_BASES.get(s - 257).or(0)
+    (256 + base) * 256 + LENGTH_EXTRAS.get(s - 257).or(0) * 16
+  } else {
+    NONE
+  }
+}
+
+fn distance_entry(s: Int) -> Int {
+  if s < 30 { DISTANCE_BASES.get(s).or(0) * 256 + DISTANCE_EXTRAS.get(s).or(0) * 16 } else { NONE }
+}
+
+const FIXED_LITERALS: Decoder = known(FIXED_LITERAL_LENGTHS, LITERAL_ENTRIES)
+
+const FIXED_DISTANCES: Decoder = known(FIXED_DISTANCE_LENGTHS, DISTANCE_ENTRIES)
+
+fn known(lengths: Array[Int], entries: Array[Int]) -> Decoder {
+  Huffman.decoder(lengths, entries) escape {
+    BadCode(reason:) -> panic("a fixed code #{reason}")
+  }
+}
+
+# The codes at the start of a dynamic block (RFC 1951, 3.2.7).
+fn codes(input: Input) -> (Decoder, Decoder, Input) fails Truncated | Malformed {
+  start = loaded(input)
+  literal_count = start.bits.bit_and(31) + 257
+  distance_count = start.bits.shift_right(5).bit_and(31) + 1
+  length_count = start.bits.shift_right(10).bit_and(15) + 4
+  if literal_count > 286 {
+    fail malformed(start, 5, "a block has more than 286 lengths for literals and lengths")
+  }
+  (lengths_code, after) = loop go(lengths: repeat(0, 19), i: 0, input: skip(start, 14)) {
+    if i == length_count {
+      (lengths, input)
+    } else {
+      s = LENGTHS_ORDER.get(i).or(0)
+      now = loaded(input)
+      go(lengths.set(s, now.bits.bit_and(7)), i + 1, skip(now, 3))
+    }
+  }
+  decoder = Huffman.decoder(lengths_code, LENGTH_ENTRIES) escape {
+    BadCode(reason:) -> fail malformed(after, 0, "the code of the code lengths #{reason}")
+  }
+  (lengths, rest) = code_lengths(after, decoder, literal_count + distance_count)
+  if lengths.get(END_OF_BLOCK).or(0) == 0 {
+    fail malformed(rest, 0, "a block has no code for its end")
+  }
+  literals = Huffman.decoder(lengths.slice(0, literal_count), LITERAL_ENTRIES) escape {
+    BadCode(reason:) -> fail malformed(rest, 0, "the code of the literals and lengths #{reason}")
+  }
+  distances = Huffman.decoder(
+    lengths.slice(literal_count, literal_count + distance_count),
+    DISTANCE_ENTRIES,
+  ) escape {
+    BadCode(reason:) -> fail malformed(rest, 0, "the code of the distances #{reason}")
+  }
+  (literals, distances, rest)
+}
+
+# The `total` code lengths of a dynamic block, themselves compressed: 0 to 15 are lengths, 16
+# repeats the last one, and 17 and 18 are runs of 0.
+fn code_lengths(input: Input, decoder: Decoder, total: Int) -> (Array[Int], Input)
+  fails Truncated | Malformed {
+  loop go(input:, lengths: repeat(0, total), n: 0, last: -1, run: 0) {
+    if run > 0 {
+      go(input, lengths.set(n, last), n + 1, last, run - 1)
+    } else if n == total {
+      (lengths, input)
+    } else {
+      now = loaded(input)
+      e = entry(decoder, now.bits)
+      if e < 0 {
+        fail malformed(now, e.bit_and(15), "a code stands for no code length")
+      }
+      s = e / 256
+      after = skip(now, e.bit_and(15))
+      if s < 16 {
+        go(after, lengths.set(n, s), n + 1, s, 0)
+      } else {
+        (extra, least, value) = if s == 16 {
+          (2, 3, last)
+        } else if s == 17 {
+          (3, 3, 0)
+        } else {
+          (7, 11, 0)
+        }
+        times = least + after.bits.bit_and(Int.shift_left(1, extra) - 1)
+        if value < 0 {
+          fail malformed(after, 0, "a block repeats a code length before the first one")
+        }
+        if n + times > total {
+          fail malformed(after, extra, "a block repeats a code length past the last one")
+        }
+        go(skip(after, extra), lengths, n, value, times)
+      }
+    }
+  }
+}
+
+fn entry(decoder: Decoder, bits: Int) -> Int {
+  quick = decoder.quick.get(bits.bit_and(decoder.mask)).or(0)
+  if quick == 0 { Huffman.search(decoder, bits) } else { quick }
+}
