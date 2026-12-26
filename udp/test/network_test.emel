@@ -1,0 +1,181 @@
+# What only a test network can do: lose, repeat and reorder datagrams as a test asks for.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, SystemClock, TestClock}
+import Std.Exit.{Failure, Success}
+import Std.Instant.{Instant}
+import Std.State.{State}
+import Std.Task.{Task}
+import Lib
+import Lib.{Address, Arrives, Datagram, Fate, Late, Losses, Lost, Passing, Socket, Twice, Udp}
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn take_all(sock: Socket, n: Int) -> List[Bytes]
+  fails Lib.SocketClosed | Lib.UdpFailure
+  uses { Udp } {
+  List.range(0, n).map(|_| sock.receive().data)
+}
+
+@test
+fn datagrams_are_lost_repeated_and_reordered_as_told() {
+  fate = |passing: Passing| passing.index match {
+    0 -> Lost
+    1 -> Late(count: 2)
+    2 -> Twice
+    _ -> Arrives
+  }
+  Lib.with_test_network(fate, || {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      List.range(0, 5).each(|n| sock.send(text("#{n}"), sock.address()))
+      assert take_all(sock, 5) == ["2", "2", "3", "1", "4"].map(text)
+    })
+  })
+}
+
+@test
+fn a_question_is_asked_again_until_it_is_answered() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  # The first two datagrams are lost: the question twice. Then the answer passes.
+  (_, end) = State.run(
+    start,
+    || with TestClock {
+      Lib.with_test_network(|passing| if passing.index < 2 { Lost } else { Arrives }, || {
+        Lib.with_socket("10.0.0.2", 9000, Lib.options(), |server| {
+          Lib.with_socket("10.0.0.1", 0, Lib.options(), |client| {
+            with tasks = Task.Group {
+              tasks.start(|| {
+                asked = server.receive()
+                server.send(text("pong"), asked.from)
+              })
+              answer = loop ask(left: 5) {
+                client.send(text("ping"), server.address())
+                Task.timeout(1000, || client.receive()) match {
+                  Some(datagram) -> Some(datagram)
+                  None           -> if left == 0 { None } else { ask(left - 1) }
+                }
+              }
+              assert answer == Some(Datagram(data: text("pong"), from: server.address()))
+            }
+          })
+        })
+      })
+    },
+  )
+  assert end.to_unix_milliseconds() == Int64.from_int(2000)
+}
+
+@test
+fn broadcast_and_groups_reach_all_that_listen() {
+  Lib.with_test_network(|_| Arrives, || {
+    shared = Lib.options().with_shared_port()
+    Lib.with_socket("0.0.0.0", 9000, shared.with_group("239.1.2.3", ""), |a| {
+      Lib.with_socket("0.0.0.0", 9000, shared, |b| {
+        Lib.with_socket("10.0.0.1", 0, Lib.options().with_broadcast(), |sender| {
+          sender.send(text("all"), Address(host: "10.0.0.255", port: 9000))
+          sender.send(text("group"), Address(host: "239.1.2.3", port: 9000))
+          sender.send(text("all again"), Address(host: "255.255.255.255", port: 9000))
+          assert take_all(a, 3) == ["all", "group", "all again"].map(text)
+          assert take_all(b, 2) == ["all", "all again"].map(text)
+        })
+      })
+    })
+  })
+}
+
+@test
+fn a_full_receive_buffer_loses_and_counts() {
+  Lib.with_test_network(|_| Arrives, || {
+    Lib.with_socket("127.0.0.1", 0, Lib.options().with_receive_buffer(10), |sock| {
+      List.range(0, 8).each(|n| sock.send(text("n#{n}!"), sock.address()))
+      assert take_all(sock, 3) == ["n0!", "n1!", "n2!"].map(text)
+      assert sock.lost() == Losses(count: 5, exact: True)
+    })
+  })
+}
+
+@test
+fn empty_datagrams_also_fill_a_test_buffer() {
+  Lib.with_test_network(|_| Arrives, || {
+    Lib.with_socket("127.0.0.1", 0, Lib.options().with_receive_buffer(2), |sock| {
+      List.range(0, 3).each(|_| sock.send(Bytes.empty(), sock.address()))
+      assert sock.lost() == Losses(count: 1, exact: True)
+      assert take_all(sock, 2) == [Bytes.empty(), Bytes.empty()]
+      sock.send(text("ok"), sock.address())
+      assert sock.receive().data == text("ok")
+    })
+  })
+}
+
+@test
+fn the_test_network_chooses_a_free_port() {
+  Lib.with_test_network(|_| Arrives, || {
+    Lib.with_socket("127.0.0.1", 49_153, Lib.options(), |a| {
+      Lib.with_socket("127.0.0.1", 0, Lib.options(), |b| {
+        assert a.address().port != b.address().port
+      })
+    })
+  })
+}
+
+@test
+fn shared_unicast_goes_to_one_and_loopback_can_be_switched_off() {
+  with SystemClock {
+    Lib.with_test_network(|_| Arrives, || {
+      member = Lib.options().with_shared_port().with_group("239.1.2.3", "")
+      Lib.with_socket("0.0.0.0", 9000, member, |a| {
+        Lib.with_socket("0.0.0.0", 9000, member, |b| {
+          Lib.with_socket("127.0.0.1", 0, Lib.options().without_multicast_loopback(), |sender| {
+            sender.send(text("group"), Address(host: "239.1.2.3", port: 9000))
+            sender.send(text("one"), Address(host: "127.0.0.1", port: 9000))
+            first = Task.timeout(15, || a.receive().data)
+            second = Task.timeout(15, || b.receive().data)
+            assert [first, second].filter(|v| v != None) == [Some(text("one"))]
+          })
+        })
+      })
+    })
+  }
+}
+
+@test
+fn broadcast_needs_permission() {
+  Lib.with_test_network(|_| Arrives, || {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      denied = {
+        sock.send(text("a"), Address(host: "255.255.255.255", port: 9000))
+        False
+      } escape {
+        Lib.PermissionDenied(..) -> True
+      }
+      assert denied
+    })
+  })
+}
+
+@test
+fn a_different_test_address_cannot_close_the_current_socket() {
+  other = Lib.with_test_network(|_| Arrives, || Lib.bind("127.0.0.1", 1))
+  Lib.with_test_network(|_| Arrives, || {
+    current = Lib.bind("127.0.0.1", 2)
+    Exit.attempt(|| other.close()) match {
+      Success(_) -> panic("closed another socket")
+      Failure(_) -> ()
+    }
+    current.send(text("ok"), current.address())
+    assert current.receive().data == text("ok")
+  })
+}
+
+@test
+fn the_test_network_normalizes_ipv6_before_routing() {
+  Lib.with_test_network(|_| Arrives, || {
+    sock = Lib.bind("2001:0DB8:0000:0:1:0:0:2", 65535)
+    assert sock.address().host == "2001:db8::1:0:0:2"
+    assert sock.resolve("::ffff:7f00:1", 9) == Address(host: "127.0.0.1", port: 9)
+    assert sock.resolve("::FFFF:127.0.0.1", 9) == Address(host: "127.0.0.1", port: 9)
+    assert sock.resolve("fe80::1%lo", 9) == Address(host: "fe80::1%lo", port: 9)
+    sock.send(text("ok"), Address(host: "2001:db8:0:0:1::2", port: 65535))
+    assert sock.receive().data == text("ok")
+  })
+}

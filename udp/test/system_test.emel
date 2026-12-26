@@ -1,0 +1,139 @@
+# What only the sockets of the operating system show. Everything stays on this machine.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, SystemClock}
+import Std.Task.{Task}
+import Lib
+import Lib.{Address, AddressUnavailable, Datagram, Socket, SystemUdp, Udp}
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn on_system[E](body: fn() -> () fails E uses { Clock, Udp, Async, ProcessHost }) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  with SystemClock, SystemUdp { body() }
+}
+
+@test
+fn a_broadcast_address_may_be_sent_to() {
+  on_system(|| {
+    Lib.with_socket("0.0.0.0", 0, Lib.options().with_broadcast(), |sock| {
+      # Linux delivers it on the loopback interface, and macOS has no broadcast there.
+      sock.send(text("all"), Address(host: "127.255.255.255", port: sock.address().port))
+      got = Task.timeout(200, || sock.receive().data)
+      assert got == Some(text("all")) || got == None
+    })
+  })
+}
+
+@test
+fn multicast_reaches_every_member_on_this_machine() {
+  on_system(|| {
+    host = "239.255.77.78"
+    member = Lib.options().with_shared_port().with_group(host, "127.0.0.1")
+    Lib.with_socket("0.0.0.0", 0, member, |a| {
+      group = Address(host:, port: a.address().port)
+      Lib.with_socket("0.0.0.0", group.port, member, |b| {
+        Lib.with_socket("127.0.0.1", 0, Lib.options().with_multicast_from("127.0.0.1"), |sender| {
+          sender.send(text("to all"), group)
+          expected = Some(Datagram(data: text("to all"), from: sender.address()))
+          assert Task.timeout(1000, || a.receive()) == expected
+          assert Task.timeout(1000, || b.receive()) == expected
+        })
+      })
+    })
+  })
+}
+
+@test
+fn joining_twice_gets_one_copy_and_closing_leaves() {
+  on_system(|| {
+    host = "239.255.77.79"
+    member = Lib.options().with_group(host, "127.0.0.1")
+    both = member.with_group(host, "127.0.0.1")
+    assert both == member
+    Lib.with_socket("127.0.0.1", 0, Lib.options().with_multicast_from("127.0.0.1"), |sender| {
+      port = Lib.with_socket("0.0.0.0", 0, both, |sock| {
+        sender.send(text("once"), Address(host:, port: sock.address().port))
+        assert Task.timeout(1000, || sock.receive().data) == Some(text("once"))
+        assert Task.timeout(20, || sock.receive()) == None
+        sock.address().port
+      })
+      Lib.with_socket("0.0.0.0", port, member, |next| {
+        sender.send(text("again"), Address(host:, port:))
+        assert Task.timeout(1000, || next.receive().data) == Some(text("again"))
+      })
+    })
+  })
+}
+
+@test
+fn a_socket_for_ipv6_takes_ipv4_too() {
+  on_system(|| {
+    Lib.with_socket("::", 0, Lib.options(), |both| {
+      Lib.with_socket("127.0.0.1", 0, Lib.options(), |four| {
+        Lib.with_socket("::1", 0, Lib.options(), |six| {
+          four.send(text("4"), Address(host: "127.0.0.1", port: both.address().port))
+          asked = both.receive()
+          assert asked == Datagram(data: text("4"), from: four.address())
+          both.send(text("to 4"), asked.from)
+          assert four.receive().data == text("to 4")
+          six.send(text("6"), Address(host: "::1", port: both.address().port))
+          assert both.receive() == Datagram(data: text("6"), from: six.address())
+          assert six.address().host == "::1"
+        })
+      })
+    })
+  })
+}
+
+@test
+fn each_datagram_goes_to_one_of_several_receivers() {
+  on_system(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      (_, parts) = Task.both(
+        || List.range(0, 60).each(|n| sock.send(text("#{n}"), sock.address())),
+        || Task.map([1, 2, 3], |_| List.range(0, 20).map(|_| sock.receive().data)),
+      )
+      got = parts.flat_map(|part| part).map(|data| Bytes.decode_utf8(data) |> Option.or(""))
+      assert got.sort() == List.range(0, 60).map(|n| "#{n}").sort()
+    })
+  })
+}
+
+fn drain(sock: Socket, count: Int) -> Int
+  fails Lib.SocketClosed | Lib.UdpFailure
+  uses { Udp, Clock, Async } {
+  Task.timeout(300, || sock.receive()) match {
+    Some(_) -> drain(sock, count + 1)
+    None    -> count
+  }
+}
+
+@test
+fn what_does_not_fit_is_counted() {
+  on_system(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options().with_receive_buffer(30_000), |sock| {
+      data = Bytes.concat(List.range(0, 100).map(|_| text("0123456789")))
+      List.range(0, 200).each(|_| sock.send(data, sock.address()))
+      got = drain(sock, 0)
+      lost = sock.lost()
+      assert got >= 5
+      assert got < 200
+      assert got + lost.count == 200 || !lost.exact
+    })
+  })
+}
+
+@test
+fn an_address_of_another_machine_cannot_be_bound() {
+  on_system(|| {
+    # 192.0.2.0/24 is for documentation: no machine has an address in it.
+    host = {
+      Lib.with_socket("192.0.2.1", 0, Lib.options(), |_| "bound")
+    } escape {
+      AddressUnavailable(host:, ..) -> host
+    }
+    assert host == "192.0.2.1"
+  })
+}

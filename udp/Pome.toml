@@ -1,0 +1,6 @@
+[pome]
+name = "github.com/emela-lang/x/udp"
+version = "0.1.0"
+emela = "0.29.2"
+license = "Apache-2.0"
+targets = ["js", "native"]

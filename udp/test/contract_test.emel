@@ -1,0 +1,446 @@
+# What holds on the sockets of the operating system and on a test network alike.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Clock.{Clock, SystemClock}
+import Std.Exit.{Failure, Success}
+import Std.Task.{Task}
+import Lib
+import Lib.{
+  Address,
+  Arrives,
+  Datagram,
+  AddressInUse,
+  DatagramTooLarge,
+  HostNotFound,
+  InvalidAddress,
+  Losses,
+  Socket,
+  SocketClosed,
+  SystemUdp,
+  Udp,
+}
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn on_both[E](body: fn() -> () fails E uses { Clock, Udp, Async, ProcessHost }) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  with SystemClock {
+    with SystemUdp { body() }
+    Lib.with_test_network(|_| Arrives, body)
+  }
+}
+
+@test
+fn a_datagram_goes_there_and_back() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |server| {
+      Lib.with_socket("127.0.0.1", 0, Lib.options(), |client| {
+        client.send(text("ping"), server.address())
+        asked = server.receive()
+        assert asked == Datagram(data: text("ping"), from: client.address())
+        server.send(text("pong"), asked.from)
+        assert client.receive() == Datagram(data: text("pong"), from: server.address())
+      })
+    })
+  })
+}
+
+@test
+fn datagrams_keep_their_order_and_borders() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      numbers = List.range(0, 100)
+      numbers.each(|n| sock.send(text("#{n}"), sock.address()))
+      got = numbers.map(|_| sock.receive().data)
+      assert got == numbers.map(|n| text("#{n}"))
+    })
+  })
+}
+
+@test
+fn empty_and_largest_datagrams_arrive_whole() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options().with_receive_buffer(262_144), |sock| {
+      sock.send(Bytes.empty(), sock.address())
+      assert sock.receive().data == Bytes.empty()
+      largest = Bytes.concat(List.range(0, 65_507).map(|_| Bytes.hex("5a")))
+      sock.send(largest, sock.address())
+      assert sock.receive().data == largest
+      refused = {
+        sock.send(Bytes.append(largest, Bytes.hex("00")), sock.address())
+        0
+      } escape {
+        DatagramTooLarge(size:) -> size
+      }
+      assert refused == 65_508
+    })
+  })
+}
+
+@test
+fn multicast_and_name_parameters_are_checked_before_the_host_call() {
+  on_both(|| {
+    options = [
+      Lib.options().with_group("127.0.0.1", ""),
+      Lib.options().with_group("ff02::1", ""),
+      Lib.options().with_group("239.1.2.3", "127.0.0.1\u{0}"),
+      Lib.options().with_multicast_from("127.0.0.1\u{0}"),
+    ]
+    options.each(|option| {
+      refused = Lib.with_socket("0.0.0.0", 0, option, |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert refused
+    })
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      [-1, 0, 65_536].each(|port| {
+        refused = {
+          _ = sock.resolve("localhost", port)
+          False
+        } escape {
+          InvalidAddress(..) -> True
+        }
+        assert refused
+      })
+    })
+  })
+}
+
+@test
+fn a_taken_port_is_refused_unless_both_share_it() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      port = sock.address().port
+      assert port > 0
+      taken = Lib.with_socket("127.0.0.1", port, Lib.options(), |_| 0) escape {
+        AddressInUse(host:, port:) -> if host == "127.0.0.1" { port } else { -1 }
+      }
+      assert taken == port
+    })
+    shared = Lib.options().with_shared_port()
+    Lib.with_socket("127.0.0.1", 0, shared, |a| {
+      Lib.with_socket("127.0.0.1", a.address().port, shared, |b| {
+        assert a.address() == b.address()
+      })
+    })
+  })
+}
+
+@test
+fn an_address_must_be_numeric() {
+  on_both(|| {
+    bound = Lib.with_socket("example.com", 0, Lib.options(), |_| "") escape {
+      InvalidAddress(host:, port:) -> "#{host} #{port}"
+    }
+    assert bound == "example.com 0"
+    Lib.with_socket("localhost", 0, Lib.options(), |sock| {
+      assert sock.address().host == "127.0.0.1"
+      sent = {
+        sock.send(text("x"), Address(host: "example.com", port: 9))
+        ""
+      } escape {
+        InvalidAddress(host:, port:) -> "#{host} #{port}"
+      }
+      assert sent == "example.com 9"
+      nowhere = {
+        sock.send(text("x"), Address(host: "127.0.0.1", port: 0))
+        ""
+      } escape {
+        InvalidAddress(host:, port:) -> "#{host} #{port}"
+      }
+      assert nowhere == "127.0.0.1 0"
+      assert sock.resolve("localhost", 9) == Address(host: "127.0.0.1", port: 9)
+    })
+  })
+}
+
+@test
+fn an_unknown_name_is_an_error() {
+  Lib.with_test_network(|_| Arrives, || {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      missing = {
+        sock.resolve("no-such-host.invalid", 9)
+        ""
+      } escape {
+        HostNotFound(host:) -> host
+      }
+      assert missing == "no-such-host.invalid"
+    })
+  })
+}
+
+@test
+fn closing_ends_a_waiting_receive() {
+  on_both(|| {
+    clock <- Clock
+    sock = Lib.bind("127.0.0.1", 0)
+    (ended, _) = Task.both(
+      || {
+        sock.receive()
+        False
+      } escape {
+        SocketClosed -> True
+      },
+      || {
+        clock.sleep(20)
+        sock.close()
+      },
+    )
+    assert ended
+    sock.close()
+    late = {
+      sock.send(text("x"), Address(host: "127.0.0.1", port: 9))
+      False
+    } escape {
+      SocketClosed -> True
+    }
+    assert late
+  })
+}
+
+@test
+fn a_timeout_leaves_the_next_datagram_in_place() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      assert Task.timeout(10, || sock.receive()) == None
+      sock.send(text("later"), sock.address())
+      assert Task.timeout(1000, || sock.receive().data) == Some(text("later"))
+    })
+  })
+}
+
+@test
+fn no_datagram_is_lost_to_timeouts_that_race_with_it() {
+  on_both(|| {
+    clock <- Clock
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      total = 300
+      (got, _) = Task.both(
+        || loop got(count: 0) {
+          if count == total {
+            count
+          } else {
+            Task.timeout(1, || sock.receive().data) match {
+              Some(data) -> {
+                assert data == text("#{count}")
+                got(count + 1)
+              }
+              None -> got(count)
+            }
+          }
+        },
+        || List.range(0, total).each(|n| {
+          sock.send(text("#{n}"), sock.address())
+          if n % 3 == 0 { clock.sleep(1) }
+        }),
+      )
+      assert got == total
+    })
+  })
+}
+
+@test
+fn a_socket_of_another_handler_is_a_defect() {
+  with SystemUdp {
+    stale = with SystemUdp { Lib.bind("127.0.0.1", 0) }
+    Exit.attempt(|| stale.receive()) match {
+      Success(_) -> panic("received from a stale socket")
+      Failure(cause) -> {
+        message = Cause.to_string(cause)
+        assert String.contains(message, "outside the with of the handler that opened it")
+      }
+    }
+  }
+}
+
+@test
+fn invalid_literals_are_not_accepted_as_addresses() {
+  on_both(|| {
+    [
+      "",
+      "1.2.3",
+      "127.0.0.1\u{0}.example",
+      ":::",
+      "::1\u{0}x",
+      "ab:cd",
+      "1::2::3",
+      "+1.2.3.4",
+    ].each(|host| {
+      refused = Lib.with_socket(host, 0, Lib.options(), |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert refused
+    })
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      ["", "127.0.0.1\u{0}.example"].each(|host| {
+        refused = {
+          sock.send(text("x"), Address(host:, port: sock.address().port))
+          False
+        } escape {
+          InvalidAddress(..) -> True
+        }
+        assert refused
+        missing = {
+          _ = sock.resolve(host, 9)
+          False
+        } escape {
+          HostNotFound(..) -> True
+        }
+        assert missing
+      })
+    })
+  })
+}
+
+@test
+fn the_same_datagram_limit_applies_on_ipv6() {
+  on_both(|| {
+    Lib.with_socket("::1", 0, Lib.options(), |sock| {
+      data = Bytes.concat(List.range(0, 16_377).map(|_| text("abcd")))
+      refused = {
+        sock.send(data, sock.address())
+        0
+      } escape {
+        DatagramTooLarge(size:) -> size
+      }
+      assert refused == 65_508
+    })
+  })
+}
+
+@test
+fn data_including_zero_bytes_arrives_whole() {
+  on_both(|| {
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      body = Bytes.concat(List.range(0, 2250).map(|_| Bytes.hex("007f80ff")))
+      [1, 1472, 9000].each(|size| {
+        payload = body.slice(0, size)
+        sock.send(payload, sock.address())
+        assert Task.timeout(1000, || sock.receive().data) == Some(payload)
+      })
+    })
+  })
+}
+
+@test
+fn numeric_ipv6_and_localhost_use_the_socket_family() {
+  on_both(|| {
+    expanded = "0:0:0:0:0:0:0:1"
+    Lib.with_socket(expanded, 0, Lib.options(), |six| {
+      assert six.address().host == "::1"
+      expected = Address(host: "::1", port: six.address().port)
+      assert expected.to_string() == "[::1]:#{expected.port}"
+      assert six.resolve(expanded, expected.port) == expected
+      assert six.resolve("localhost", expected.port) == expected
+      six.send(text("six"), Address(host: expanded, port: expected.port))
+      assert Task.timeout(1000, || six.receive().from) == Some(expected)
+    })
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |four| {
+      unknown = {
+        _ = four.resolve("::1", 9)
+        False
+      } escape {
+        HostNotFound(..) -> True
+      }
+      assert unknown
+      wrong = {
+        four.send(text("wrong"), Address(host: "::1", port: 9))
+        False
+      } escape {
+        InvalidAddress(..) -> True
+      }
+      assert wrong
+    })
+  })
+}
+
+@test
+fn an_invalid_zone_or_unicast_group_is_rejected() {
+  on_both(|| {
+    ["::1%", "::1%0", "::1%a%b", "::1%+1", "::1%zone|bad"].each(|host| {
+      refused = Lib.with_socket(host, 0, Lib.options(), |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert refused
+    })
+    # ff::1 starts with 00ff, outside the IPv6 multicast prefix ff00::/8.
+    refused = Lib.with_socket("::1", 0, Lib.options().with_group("ff::1", ""), |_| False) escape {
+      InvalidAddress(..) -> True
+    }
+    assert refused
+  })
+}
+
+@test
+fn a_closed_socket_cannot_touch_another_socket() {
+  on_both(|| {
+    stale = Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| sock)
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |current| {
+      stale.close()
+      assert stale != current
+      current.send(text("only"), current.address())
+      closed = {
+        _ = Task.timeout(50, || stale.receive())
+        False
+      } escape {
+        SocketClosed -> True
+      }
+      assert closed
+      assert Task.timeout(1000, || current.receive().data) == Some(text("only"))
+      missing = {
+        _ = stale.lost()
+        False
+      } escape {
+        SocketClosed -> True
+      }
+      assert missing
+      resolved = {
+        _ = stale.resolve("127.0.0.1", 9)
+        True
+      } escape {
+        SocketClosed -> False
+      }
+      assert !resolved
+    })
+  })
+}
+
+@test
+fn real_and_test_sockets_cannot_be_mixed() {
+  with SystemUdp {
+    real = Lib.bind("127.0.0.1", 0)
+    test = Lib.with_test_network(|_| Arrives, || {
+      fake = Lib.bind("127.0.0.1", 0)
+      Exit.attempt(|| real.close()) match {
+        Success(_)     -> panic("closed a real socket in a test")
+        Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+      }
+      fake
+    })
+    Exit.attempt(|| test.close()) match {
+      Success(_)     -> panic("closed a test socket in SystemUdp")
+      Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+    }
+    _ = real.lost()
+  }
+}
+
+@test
+fn interrupting_a_receiver_leaves_other_receivers_waiting() {
+  on_both(|| {
+    clock <- Clock
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+      with tasks = Task.Group {
+        first = tasks.start(|| Task.timeout(10, || sock.receive()))
+        second = tasks.start(|| Task.timeout(2000, || sock.receive().data))
+        assert first.join() == None
+        clock.sleep(1)
+        sock.send(text("one"), sock.address())
+        assert second.join() == Some(text("one"))
+        assert Task.timeout(10, || sock.receive()) == None
+      }
+    })
+  })
+}

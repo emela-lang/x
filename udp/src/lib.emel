@@ -1,0 +1,1032 @@
+# UDP as an effect: sockets that send and receive datagrams.
+#
+# ```emela
+# import Udp
+# import Udp.{SystemUdp}
+#
+# with SystemUdp {
+#   Udp.with_socket("0.0.0.0", 2368, Udp.options().with_receive_buffer(4_194_304), |sock| {
+#     datagram = sock.receive()
+#     sock.send(datagram.data, datagram.from)
+#   })
+# }
+# ```
+#
+# A socket is an opaque handle: numbers that name a socket held by the handler. It can be kept in a
+# record, a Map or a State, and compared. The handler closes what is still open when its `with`
+# ends; `with_socket` closes one socket at the end of its body, however the body ends.
+#
+# The host functions wait and take in two steps. A wait completes without a value once there may be
+# something to take, and `take` then takes it without suspending, so a fiber that is interrupted
+# while it waits (`Task.timeout`) leaves the datagram for the next `receive`: none is lost.
+#
+# An external function cannot fail, so a host function returns a number that says how it ended (see
+# `raise_open` and `raise_send`), and the errors and defects are raised here: they are the same on
+# every target.
+
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+import Std.Queue.{Queue, QueueClosed}
+import Std.State.{State}
+
+## The largest payload accepted by `send`, on either address family.
+pub const MAX_SIZE: Int = 65_507
+
+## An IP address and a port. `host` is a numeric address: IPv4 as `192.0.2.1`, IPv6 as `::1`,
+## and an IPv6 address of one link with its interface, as `fe80::1%en0`. Equality compares the
+## strings. Use `resolve` to normalize a numeric address before comparing it with a sender.
+pub type Address(host: String, port: Int) derive Eq, Ord, Show
+
+## One datagram, whole: it is never cut short. `data` may be empty.
+pub type Datagram(data: Bytes, from: Address) derive Eq, Show
+
+## An open socket, or one that was closed.
+pub opaque type Socket(owner: Int, slot: Int, serial: Int, bound: Address, granted: Int)
+  derive Eq, Ord, Show
+
+## How many drops were observed at this socket. `exact` is False where only part of the losses
+## can be counted (JS: the JS queue, native macOS: none) or the count has saturated.
+## Losses on the way to this machine are never included.
+pub type Losses(count: Int, exact: Bool) derive Eq, Show
+
+## The host is not a numeric address (or not one that this socket can use), or the port is out of
+## range. Names are turned into addresses with `resolve`.
+pub error InvalidAddress(host: String, port: Int) derive Show
+## The name could not be resolved.
+pub error HostNotFound(host: String) derive Show
+## Another socket is bound to the address.
+pub error AddressInUse(host: String, port: Int) derive Show
+## This machine does not have the address.
+pub error AddressUnavailable(host: String, port: Int) derive Show
+## The system does not allow it: a port below 1024, or a firewall.
+pub error PermissionDenied(host: String, port: Int) derive Show
+## The datagram exceeds `MAX_SIZE` or is larger than the network or the system can carry.
+pub error DatagramTooLarge(size: Int) derive Show
+## There is no route to the address, or the machine there does not answer on the local network.
+pub error Unreachable(host: String, port: Int) derive Show
+## The socket was closed by `close`.
+pub error SocketClosed derive Show
+## Any other failure of the host. `message` names what was being done and the system's error code.
+pub error UdpFailure(message: String) derive Show
+
+## Sends and receives datagrams.
+pub effect Udp {
+  ## Opens a socket bound to `host` and `port`. Port 0 lets the system choose one, which
+  ## `Udp.address` tells.
+  suspend fn bind(host: String, port: Int, options: Options) -> Socket
+    fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
+  ## The first address of the name `host` that `socket` can send to.
+  suspend fn resolve(socket: Socket, host: String, port: Int) -> Address
+    fails InvalidAddress | HostNotFound | SocketClosed | UdpFailure
+  ## The next datagram, in the order they arrived. Waits for one.
+  suspend fn receive(socket: Socket) -> Datagram fails SocketClosed | UdpFailure
+  ## Hands one datagram to the system. That it was sent does not say that it arrives.
+  suspend fn send(socket: Socket, data: Bytes, to: Address) -> ()
+    fails InvalidAddress | DatagramTooLarge | PermissionDenied | Unreachable | SocketClosed | UdpFailure
+  ## How many datagrams were lost since `bind` because the receive buffer was full.
+  suspend fn lost(socket: Socket) -> Losses fails SocketClosed
+  ## Closes the socket. Waiting receives fail with SocketClosed. Closing it again does nothing.
+  suspend fn close(socket: Socket) -> ()
+}
+
+# ---- Options ----
+
+## What `bind` sets up beyond the address. Start from `options()` and add with the `with_`
+## functions.
+pub opaque type Options(
+  receive_buffer: Int,
+  shared: Bool,
+  broadcast: Bool,
+  groups: List[(String, String)],
+  multicast_from: String,
+  multicast_hops: Int,
+  multicast_loopback: Bool,
+) derive Eq, Show
+
+## The defaults: the receive buffer that the system gives, a port that is not shared, no group,
+## and multicast that goes one hop and is also delivered on this machine.
+pub fn options() -> Options {
+  Options(
+    receive_buffer: 0,
+    shared: False,
+    broadcast: False,
+    groups: [],
+    multicast_from: "",
+    multicast_hops: 1,
+    multicast_loopback: True,
+  )
+}
+
+## Asks for a receive buffer of `bytes`, which holds what arrives while the program does something
+## else. The system may give less (Linux at most `net.core.rmem_max`): `receive_buffer` of the
+## socket tells how much it gave.
+pub fn with_receive_buffer(options: Options, bytes: Int) -> Options {
+  if bytes < 1 { panic("Udp.with_receive_buffer was given #{bytes} bytes, which is less than 1") }
+  Options(receive_buffer: bytes, ..options)
+}
+
+## Lets other sockets of this machine bind the same address and port too, if they ask for it as
+## well. Each gets a copy of broadcast and multicast datagrams; a unicast datagram goes to one.
+pub fn with_shared_port(options: Options) -> Options { Options(shared: True, ..options) }
+
+## Allows this socket to send to broadcast addresses. Receiving needs no such permission.
+pub fn with_broadcast(options: Options) -> Options { Options(broadcast: True, ..options) }
+
+## Joins the multicast `group` on the network where this machine has the address `through`, or on
+## the one the system chooses if it is `""`. For IPv6 the network is written in the group
+## (`ff02::1%en0`) and `through` is `""`. A repeated pair is joined once. Closing the socket leaves.
+pub fn with_group(options: Options, group: String, through: String) -> Options {
+  if options.groups.any(|pair| pair == (group, through)) {
+    options
+  } else {
+    Options(groups: options.groups.append([(group, through)]), ..options)
+  }
+}
+
+## Sends multicast through the network where this machine has the address `through`.
+pub fn with_multicast_from(options: Options, through: String) -> Options {
+  Options(multicast_from: through, ..options)
+}
+
+## How many networks a multicast datagram crosses: 0 (this machine) to 255. The default is 1.
+pub fn with_multicast_hops(options: Options, hops: Int) -> Options {
+  if hops < 0 || hops > 255 { panic("Udp.with_multicast_hops was given #{hops}, not 0 to 255") }
+  Options(multicast_hops: hops, ..options)
+}
+
+## Does not deliver the multicast that this socket sends to the sockets of this machine.
+pub fn without_multicast_loopback(options: Options) -> Options {
+  Options(multicast_loopback: False, ..options)
+}
+
+# ---- Functions on sockets ----
+
+## The address that the socket is bound to, with the port that the system chose for port 0.
+pub fn address(socket: Socket) -> Address { socket.bound }
+
+## The size in bytes of the receive buffer that the system gave.
+pub fn receive_buffer(socket: Socket) -> Int { socket.granted }
+
+## The address as text, for people to read: `192.0.2.1:2368` or `[::1]:2368`.
+pub fn to_string(address: Address) -> String {
+  if String.contains(address.host, ":") {
+    "[#{address.host}]:#{address.port}"
+  } else {
+    "#{address.host}:#{address.port}"
+  }
+}
+
+## Opens a socket with the default options.
+pub fn bind(host: String, port: Int) -> Socket
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
+  uses { Udp } {
+  udp <- Udp
+  udp.bind(host, port, options())
+}
+
+## Opens a socket, runs `body` with it, and closes it however `body` ends.
+pub fn with_socket[A, E, R](
+  host: String,
+  port: Int,
+  options: Options,
+  body: fn(Socket) -> A fails E uses { R },
+) -> A
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure | E
+  uses { Udp, R } {
+  udp <- Udp
+  socket = udp.bind(host, port, options)
+  with _open = Closing(socket:) { body(socket) }
+}
+
+## `Udp.receive` of the effect.
+pub fn receive(socket: Socket) -> Datagram fails SocketClosed | UdpFailure uses { Udp } {
+  udp <- Udp
+  udp.receive(socket)
+}
+
+## `Udp.send` of the effect.
+pub fn send(socket: Socket, data: Bytes, to: Address) -> ()
+  fails InvalidAddress | DatagramTooLarge | PermissionDenied | Unreachable | SocketClosed | UdpFailure
+  uses { Udp } {
+  udp <- Udp
+  udp.send(socket, data, to)
+}
+
+## `Udp.resolve` of the effect.
+pub fn resolve(socket: Socket, host: String, port: Int) -> Address
+  fails InvalidAddress | HostNotFound | SocketClosed | UdpFailure
+  uses { Udp } {
+  udp <- Udp
+  udp.resolve(socket, host, port)
+}
+
+## `Udp.lost` of the effect.
+pub fn lost(socket: Socket) -> Losses fails SocketClosed uses { Udp } {
+  udp <- Udp
+  udp.lost(socket)
+}
+
+## `Udp.close` of the effect.
+pub fn close(socket: Socket) -> () uses { Udp } {
+  udp <- Udp
+  udp.close(socket)
+}
+
+# The scope of an open socket: its release closes it.
+effect Held { fn held() -> Socket }
+
+handler Closing(socket: Socket): Held {
+  init(socket: Socket) { Self(socket:) }
+
+  release {
+    udp <- Udp
+    udp.close(self.socket)
+  }
+
+  fn held() { self.socket }
+}
+
+# ---- SystemUdp ----
+
+## The sockets that one SystemUdp opened, and what the last `host_take` took.
+@external
+type Registry
+
+@external(js, "./udp.mjs", "openRegistry")
+@external(c, "./udp.c", "emela_x_udp_open_registry")
+fn host_open_registry() -> Registry uses { ProcessHost }
+
+## A number that no other registry of the process has.
+@external(js, "./udp.mjs", "registryId")
+@external(c, "./udp.c", "emela_x_udp_registry_id")
+fn host_registry_id(registry: Registry) -> Int uses { ProcessHost }
+
+## Closes the sockets that are still open.
+@external(js, "./udp.mjs", "releaseRegistry")
+@external(c, "./udp.c", "emela_x_udp_release_registry")
+fn host_release_registry(registry: Registry) -> () uses { ProcessHost }
+
+## Starts to open a socket and gives its slot. How it went is told by `host_opened`.
+@external(js, "./udp.mjs", "startBind")
+@external(c, "./udp.c", "emela_x_udp_start_bind")
+fn host_start_bind(
+  registry: Registry,
+  host: String,
+  port: Int,
+  receive_buffer: Int,
+  shared: Bool,
+  broadcast: Bool,
+  multicast_from: String,
+  multicast_hops: Int,
+  multicast_loopback: Bool,
+) -> Int uses { ProcessHost }
+
+## Completes once the socket that `host_start_bind` started is bound or has failed.
+@external(js, "./udp.mjs", "waitBound")
+@external(c, "./udp.c", "emela_x_udp_wait_bound")
+suspend fn host_wait_bound(registry: Registry, slot: Int) -> () uses { ProcessHost }
+
+## 0 when the socket is bound: its address is in `host_taken_host` and `host_taken_port`.
+@external(js, "./udp.mjs", "opened")
+@external(c, "./udp.c", "emela_x_udp_opened")
+fn host_opened(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+
+@external(js, "./udp.mjs", "join")
+@external(c, "./udp.c", "emela_x_udp_join")
+fn host_join(registry: Registry, slot: Int, group: String, through: String) -> Int
+  uses { ProcessHost }
+
+## Marks the socket as handed to the program: `host_abandon` leaves it open from now on. Gives its
+## serial number.
+@external(js, "./udp.mjs", "claim")
+@external(c, "./udp.c", "emela_x_udp_claim")
+fn host_claim(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+
+## Closes the socket if it has not been claimed.
+@external(js, "./udp.mjs", "abandon")
+@external(c, "./udp.c", "emela_x_udp_abandon")
+fn host_abandon(registry: Registry, slot: Int) -> () uses { ProcessHost }
+
+@external(js, "./udp.mjs", "receiveBuffer")
+@external(c, "./udp.c", "emela_x_udp_receive_buffer")
+fn host_receive_buffer(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+
+## Takes the next datagram: 0, or 1 when there is none yet.
+@external(js, "./udp.mjs", "take")
+@external(c, "./udp.c", "emela_x_udp_take")
+fn host_take(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+
+@external(js, "./udp.mjs", "takenData")
+@external(c, "./udp.c", "emela_x_udp_taken_data")
+fn host_taken_data(registry: Registry) -> Bytes uses { ProcessHost }
+
+@external(js, "./udp.mjs", "takenHost")
+@external(c, "./udp.c", "emela_x_udp_taken_host")
+fn host_taken_host(registry: Registry) -> String uses { ProcessHost }
+
+@external(js, "./udp.mjs", "takenPort")
+@external(c, "./udp.c", "emela_x_udp_taken_port")
+fn host_taken_port(registry: Registry) -> Int uses { ProcessHost }
+
+## Completes once `host_take` may have something, or the socket is closed.
+@external(js, "./udp.mjs", "waitDatagram")
+@external(c, "./udp.c", "emela_x_udp_wait_datagram")
+suspend fn host_wait_datagram(registry: Registry, slot: Int, serial: Int) -> ()
+  uses { ProcessHost }
+
+## Sends at once if that is possible, or gives 1: then `host_send_later` sends.
+@external(js, "./udp.mjs", "sendNow")
+@external(c, "./udp.c", "emela_x_udp_send_now")
+fn host_send_now(
+  registry: Registry,
+  slot: Int,
+  serial: Int,
+  data: Bytes,
+  host: String,
+  port: Int,
+) -> Int uses { ProcessHost }
+
+@external(js, "./udp.mjs", "sendLater")
+@external(c, "./udp.c", "emela_x_udp_send_later")
+suspend fn host_send_later(
+  registry: Registry,
+  slot: Int,
+  serial: Int,
+  data: Bytes,
+  host: String,
+  port: Int,
+) -> Int uses { ProcessHost }
+
+## How it ended and a text, separated by `|`: `found` and the address, `missing` when there is no
+## such name, `closed` when the socket is closed, or `failed` and a message.
+@external(js, "./udp.mjs", "resolve")
+@external(c, "./udp.c", "emela_x_udp_resolve")
+suspend fn host_resolve(registry: Registry, slot: Int, serial: Int, host: String) -> String
+  uses { ProcessHost }
+
+## The datagrams dropped, -1 when closed, or -2 if the kernel counter is unavailable.
+@external(js, "./udp.mjs", "lost")
+@external(c, "./udp.c", "emela_x_udp_lost")
+fn host_lost(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+
+## Whether the system tells how many datagrams it dropped.
+@external(js, "./udp.mjs", "countsLosses")
+@external(c, "./udp.c", "emela_x_udp_counts_losses")
+fn host_counts_losses() -> Bool uses { ProcessHost }
+
+@external(js, "./udp.mjs", "close")
+@external(c, "./udp.c", "emela_x_udp_close")
+fn host_close(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+
+## The name of the system's error in a number of 1000 or more.
+@external(js, "./udp.mjs", "describe")
+@external(c, "./udp.c", "emela_x_udp_describe")
+fn host_describe(code: Int) -> String uses { ProcessHost }
+
+## Fails with the error that a host function named by a number: 0 is success and 1 "not yet".
+fn raise_open(code: Int, doing: String, host: String, port: Int) -> ()
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
+  uses { External, ProcessHost } {
+  code match {
+    0 -> ()
+    3 -> fail AddressInUse(host:, port:)
+    4 -> fail AddressUnavailable(host:, port:)
+    5 -> fail PermissionDenied(host:, port:)
+    8 -> fail InvalidAddress(host:, port:)
+    _ -> fail UdpFailure(message: "#{doing} failed: #{host_describe(code)}")
+  }
+}
+
+fn raise_send(code: Int, size: Int, to: Address) -> ()
+  fails InvalidAddress | DatagramTooLarge | PermissionDenied | Unreachable | SocketClosed | UdpFailure
+  uses { External, ProcessHost } {
+  code match {
+    0 -> ()
+    2 -> fail SocketClosed
+    5 -> fail PermissionDenied(host: to.host, port: to.port)
+    6 -> fail DatagramTooLarge(size:)
+    7 -> fail Unreachable(host: to.host, port: to.port)
+    8 -> fail InvalidAddress(host: to.host, port: to.port)
+    _ -> fail UdpFailure(message: "send failed: #{host_describe(code)}")
+  }
+}
+
+# A socket being opened: its release closes it unless `host_claim` was reached, so an interrupted
+# `bind` leaves nothing open.
+effect Opening { fn slot() -> Int }
+
+handler Pending(registry: Registry, slot: Int): Opening {
+  init(registry: Registry, slot: Int) { Self(registry:, slot:) }
+  release { host_abandon(self.registry, self.slot) }
+  fn slot() { self.slot }
+}
+
+# A NUL in a string cannot cross the native host boundary.
+fn validate_bind(host: String, port: Int, options: Options) -> () fails InvalidAddress {
+  if port < 0 || port > 65535 || (host != "localhost" && !is_numeric(host)) {
+    fail InvalidAddress(host:, port:)
+  }
+  six = String.contains(host, ":")
+  through = options.multicast_from
+  if through != "" && (!is_numeric(through) || six != String.contains(through, ":")) {
+    fail InvalidAddress(host: through, port:)
+  }
+  options.groups.each(|(group, interface)| {
+    if !is_numeric(group) || !is_group(group) || six != String.contains(group, ":") {
+      fail InvalidAddress(host: group, port:)
+    }
+    if interface != "" && (six || !is_ipv4(interface)) {
+      fail InvalidAddress(host: interface, port:)
+    }
+  })
+}
+
+fn validate_name(host: String, port: Int) -> () fails InvalidAddress | HostNotFound {
+  if port < 1 || port > 65535 { fail InvalidAddress(host:, port:) }
+  if host == "" || String.contains(host, "\u{0}") { fail HostNotFound(host:) }
+  if String.contains(host, "%") && !is_numeric(host) { fail HostNotFound(host:) }
+}
+
+fn validate_send(data: Bytes, to: Address) -> () fails InvalidAddress | DatagramTooLarge {
+  if (
+    to.port < 1
+      || to.port > 65535
+      || to.host == ""
+      || String.contains(to.host, "\u{0}")
+      || (String.contains(to.host, "%") && !is_numeric(to.host))
+  ) {
+    fail InvalidAddress(host: to.host, port: to.port)
+  }
+  if Bytes.size(data) > MAX_SIZE { fail DatagramTooLarge(size: Bytes.size(data)) }
+}
+
+fn open(registry: Registry, owner: Int, host: String, port: Int, options: Options) -> Socket
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
+  uses { Async, External, ProcessHost } {
+  validate_bind(host, port, options)
+  slot = host_start_bind(
+    registry,
+    if host == "localhost" { "127.0.0.1" } else { host },
+    port,
+    options.receive_buffer,
+    options.shared,
+    options.broadcast,
+    options.multicast_from,
+    options.multicast_hops,
+    options.multicast_loopback,
+  )
+  with _pending = Pending(registry:, slot:) {
+    host_wait_bound(registry, slot)
+    raise_open(host_opened(registry, slot), "bind", host, port)
+    bound = Address(host: host_taken_host(registry), port: host_taken_port(registry))
+    options.groups.each(|(group, through)| {
+      code = host_join(registry, slot, group, through)
+      subject = if code == 8 || through == "" { group } else { through }
+      raise_open(code, "join", subject, port)
+    })
+    granted = host_receive_buffer(registry, slot)
+    Socket(owner:, slot:, serial: host_claim(registry, slot), bound:, granted:)
+  }
+}
+
+fn next_datagram(registry: Registry, slot: Int, serial: Int) -> Datagram
+  fails SocketClosed | UdpFailure
+  uses { Async, External, ProcessHost } {
+  host_take(registry, slot, serial) match {
+    0 -> Datagram(
+      data: host_taken_data(registry),
+      from: Address(host: host_taken_host(registry), port: host_taken_port(registry)),
+    )
+    1 -> {
+      host_wait_datagram(registry, slot, serial)
+      next_datagram(registry, slot, serial)
+    }
+    2 -> fail SocketClosed
+    code -> fail UdpFailure(message: "receive failed: #{host_describe(code)}")
+  }
+}
+
+## Stops with a defect if `socket` was opened by another handler.
+fn check_owner(socket: Socket, id: Int) -> () {
+  if socket.owner != id {
+    panic("a UDP socket was used outside the with of the handler that opened it")
+  }
+}
+
+## The sockets of the operating system. Its release closes the ones still open.
+pub handler SystemUdp(registry: Registry, id: Int): Udp {
+  init {
+    registry = host_open_registry()
+    Self(registry:, id: host_registry_id(registry))
+  }
+
+  release { host_release_registry(self.registry) }
+
+  suspend fn bind(host, port, options, resume) {
+    resume(open(self.registry, self.id, host, port, options))
+  }
+
+  suspend fn resolve(socket, host, port, resume) {
+    check_owner(socket, self.id)
+    validate_name(host, port)
+    name = local_name(socket, host)
+    host_resolve(self.registry, socket.slot, socket.serial, name) |> String.split("|") match {
+      ["found", numeric] -> resume(Address(host: normalized(numeric), port:))
+      ["missing", _]     -> fail HostNotFound(host:)
+      ["closed", _]      -> fail SocketClosed
+      parts -> {
+        fail UdpFailure(message: "resolve failed: #{String.join(parts.drop(1), "|")}")
+      }
+    }
+  }
+
+  suspend fn receive(socket, resume) {
+    check_owner(socket, self.id)
+    resume(next_datagram(self.registry, socket.slot, socket.serial))
+  }
+
+  suspend fn send(socket, data, to, resume) {
+    check_owner(socket, self.id)
+    validate_send(data, to)
+    now = host_send_now(self.registry, socket.slot, socket.serial, data, to.host, to.port)
+    code = if now == 1 {
+      host_send_later(self.registry, socket.slot, socket.serial, data, to.host, to.port)
+    } else {
+      now
+    }
+    if code != 0 { raise_send(code, Bytes.size(data), to) }
+    resume(())
+  }
+
+  suspend fn lost(socket, resume) {
+    check_owner(socket, self.id)
+    count = host_lost(self.registry, socket.slot, socket.serial)
+    if count == -1 { fail SocketClosed }
+    exact = count >= 0 && count < 2_147_483_647 && host_counts_losses()
+    resume(Losses(count: Int.max(0, count), exact:))
+  }
+
+  suspend fn close(socket, resume) {
+    check_owner(socket, self.id)
+    host_close(self.registry, socket.slot, socket.serial)
+    resume(())
+  }
+}
+
+# ---- A network for tests ----
+
+## A datagram on its way in a test network. `index` counts the datagrams sent in the network,
+## from 0.
+pub type Passing(index: Int, from: Address, to: Address, data: Bytes) derive Eq, Show
+
+## What a test network does with a datagram.
+pub enum Fate {
+  Arrives
+  Lost
+  ## Arrives two times.
+  Twice
+  ## Arrives after the next `count` datagrams sent in the network. If fewer are sent, it is lost.
+  Late(count: Int)
+} derive Eq, Show
+
+## A socket of a test network: what has arrived and was not received (newest first in `arrived`,
+## oldest first in `ready`), and how much was dropped.
+type Place(
+  socket: Socket,
+  options: Options,
+  ready: List[Datagram],
+  arrived: List[Datagram],
+  size: Int,
+  lost: Int,
+)
+
+type Network(
+  places: Map[Int, Place],
+  held: List[(Int, Address, Datagram)],
+  sent: Int,
+  opened: Int,
+  waiting: Int,
+)
+
+## The receive buffer of a socket of a test network if its options do not ask for one.
+const TEST_BUFFER: Int = 212_992
+
+## Runs `body` with a network in memory in place of SystemUdp, for tests. A socket receives what is
+## sent to the address it is bound to; one bound to `0.0.0.0` or `::` receives what is sent to its
+## port at an address that no other socket has, and sends from `127.0.0.1` or `::1`. An address that ends in
+## `.255` reaches every socket on the port that is bound to `0.0.0.0`, and a group the sockets that
+## joined it. `fate` decides what happens to each datagram:
+##
+## ```emela
+## Udp.with_test_network(|passing| if passing.index == 0 { Lost } else { Arrives }, || {
+##   ...
+## })
+## ```
+##
+## The first datagram always fits an empty buffer. Then each uses its byte length (at least one).
+## What does not fit is lost and counted. `resolve` knows numeric addresses and `localhost`.
+## Waiting works with TestClock. Handles are local to one test network. Separate test networks
+## use the same sequence of numbers, so never pass sockets between them.
+pub fn with_test_network[A, E, R](
+  fate: fn(Passing) -> Fate fails {} uses {},
+  body: fn() -> A fails E uses { Udp, R },
+) -> A
+  fails E
+  uses { Async, R } {
+  empty = Network(places: Map.empty(), held: [], sent: 0, opened: 0, waiting: 0)
+  (value, _) = State.run(empty, || {
+    with changes = Queue(capacity: 1_000_000) {
+      with TestUdp(changes:, fate:) { body() }
+    }
+  })
+  value
+}
+
+# A fiber that waits for the network to change: its release counts it out again.
+effect Waits { fn waits() -> () }
+
+handler Waiting: Waits {
+  init {
+    network <- State[Network]
+    network.update(|n| Network(waiting: n.waiting + 1, ..n))
+    Self
+  }
+
+  release {
+    network <- State[Network]
+    network.update(|n| Network(waiting: n.waiting - 1, ..n))
+  }
+
+  fn waits() { () }
+}
+
+## Waits until the network has changed. Each waiting fiber takes one value, and `changed` puts one
+## for each, so all of them look again.
+fn wait_change(changes: use Queue[()]) -> () uses { State[Network], Async } {
+  with _waiting = Waiting {
+    changes.take() escape {
+      QueueClosed -> ()
+    }
+  }
+}
+
+fn changed(changes: use Queue[()]) -> () uses { State[Network] } {
+  network <- State[Network]
+  loop wake(left: network.get().waiting) {
+    if left > 0 {
+      _ = changes.try_offer(())
+      wake(left - 1)
+    }
+  }
+}
+
+fn place_of(socket: Socket) -> Option[Place] uses { State[Network] } {
+  network <- State[Network]
+  check_owner(socket, 0)
+  network.get().places.get(socket.serial) match {
+    Some(place) where place.socket != socket -> panic(
+      "a UDP socket was used in a different test network",
+    )
+    found -> found
+  }
+}
+
+fn is_open(socket: Socket) -> Bool uses { State[Network] } {
+  place_of(socket).is_some()
+}
+
+fn put(place: Place) -> () uses { State[Network] } {
+  network <- State[Network]
+  network.update(|n| Network(places: n.places.insert(place.socket.serial, place), ..n))
+}
+
+fn is_wildcard(host: String) -> Bool { host == "0.0.0.0" || host == "::" }
+
+fn is_ipv4(host: String) -> Bool {
+  parts = String.split(host, ".")
+  List.length(parts) == 4
+    && parts.all(|part| {
+      n = Int.parse(part) escape {
+        ParseError(..) -> -1
+      }
+      n >= 0 && n <= 255 && Int.to_string(n) == part
+    })
+}
+
+# One side of a double colon. A final IPv4 address fills two words. A negative word
+# marks a malformed address, including an empty word outside a double colon.
+fn words_in(side: String, last: Bool) -> List[Int] {
+  if side == "" {
+    []
+  } else {
+    parts = String.split(side, ":")
+    end = List.length(parts) - 1
+    parts.enumerate().flat_map(|(index, part)| {
+      size = Bytes.size(Bytes.encode_utf8(part))
+      if size > 0 && size <= 4 {
+        padded = if size % 2 == 1 { "0#{part}" } else { part }
+        Bytes.from_hex(padded) match {
+          Some(b) -> [b.to_list().fold(0, |value, byte| 256 * value + byte)]
+          None    -> [-1]
+        }
+      } else if last && index == end && is_ipv4(part) {
+        bytes = part.split(".").map(|s| Int.parse(s) escape { ParseError(..) -> -1 })
+        bytes match {
+          [a, b, c, d] -> [a * 256 + b, c * 256 + d]
+          _            -> [-1]
+        }
+      } else {
+        [-1]
+      }
+    })
+  }
+}
+
+fn ipv6_words(host: String) -> List[Int] {
+  words = String.split(host, "::") match {
+    [address] -> words_in(address, True)
+    [left, right] -> {
+      head = words_in(left, False)
+      tail = words_in(right, True)
+      missing = 8 - head.length() - tail.length()
+      if missing <= 0 {
+        []
+      } else {
+        head.append(List.range(0, missing).map(|_| 0)).append(tail)
+      }
+    }
+    _         -> []
+  }
+  if words.length() == 8 && words.all(|n| n >= 0) { words } else { [] }
+}
+
+fn zone_name(zone: String) -> Bool {
+  chars = zone.code_points()
+  if chars.is_empty() || chars.length() > 15 {
+    False
+  } else if chars.all(|c| c >= 48 && c <= 57) {
+    !zone.starts_with("0")
+      && (chars.length() < 10 || (chars.length() == 10 && zone <= "4294967295"))
+  } else {
+    chars.all(
+      |c| (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90)
+        || (c >= 97 && c <= 122)
+        || c == 45
+        || c == 46
+        || c == 95,
+    )
+  }
+}
+
+fn is_numeric(host: String) -> Bool {
+  if String.contains(host, "\u{0}") || Bytes.size(Bytes.encode_utf8(host)) > 61 {
+    False
+  } else {
+    String.split(host, "%") match {
+      [address]       -> is_ipv4(address) || !ipv6_words(address).is_empty()
+      [address, zone] -> zone_name(zone) && !ipv6_words(address).is_empty()
+      _               -> False
+    }
+  }
+}
+
+fn local_name(socket: Socket, host: String) -> String {
+  if host != "localhost" {
+    host
+  } else if String.contains(socket.bound.host, ":") {
+    "::1"
+  } else {
+    "127.0.0.1"
+  }
+}
+
+fn word_hex(n: Int) -> String {
+  digit = n % 16
+  last = String.from_code_point(if digit < 10 { 48 + digit } else { 87 + digit }).or("")
+  if n < 16 { last } else { "#{word_hex(n / 16)}#{last}" }
+}
+
+# RFC 5952: shorten the first longest run of two or more zeros. A mapped sender
+# must compare equal to the same IPv4 sender on a socket of the other family.
+fn normalized(host: String) -> String {
+  if !String.contains(host, ":") {
+    host
+  } else {
+    parts = String.split(host, "%")
+    words = ipv6_words(parts.head().or(""))
+    zone = parts.get(1).map(|name| "%#{name}").or("")
+    words match {
+      []                             -> host
+      [0, 0, 0, 0, 0, 65535, hi, lo] -> "#{hi / 256}.#{hi % 256}.#{lo / 256}.#{lo % 256}"
+      _ -> {
+        (start, best, _) = words.enumerate().fold((0, 1, 0), |(start, best, run), (i, n)| {
+          next = if n == 0 { run + 1 } else { 0 }
+          if next > best { (i + 1 - next, next, next) } else { (start, best, next) }
+        })
+        hex = words.map(word_hex)
+        if best == 1 {
+          "#{hex.join(":")}#{zone}"
+        } else {
+          "#{hex.take(start).join(":")}::#{hex.drop(start + best).join(":")}#{zone}"
+        }
+      }
+    }
+  }
+}
+
+fn is_group(host: String) -> Bool {
+  if String.contains(host, ":") {
+    first = String.split(host, ":").head().or("")
+    Bytes.size(Bytes.encode_utf8(first)) == 4
+      && String.starts_with(String.to_ascii_lowercase(first), "ff")
+  } else {
+    first = String.split(host, ".").head() |> Option.or("0")
+    n = Int.parse(first) escape {
+      ParseError(..) -> 0
+    }
+    n >= 224 && n <= 239
+  }
+}
+
+## Whether a datagram to `to` is for `place`. `exact` is whether a socket is bound to `to` itself.
+fn is_for(place: Place, to: Address, exact: Bool) -> Bool {
+  bound = place.socket.bound
+  if bound.port != to.port || (!String.contains(bound.host, ":") && String.contains(to.host, ":")) {
+    False
+  } else if is_group(to.host) {
+    place.options.groups.any(|(group, _)| normalized(group) == to.host)
+  } else if String.ends_with(to.host, ".255") {
+    is_wildcard(bound.host) || bound.host == to.host
+  } else {
+    bound.host == to.host || (!exact && is_wildcard(bound.host))
+  }
+}
+
+fn deliver(n: Network, to: Address, datagram: Datagram) -> Network {
+  exact = n.places.values().any(|place| place.socket.bound == to)
+  size = Int.max(1, Bytes.size(datagram.data))
+  matches = n.places.values().filter(|place| is_for(place, to, exact))
+  recipients = if is_group(to.host) || String.ends_with(to.host, ".255") {
+    matches
+  } else {
+    matches.take(1)
+  }
+  recipients.fold(from: n, f: |n, place| {
+    after = if place.size > 0 && size > place.socket.granted - place.size {
+      Place(lost: Int.checked_add(place.lost, 1).or(2_147_483_647), ..place)
+    } else {
+      Place(arrived: [datagram, ..place.arrived], size: place.size + size, ..place)
+    }
+    Network(places: n.places.insert(place.socket.serial, after), ..n)
+  })
+}
+
+## The network after one more datagram was sent: it is delivered as `fate` says, and then the ones
+## held back that have waited long enough.
+fn pass(n: Network, to: Address, datagram: Datagram, fate: Fate) -> Network {
+  counted = Network(
+    sent: n.sent + 1,
+    held: n.held.map(|(count, to, datagram)| (count - 1, to, datagram)),
+    ..n,
+  )
+  passed = fate match {
+    Arrives     -> deliver(counted, to, datagram)
+    Lost        -> counted
+    Twice       -> deliver(deliver(counted, to, datagram), to, datagram)
+    Late(count) -> Network(held: counted.held.append([(count, to, datagram)]), ..counted)
+  }
+  (due, held) = passed.held.partition(|(count, _, _)| count <= 0)
+  due.fold(from: Network(held:, ..passed), f: |n, (_, to, datagram)| deliver(n, to, datagram))
+}
+
+fn next_arrived(changes: use Queue[()], socket: Socket) -> Datagram
+  fails SocketClosed
+  uses { State[Network], Async } {
+  place_of(socket) match {
+    None -> fail SocketClosed
+    Some(place) -> place.ready match {
+      [first, ..ready] -> {
+        put(Place(ready:, size: place.size - Int.max(1, Bytes.size(first.data)), ..place))
+        first
+      }
+      [] -> {
+        if place.arrived.is_empty() {
+          wait_change(changes)
+        } else {
+          put(Place(ready: place.arrived.reverse(), arrived: [], ..place))
+        }
+        next_arrived(changes, socket)
+      }
+    }
+  }
+}
+
+fn overlaps(a: Address, b: Address) -> Bool {
+  a.port == b.port
+    && (
+      a.host == b.host
+        || a.host == "::"
+        || b.host == "::"
+        || (a.host == "0.0.0.0" && !String.contains(b.host, ":"))
+        || (b.host == "0.0.0.0" && !String.contains(a.host, ":"))
+    )
+}
+
+fn free_port(n: Network, host: String) -> Int fails AddressInUse {
+  loop choose(offset: 0) {
+    if offset == 16_384 { fail AddressInUse(host:, port: 0) }
+    port = 49_152 + Int.bit_and(n.opened + offset, 16_383)
+    if n.places.values().any(|place| overlaps(place.socket.bound, Address(host:, port:))) {
+      choose(offset + 1)
+    } else {
+      port
+    }
+  }
+}
+
+handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
+  init(changes: use Queue[()], fate: fn(Passing) -> Fate) { Self(changes:, fate:) }
+
+  suspend fn bind(host, port, options, resume) {
+    network <- State[Network]
+    n = network.get()
+    host = if host == "localhost" { "127.0.0.1" } else { host }
+    validate_bind(host, port, options)
+    host = normalized(host)
+    bound = Address(host:, port: if port == 0 { free_port(n, host) } else { port })
+    taken = n.places.values().any(|place| {
+      overlaps(place.socket.bound, bound) && !(place.options.shared && options.shared)
+    })
+    if taken { fail AddressInUse(host:, port:) }
+    granted = if options.receive_buffer == 0 { TEST_BUFFER } else { options.receive_buffer }
+    socket = Socket(owner: 0, slot: n.opened, serial: n.opened, bound:, granted:)
+    network.set(Network(opened: n.opened + 1, ..n))
+    put(Place(socket:, options:, ready: [], arrived: [], size: 0, lost: 0))
+    resume(socket)
+  }
+
+  suspend fn resolve(socket, host, port, resume) {
+    check_owner(socket, 0)
+    validate_name(host, port)
+    if !is_open(socket) { fail SocketClosed }
+    name = local_name(socket, host)
+    if is_numeric(name) && (String.contains(socket.bound.host, ":") || is_ipv4(name)) {
+      resume(Address(host: normalized(name), port:))
+    } else {
+      fail HostNotFound(host:)
+    }
+  }
+
+  suspend fn receive(socket, resume) {
+    resume(next_arrived(self.changes, socket))
+  }
+
+  suspend fn send(socket, data, to, resume) {
+    network <- State[Network]
+    check_owner(socket, 0)
+    validate_send(data, to)
+    place = place_of(socket) match {
+      None        -> fail SocketClosed
+      Some(place) -> place
+    }
+    if (
+      !is_numeric(to.host)
+        || (String.contains(to.host, ":") && !String.contains(socket.bound.host, ":"))
+    ) {
+      fail InvalidAddress(host: to.host, port: to.port)
+    }
+    to = Address(host: normalized(to.host), ..to)
+    if !place.options.broadcast && String.ends_with(to.host, ".255") && !is_group(to.host) {
+      fail PermissionDenied(host: to.host, port: to.port)
+    }
+    from = if is_wildcard(socket.bound.host) {
+      local = if String.contains(to.host, ":") { "::1" } else { "127.0.0.1" }
+      Address(host: local, ..socket.bound)
+    } else {
+      socket.bound
+    }
+    fate = self.fate
+    chosen = fate(Passing(index: network.get().sent, from:, to:, data:))
+    delivery = if is_group(to.host) && !place.options.multicast_loopback { Lost } else { chosen }
+    network.update(|n| pass(n, to, Datagram(data:, from:), delivery))
+    changed(self.changes)
+    resume(())
+  }
+
+  suspend fn lost(socket, resume) {
+    place_of(socket) match {
+      Some(place) -> resume(Losses(count: place.lost, exact: place.lost < 2_147_483_647))
+      None        -> fail SocketClosed
+    }
+  }
+
+  suspend fn close(socket, resume) {
+    network <- State[Network]
+    if is_open(socket) {
+      network.update(|n| Network(places: n.places.remove(socket.serial), ..n))
+      changed(self.changes)
+    }
+    resume(())
+  }
+}
