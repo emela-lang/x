@@ -1,0 +1,5 @@
+[pome]
+name = "github.com/emela-lang/x/regex"
+version = "0.1.0"
+emela = "0.29.0"
+license = "Apache-2.0"
