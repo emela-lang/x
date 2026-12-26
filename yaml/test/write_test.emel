@@ -69,3 +69,14 @@ fn reads_back_what_it_writes() {
     assert Lib.parse(Lib.to_string(v)) == v
   })
 }
+
+@test
+fn writes_by_code_point() {
+  assert Lib.to_string(Text("a\r\nb")) == "\"a\\r\\nb\"\n"
+  assert Lib.to_string(Text("a #\u{301}")) == "\"a #\u{301}\"\n"
+  assert Lib.to_string(Text("\"\u{301}")) == "\"\\\"\u{301}\"\n"
+  assert Lib.to_string(Text("e\u{301}")) == "e\u{301}\n"
+  assert ["a\r\nb", "a #\u{301}", "\"\u{301}", "e\u{301}"].all(
+    |s| Lib.parse(Lib.to_string(Text(s))) == Text(s),
+  )
+}
