@@ -1,0 +1,313 @@
+# The expected values are the exact ones rounded to the nearest Float. They were computed with 1300
+# bits by mpmath 1.4.1.
+
+import Lib
+import Parts
+import Support
+import Support.{INFINITY, NAN}
+
+const POW_VALUES: List[(Float, Float, Float)] = [
+  (2.0, 0.5, 1.4142135623730951),
+  (10.0, 0.3, 1.9952623149688795),
+  (0.5, 10.5, 0.0006905339660024879),
+  (3.0, -2.5, 0.06415002990995841),
+  (1.5, 1500.7, 1.8203398009752106e264),
+  (-2.5, 3.0, -15.625),
+  (-3.0, -5.0, -0.00411522633744856),
+  (7.5, 2.0, 56.25),
+  (1.0000000000000002, 1000000000000000.0, 1.2486270715390861),
+  (0.9999999999999999, -1.0e18, 1.6457858636459278e48),
+  (1.0e300, 1.02, 1.0000000000000123e306),
+  (1.0e-300, 1.05, 1.0e-315),
+  (5.0e-324, 0.5, 2.2227587494850775e-162),
+  (1.0e-310, -0.99, 7.943282347242788e306),
+  (7.5, -366.1, 4.37e-321),
+  (2.718281828459045, 1.0e-9, 1.000000001),
+  (0.8660254037844387, 100.5, 5.270216852856616e-7),
+  (1.224744871391589, -100.5, 1.4171448160178312e-9),
+]
+
+const CBRT_VALUES: List[(Float, Float)] = [
+  (2.0, 1.2599210498948732),
+  (3.0, 1.4422495703074083),
+  (0.1, 0.4641588833612779),
+  (-0.5, -0.7937005259840998),
+  (10.0, 2.154434690031884),
+  (0.7071067811865475, 0.8908987181403393),
+  (0.7071067811865476, 0.8908987181403393),
+  (1.414213562373095, 1.122462048309373),
+  (1.4142135623730951, 1.122462048309373),
+  (0.9999999999999999, 1.0),
+  (1.0000000000000002, 1.0),
+  (10000000000.0, 2154.4346900318837),
+  (1.0e-10, 0.0004641588833612779),
+  (5.0e-324, 1.7031839360032603e-108),
+  (2.2250738585072014e-308, 2.812644285236262e-103),
+  (1.7976931348623157e308, 5.643803094122362e102),
+]
+
+@test
+fn powers_and_cube_roots_are_within_a_place() {
+  wrong = POW_VALUES
+    |> List.filter(
+      |(x, y, expected)| !(Float.abs(Lib.pow(x, y) - expected) <= Support.place(expected)),
+    )
+  assert wrong == []
+  assert Support.far(CBRT_VALUES, 1.0, Lib.cbrt) == []
+}
+
+const POW_NEAREST: List[(Float, Float, Float)] = [
+  # Rounding twice can carry the largest subnormal up to the smallest normal.
+  (1.2801989989488718, -2867.82133780047, 2.225073858507201e-308),
+  (0.7999680885864398, 3174.054554237353, 2.225073858507201e-308),
+  (8.569199731685e-298, -0.5607594808719, 3.829748024756368e166),
+  (7.524156884933e-213, 0.4871958112004, 4.5112698272096795e-104),
+  (0.0007142101867028, 102.8573836114, 5.0e-324),
+  # Rounded to 53 bits first, this result would be another one.
+  (0.0009203950825488, 102.9702586077, 2.39688649154e-313),
+  (0.9999930257947, -6415868.373481, 2.709116267131642e19),
+  (1.004925829007, 28.41431929533, 1.1498373372428614),
+  (2.256164184016, -17.04061832531, 9.513597273833695e-7),
+  (2.513415699007, 3.012609408671, 16.06349589392667),
+  (6.285236765043e18, -0.9701179564971, 5.799768019266269e-19),
+]
+
+const CBRT_NEAREST: List[(Float, Float)] = [
+  (6.54222405290564e-309, 1.870287930051563e-103),
+  (8.054826398986094e-309, 2.0045584688693467e-103),
+  (1.6600274942325495e-308, 2.550968487297941e-103),
+  (0.3674733099203, 0.7162675349280252),
+  (0.6684002620616, 0.8743370268638381),
+  (1.233094888666, 1.0723391596973033),
+  (1.740089595552, 1.2027920163214676),
+  (1.332559811241e124, 2.3708035583638164e41),
+]
+
+# At these arguments the functions give the nearest value, and a small mistake does not.
+@test
+fn hard_arguments_give_the_nearest_value() {
+  assert List.filter(POW_NEAREST, |(x, y, expected)| Lib.pow(x, y) != expected) == []
+  assert Support.far(CBRT_NEAREST, 0.0, Lib.cbrt) == []
+}
+
+# The products of `pow_int` are exact while they are below 2^53.
+@test
+fn a_power_that_is_a_float_is_exact() {
+  wrong = List.range(2, 100)
+    |> List.flat_map(|m| List.range(1, 53) |> List.map(|n| (Float.from_int(m), n)))
+    |> List.filter(|(m, n)| {
+      power = Lib.pow_int(m, n)
+      power < 9007199254740992.0
+        && !(is_power(m, n, power)
+          && is_power(0.125 * m, n, power * Lib.exp2(Float.from_int(-3 * n))))
+    })
+  assert wrong == []
+}
+
+# Whether `m^n` is `power`, `(-m)^n` is that with its sign, and the root of a square is `m`.
+fn is_power(m: Float, n: Int, power: Float) -> Bool {
+  y = Float.from_int(n)
+  signed = if n % 2 == 0 { power } else { -power }
+  Lib.pow(m, y) == power && Lib.pow(-m, y) == signed && Lib.pow(m * m, 0.5 * y) == power
+}
+
+@test
+fn the_cube_root_of_a_cube_is_exact() {
+  wrong = List.range(1, 2000)
+    |> List.map(|n| Float.from_int(n))
+    |> List.filter(|n| {
+      cube = n * n * n
+      (
+        Lib.cbrt(cube) != n
+          || Lib.cbrt(-cube) != -n
+          || Lib.cbrt(cube * Lib.exp2(-1050.0)) != n * Lib.exp2(-350.0)
+      )
+    })
+  assert wrong == []
+}
+
+@test
+fn cbrt_at_the_edges() {
+  assert Support.is_zero(Lib.cbrt(0.0), 1.0)
+  assert Support.is_zero(Lib.cbrt(-0.0), -1.0)
+  assert Lib.cbrt(INFINITY) == INFINITY
+  assert Lib.cbrt(-INFINITY) == -INFINITY
+  assert Float.is_nan(Lib.cbrt(NAN))
+}
+
+# The special values of IEEE 754-2019, 9.2.1.
+const SPECIAL_POWERS: List[(Float, Float, Float)] = [
+  (NAN, 0.0, 1.0),
+  (NAN, -0.0, 1.0),
+  (0.0, 0.0, 1.0),
+  (-INFINITY, 0.0, 1.0),
+  (1.0, NAN, 1.0),
+  (1.0, INFINITY, 1.0),
+  (-1.0, INFINITY, 1.0),
+  (-1.0, -INFINITY, 1.0),
+  (NAN, 1.0, NAN),
+  (NAN, 2.0, NAN),
+  (2.0, NAN, NAN),
+  (-1.0, NAN, NAN),
+  (0.0, -3.0, INFINITY),
+  (-0.0, -3.0, -INFINITY),
+  (0.0, -2.0, INFINITY),
+  (-0.0, -2.0, INFINITY),
+  (0.0, -0.5, INFINITY),
+  (-0.0, -0.5, INFINITY),
+  (0.0, -INFINITY, INFINITY),
+  (-0.0, -INFINITY, INFINITY),
+  (0.0, 3.0, 0.0),
+  (-0.0, 3.0, -0.0),
+  (-0.0, 2.0, 0.0),
+  (-0.0, 4.0, 0.0),
+  (0.0, 0.5, 0.0),
+  (-0.0, 0.5, 0.0),
+  (0.0, INFINITY, 0.0),
+  (-0.0, INFINITY, 0.0),
+  (0.5, INFINITY, 0.0),
+  (-0.5, INFINITY, 0.0),
+  (0.5, -INFINITY, INFINITY),
+  (-0.5, -INFINITY, INFINITY),
+  (1.5, INFINITY, INFINITY),
+  (-1.5, INFINITY, INFINITY),
+  (1.5, -INFINITY, 0.0),
+  (-1.5, -INFINITY, 0.0),
+  (0.9999999999999999, INFINITY, 0.0),
+  (1.0000000000000002, INFINITY, INFINITY),
+  (INFINITY, INFINITY, INFINITY),
+  (INFINITY, -INFINITY, 0.0),
+  (-INFINITY, INFINITY, INFINITY),
+  (-INFINITY, -INFINITY, 0.0),
+  (INFINITY, 0.5, INFINITY),
+  (INFINITY, -0.5, 0.0),
+  (-INFINITY, 3.0, -INFINITY),
+  (-INFINITY, 2.0, INFINITY),
+  (-INFINITY, 0.5, INFINITY),
+  (-INFINITY, -3.0, -0.0),
+  (-INFINITY, -2.0, 0.0),
+  (-INFINITY, -0.5, 0.0),
+  (-2.0, 0.5, NAN),
+  (-2.0, -2.5, NAN),
+  (-5.0e-324, 4503599627370495.5, NAN),
+  # The largest odd integer, and the integers around it that are even.
+  (-1.0, 9007199254740991.0, -1.0),
+  (-1.0, 9007199254740990.0, 1.0),
+  (-1.0, 9007199254740992.0, 1.0),
+  (-1.0, -1.7976931348623157e308, 1.0),
+  # Results too large or too small for a Float.
+  (2.0, 1024.0, INFINITY),
+  (-2.0, 1025.0, -INFINITY),
+  (2.0, -1075.0, 0.0),
+  (-2.0, -1075.0, -0.0),
+  (2.0, -1074.0, 5.0e-324),
+  (-2.0, -1023.0, -1.1125369292536007e-308),
+  (1.0000000000000002, 1.7976931348623157e308, INFINITY),
+  (0.9999999999999999, 1.7976931348623157e308, 0.0),
+  (1.7976931348623157e308, -1.0, 5.562684646268003e-309),
+  (1.7976931348623157e308, 1.0, 1.7976931348623157e308),
+  (5.0e-324, 1.0, 5.0e-324),
+]
+
+@test
+fn pow_at_the_edges() {
+  wrong = SPECIAL_POWERS |> List.filter(|(x, y, expected)| !same(Lib.pow(x, y), expected))
+  assert wrong == []
+}
+
+# Whether `x` and `y` are both NaN, or equal and of the same sign.
+fn same(x: Float, y: Float) -> Bool {
+  if x == 0.0 {
+    y == 0.0 && 1.0 / x == 1.0 / y
+  } else {
+    x == y || Float.is_nan(x) && Float.is_nan(y)
+  }
+}
+
+@test
+fn powers_and_cube_roots_do_not_decrease_where_the_formula_changes() {
+  bases = [0.7071067811865476, 0.8660254037844386, 1.0, 1.224744871391589, 1.4142135623730951]
+  assert Support.falls(bases, |x| Lib.pow(x, 0.7)) == []
+  assert Support.falls(bases, |x| Lib.pow(x, 300.1)) == []
+  assert Support.falls([0.5, 2.0, 700.0], |y| Lib.pow(2.5, y)) == []
+  assert Support.falls([1023.5, 1024.0, 1025.0], |y| Lib.pow(2.0, y)) == []
+  assert Support.falls([1021.5, 1022.0, 1075.0, 1076.0], |y| -Lib.pow(2.0, -y)) == []
+  assert Support.falls(
+    [0.35355339059327373, 0.7071067811865476, 1.4142135623730951, 2.8284271247461903],
+    Lib.cbrt,
+  )
+    == []
+}
+
+# A Float just below, at, or just above a half multiple of 2^-1074.
+fn rounds_at(mid: Float, n: Int, below: Float, tie: Float, above: Float) -> Bool {
+  tail = 3.469446951953614e-18
+  same(Parts.scale_sum(mid, -tail, n), below)
+    && same(Parts.scale_sum(mid, 0.0, n), tie)
+    && same(Parts.scale_sum(mid, tail, n), above)
+    && same(Parts.scale_sum(-mid, tail, n), -below)
+    && same(Parts.scale_sum(-mid, 0.0, n), -tie)
+    && same(Parts.scale_sum(-mid, -tail, n), -above)
+}
+
+@test
+fn a_subnormal_is_rounded_once_even_at_a_midpoint() {
+  step = 5.0e-324
+  assert rounds_at(1.0, -1075, 0.0, 0.0, step)
+  assert rounds_at(1.5, -1074, step, 2.0 * step, 2.0 * step)
+  assert rounds_at(1.25, -1073, 2.0 * step, 2.0 * step, 3.0 * step)
+  # Each bin meets a midpoint just below 1 and, except for the last bin, just above 1.
+  wrong = List.range(-1073, -1021)
+    |> List.filter(|n| {
+      one = Lib.exp2(Float.from_int(n))
+      half = Lib.exp2(Float.from_int(-1075 - n))
+      (
+        !rounds_at(1.0 - half, n, one - step, one, one)
+          || n < -1022 && !rounds_at(1.0 + half, n, one, one, one + step)
+      )
+    })
+  assert wrong == []
+}
+
+@test
+fn powers_straddle_subnormal_midpoints() {
+  assert Lib.pow(0.8660267663602076, 5180.311468671055) == 5.0e-324
+  assert Lib.pow(1.0613127515274048, -12503.3991665976) == 5.0e-324
+  assert Lib.pow(8.542996334899356e119, -2.69243675409671) == 1.5e-323
+  assert Lib.pow(0.8660253972237586, 5156.381046017294) == 7.4e-323
+  assert Lib.pow(1.7316725867667228e139, -2.3090131007433308) == 3.1e-322
+}
+
+@test
+fn powers_at_exact_halfway_values_choose_the_even_neighbour() {
+  # 3^5 / 2 and 5^5 / 2 are 121.5 and 1562.5.
+  a = 3.0 * Lib.exp2(-215.0)
+  b = 5.0 * Lib.exp2(-215.0)
+  assert Lib.pow(a, 5.0) == 122.0 * 5.0e-324
+  assert Lib.pow(-a, 5.0) == -122.0 * 5.0e-324
+  assert Lib.pow(b, 5.0) == 1562.0 * 5.0e-324
+  assert Lib.pow(-b, 5.0) == -1562.0 * 5.0e-324
+  assert Lib.pow(a * a, 2.5) == 122.0 * 5.0e-324
+  assert Lib.pow(b * b, 2.5) == 1562.0 * 5.0e-324
+}
+
+@test
+fn fractional_power_rounds_an_exact_midpoint_up() {
+  # In units of 2^-1074, (a^4)^(5/4) is 3^5 / 2 = 121.5.
+  a = 3.0 * Lib.exp2(-215.0)
+  assert Lib.pow(a * a * a * a, 1.25) / 5.0e-324 == 122.0
+}
+
+@test
+fn integer_power_rounds_an_exact_midpoint_down() {
+  # In units of 2^-1074, b^5 is 9^5 / 2 = 29524.5.
+  b = 9.0 * Lib.exp2(-215.0)
+  assert Lib.pow(b, 5.0) / 5.0e-324 == 29524.0
+}
+
+@test
+fn powers_straddle_the_overflow_boundary() {
+  # The boundary is 2^1024 - 2^970. Both inputs are within 0.03 ulp of it.
+  assert Lib.pow(1.224744943073971, 3501.07811393465) == 1.7976931348623157e308
+  assert Lib.pow(0.593471574393549, -1360.3469103260811) == INFINITY
+}

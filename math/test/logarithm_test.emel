@@ -1,0 +1,199 @@
+# The expected values are the exact ones rounded to the nearest Float. They were computed with 1300
+# bits by mpmath 1.4.1.
+
+import Lib
+import Support
+import Support.{INFINITY, NAN}
+
+const LOG_VALUES: List[(Float, Float)] = [
+  (2.0, 0.6931471805599453),
+  (0.5, -0.6931471805599453),
+  (10.0, 2.302585092994046),
+  (0.1, -2.3025850929940455),
+  (1.0000000000000002, 2.2204460492503128e-16),
+  (0.9999999999999999, -1.1102230246251565e-16),
+  (0.7071067811865475, -0.34657359027997275),
+  (0.7071067811865476, -0.3465735902799726),
+  (1.414213562373095, 0.3465735902799726),
+  (1.4142135623730951, 0.3465735902799727),
+  (2.718281828459045, 1.0),
+  (10000000000.0, 23.025850929940457),
+  (1.0e100, 230.25850929940458),
+  (1.0e-100, -230.25850929940458),
+  (2.2250738585072014e-308, -708.3964185322641),
+  (5.0e-324, -744.4400719213812),
+  (1.7976931348623157e308, 709.782712893384),
+]
+
+const LOG1P_VALUES: List[(Float, Float)] = [
+  (1.0e-20, 1.0e-20),
+  (1.2e-16, 1.2e-16),
+  (1.0e-9, 9.999999995e-10),
+  (-1.0e-9, -1.0000000005000001e-9),
+  (0.0001, 9.999500033330834e-5),
+  (0.1, 0.09531017980432487),
+  (-0.1, -0.10536051565782631),
+  (-0.2928932188134524, -0.3465735902799726),
+  (-0.2928932188134526, -0.3465735902799728),
+  (0.414213562373095, 0.3465735902799726),
+  (0.4142135623730951, 0.3465735902799727),
+  (1.0, 0.6931471805599453),
+  (1.718281828459045, 1.0),
+  (10.0, 2.3978952727983707),
+  (10000000000.0, 23.025850930040455),
+  (1.0e16, 36.841361487904734),
+  (1.0e300, 690.7755278982137),
+  (-0.5, -0.6931471805599453),
+  (-0.9, -2.302585092994046),
+  (-0.9999999999999999, -36.7368005696771),
+]
+
+const LOG2_VALUES: List[(Float, Float)] = [
+  (3.0, 1.584962500721156),
+  (10.0, 3.321928094887362),
+  (0.1, -3.321928094887362),
+  (1.0000000000000002, 3.203426503814917e-16),
+  (0.9999999999999999, -1.6017132519074588e-16),
+  (0.7, -0.5145731728297583),
+  (0.8660254037844386, -0.207518749639422),
+  (0.8660254037844387, -0.2075187496394218),
+  (1.2247448713915887, 0.2924812503605777),
+  (1.224744871391589, 0.292481250360578),
+  (10000000000.0, 33.219280948873624),
+  (1.0e-310, -1029.7977094150824),
+  (1.7976931348623157e308, 1024.0),
+]
+
+const LOG10_VALUES: List[(Float, Float)] = [
+  (2.0, 0.3010299956639812),
+  (0.5, -0.3010299956639812),
+  (1.0000000000000002, 9.64327466553287e-17),
+  (0.9999999999999999, -4.821637332766436e-17),
+  (0.8660254037844386, -0.06246936830415),
+  (0.8660254037844387, -0.062469368304149946),
+  (1.2247448713915887, 0.08804562952784051),
+  (1.224744871391589, 0.08804562952784058),
+  (50.0, 1.6989700043360187),
+  (999.0, 2.9995654882259823),
+  (5.0e-324, -323.3062153431158),
+  (1.7976931348623157e308, 308.25471555991675),
+]
+
+@test
+fn logarithms_are_within_a_place() {
+  assert Support.far(LOG_VALUES, 1.0, Lib.log) == []
+  assert Support.far(LOG1P_VALUES, 1.0, Lib.log1p) == []
+  assert Support.far(LOG2_VALUES, 1.0, Lib.log2) == []
+  assert Support.far(LOG10_VALUES, 1.0, Lib.log10) == []
+}
+
+const LOG_NEAREST: List[(Float, Float)] = [
+  (0.3367106174699, -1.0885314193951547),
+  (0.6049924026859, -0.502539378574109),
+  (1.17566684499, 0.16183551426427412),
+  (50.79392722533, 3.9277768046301604),
+]
+
+const LOG1P_NEAREST: List[(Float, Float)] = [
+  (-0.9853704271191, -4.224710259119952),
+  (-0.31532710099, -0.37881407446217974),
+  (68084.10786044, 11.12851378776011),
+]
+
+const LOG2_NEAREST: List[(Float, Float)] = [
+  (0.727732832003, -0.4585191948591916),
+  (1.077867288884, 0.10817955892976494),
+  (1.391984569245, 0.4771432183726279),
+  (29.1213042185, 4.864003064003208),
+]
+
+const LOG10_NEAREST: List[(Float, Float)] = [
+  (7.700255121582e-25, -24.11349488572884),
+  (0.8449975801768, -0.07314453473950018),
+  (1.017124810027, 0.007374247888533471),
+  (1.225360783249, 0.08826397694983051),
+  (1.26347441229, 0.10156645107288467),
+  (1.366828716617, 0.13571409460528122),
+  (785.0336006793, 2.8948882456335467),
+]
+
+# At these arguments the functions give the nearest value, and a small mistake does not.
+@test
+fn hard_arguments_give_the_nearest_value() {
+  assert Support.far(LOG_NEAREST, 0.0, Lib.log) == []
+  assert Support.far(LOG1P_NEAREST, 0.0, Lib.log1p) == []
+  assert Support.far(LOG2_NEAREST, 0.0, Lib.log2) == []
+  assert Support.far(LOG10_NEAREST, 0.0, Lib.log10) == []
+}
+
+@test
+fn log2_of_a_power_of_2_is_exact() {
+  assert inexact(0, 1.0, 1023, 1, 2.0) == []
+  assert inexact(0, 1.0, -1074, -1, 0.5) == []
+}
+
+# The integers from `n`, whose power of 2 is `power`, to `last` that `log2` does not give, or does not
+# almost give for the Float before the power.
+fn inexact(n: Int, power: Float, last: Int, step: Int, factor: Float) -> List[Int] {
+  rest = if n == last { [] } else { inexact(n + step, power * factor, last, step, factor) }
+  exponent = Float.from_int(n)
+  before = Lib.log2(power * 0.9999999999999999)
+  if Lib.log2(power) == exponent && Float.abs(before - exponent) < 1.0e-12 {
+    rest
+  } else {
+    [n, ..rest]
+  }
+}
+
+@test
+fn log10_of_a_power_of_10_is_exact() {
+  wrong = List.range(-307, 309)
+    |> List.filter(|n| {
+      power = Float.parse("1.0e#{n}") escape { ParseError(_) -> NAN }
+      Lib.log10(power) != Float.from_int(n)
+    })
+  assert wrong == []
+}
+
+@test
+fn logarithms_at_the_edges() {
+  assert Support.is_zero(Lib.log(1.0), 1.0)
+  assert Support.is_zero(Lib.log2(1.0), 1.0)
+  assert Support.is_zero(Lib.log10(1.0), 1.0)
+  assert Support.is_zero(Lib.log1p(0.0), 1.0)
+  assert Support.is_zero(Lib.log1p(-0.0), -1.0)
+  assert Lib.log1p(5.0e-324) == 5.0e-324
+  assert Lib.log1p(-1.0) == -INFINITY
+  assert Lib.log1p(INFINITY) == INFINITY
+  assert Float.is_nan(Lib.log1p(-1.0000000000000002))
+  assert Float.is_nan(Lib.log1p(-INFINITY))
+  assert Float.is_nan(Lib.log1p(NAN))
+  [Lib.log, Lib.log2, Lib.log10]
+    |> List.each(|f| {
+      assert f(0.0) == -INFINITY
+      assert f(-0.0) == -INFINITY
+      assert f(INFINITY) == INFINITY
+      assert Float.is_nan(f(-5.0e-324))
+      assert Float.is_nan(f(-INFINITY))
+      assert Float.is_nan(f(NAN))
+    })
+}
+
+@test
+fn logarithms_do_not_decrease_where_the_formula_changes() {
+  # The nearest power of 2 changes at the first four.
+  roots = [0.3535533905932738, 0.7071067811865476, 1.4142135623730951, 5792.618751480198, 1.0]
+  assert Support.falls(roots, Lib.log) == []
+  assert Support.falls([0.8660254037844386, 1.224744871391589, ..roots], Lib.log2) == []
+  assert Support.falls([0.8660254037844386, 1.224744871391589, ..roots], Lib.log10) == []
+  assert Support.falls(
+    [1.1102230246251565e-16, 0.41421356237309503, 1.0, 1.8284271247461903],
+    Lib.log1p,
+  )
+    == []
+  assert Support.falls(
+    [1.1102230246251565e-16, 0.29289321881345254, 0.6464466094067263],
+    |x| -Lib.log1p(-x),
+  )
+    == []
+}

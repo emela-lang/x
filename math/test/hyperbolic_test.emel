@@ -1,0 +1,238 @@
+# The expected values are the exact ones rounded to the nearest Float. They were computed with 1300
+# bits by mpmath 1.4.1.
+
+import Lib
+import Support
+import Support.{INFINITY, NAN}
+
+const SINH_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.1, 0.10016675001984403),
+  (0.5, 0.5210953054937474),
+  (-0.5, -0.5210953054937474),
+  (0.7999999999999999, 0.8881059821876229),
+  (0.8, 0.888105982187623),
+  (1.0, 1.1752011936438014),
+  (2.5, 6.0502044810397875),
+  (-10.0, -11013.232874703393),
+  (21.999999999999996, 1792456423.0657895),
+  (22.0, 1792456423.065796),
+  (100.0, 1.3440585709080678e43),
+  (710.4758600739439, 1.7976931348621744e308),
+]
+
+const COSH_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0),
+  (0.1, 1.0050041680558035),
+  (0.5, 1.1276259652063807),
+  (-0.5, 1.1276259652063807),
+  (0.6999999999999998, 1.2551690056309428),
+  (0.7, 1.255169005630943),
+  (1.0, 1.5430806348152437),
+  (2.5, 6.132289479663686),
+  (-10.0, 11013.232920103323),
+  (21.999999999999996, 1792456423.0657895),
+  (22.0, 1792456423.065796),
+  (100.0, 1.3440585709080678e43),
+  (710.4758600739439, 1.7976931348621744e308),
+]
+
+const TANH_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.1, 0.09966799462495582),
+  (0.5, 0.46211715726000974),
+  (-0.5, -0.46211715726000974),
+  (0.6999999999999998, 0.6043677771171634),
+  (0.7, 0.6043677771171635),
+  (1.0, 0.7615941559557649),
+  (2.5, 0.9866142981514303),
+  (-10.0, -0.9999999958776927),
+  (18.0, 0.9999999999999996),
+  (19.0, 0.9999999999999999),
+  (19.1, 1.0),
+  (22.0, 1.0),
+]
+
+const ASINH_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.0001, 9.999999983333334e-5),
+  (0.1, 0.09983407889920756),
+  (0.5, 0.48121182505960347),
+  (-0.5, -0.48121182505960347),
+  (0.9999999999999999, 0.8813735870195429),
+  (1.0, 0.881373587019543),
+  (2.5, 1.6472311463710958),
+  (-10.0, -2.99822295029797),
+  (268435455.0, 20.101268232513124),
+  (268435456.0, 20.101268236238415),
+  (1.0e300, 691.4686750787737),
+  (1.7976931348623157e308, 710.475860073944),
+]
+
+const ACOSH_VALUES: List[(Float, Float)] = [
+  (1.0000000000000002, 2.1073424255447014e-8),
+  (1.0001, 0.014142017775251545),
+  (1.0606601717798212, 0.34657359027997237),
+  (1.5, 0.9624236501192069),
+  (1.9999999999999998, 1.3169578969248166),
+  (2.0, 1.3169578969248168),
+  (10.0, 2.993222846126381),
+  (268435455.0, 20.101268232513124),
+  (268435456.0, 20.101268236238415),
+  (1.0e300, 691.4686750787737),
+  (1.7976931348623157e308, 710.475860073944),
+]
+
+const ATANH_VALUES: List[(Float, Float)] = [
+  (1.0e-9, 1.0e-9),
+  (0.1, 0.10033534773107558),
+  (0.16999999999999998, 0.17166666350057908),
+  (0.17, 0.1716666635005791),
+  (0.25, 0.25541281188299536),
+  (0.5, 0.5493061443340549),
+  (-0.5, -0.5493061443340549),
+  (0.9, 1.4722194895832204),
+  (0.9999999999999999, 18.714973875118524),
+]
+
+@test
+fn hyperbolic_functions_are_within_two_places() {
+  assert Support.far(SINH_VALUES, 2.0, Lib.sinh) == []
+  assert Support.far(COSH_VALUES, 2.0, Lib.cosh) == []
+  assert Support.far(TANH_VALUES, 2.0, Lib.tanh) == []
+  assert Support.far(ASINH_VALUES, 2.0, Lib.asinh) == []
+  assert Support.far(ACOSH_VALUES, 2.0, Lib.acosh) == []
+  assert Support.far(ATANH_VALUES, 2.0, Lib.atanh) == []
+}
+
+const SINH_NEAREST: List[(Float, Float)] = [
+  (0.6260582617742, 0.6677644078976465),
+  (0.7234918210196, 0.7882819473868401),
+  (0.7384509500807, 0.8074188787970199),
+  (2.714120258017, 7.512532266864912),
+  (4.837083368257, 63.04654722653114),
+  (20.77704943356, 527628108.21274054),
+  (137.949972982, 4.0726965162944455e59),
+  (653.6780562923, 3.8702836325669995e283),
+]
+
+const COSH_NEAREST: List[(Float, Float)] = [
+  (0.3203004484415, 1.0517362409436368),
+  (0.651982060938, 1.220176693902344),
+  (0.6635625417294, 1.2283553556724294),
+  (1.849027413636, 3.255513611632134),
+  (13.52575684634, 374223.93944725534),
+  (223.3219480578, 4.858024869291198e96),
+]
+
+const TANH_NEAREST: List[(Float, Float)] = [
+  (0.5955194116676, 0.5338536109416085),
+  (0.6191710967099, 0.5505506344374937),
+  (1.478786305037, 0.9012403464932208),
+  (1.686084246461, 0.9336466363466289),
+  (3.627597556134, 0.9985880085240308),
+]
+
+const ASINH_NEAREST: List[(Float, Float)] = [
+  (0.106816876289, 0.10661478486874398),
+  (0.3393500180276, 0.3331529055044549),
+  (0.3793685529462, 0.3708120632654883),
+  (0.4158213032425, 0.40468465558312977),
+  (0.9075079455591, 0.8144371407594749),
+  (5.159233349814, 2.3431977977949314),
+  (5.927564728371, 2.4798010836951248),
+  (5.653838802012e45, 106.04181111372401),
+  (2.917096136231e70, 162.94469233771258),
+]
+
+const ACOSH_NEAREST: List[(Float, Float)] = [
+  (1.000677166196, 0.03679917890718455),
+  (1.010878223732, 0.14736728347927275),
+  (1.050725637356, 0.3171829031587288),
+  (1.258763246854, 0.7047196484720355),
+  (4.002135306208, 2.063988245680324),
+  (33.01707629057, 4.189942661600551),
+  (1.628778011381e60, 139.33608280759677),
+  (4.16133589167e68, 158.694769654683),
+]
+
+const ATANH_NEAREST: List[(Float, Float)] = [
+  (0.1113035720326, 0.11176664656189535),
+  (0.1363108553532, 0.13716464217355737),
+  (0.1518554234107, 0.15303911017377825),
+  (0.177515832935, 0.1794165196721108),
+  (0.1788168404787, 0.18076017955301854),
+  (0.8833911602698, 1.3910020780444348),
+  (0.9063558765564, 1.5067235519470032),
+]
+
+# At these arguments the functions give the nearest value, and a small mistake does not.
+@test
+fn hard_arguments_give_the_nearest_value() {
+  assert Support.far(SINH_NEAREST, 0.0, Lib.sinh) == []
+  assert Support.far(COSH_NEAREST, 0.0, Lib.cosh) == []
+  assert Support.far(TANH_NEAREST, 0.0, Lib.tanh) == []
+  assert Support.far(ASINH_NEAREST, 0.0, Lib.asinh) == []
+  assert Support.far(ACOSH_NEAREST, 0.0, Lib.acosh) == []
+  assert Support.far(ATANH_NEAREST, 0.0, Lib.atanh) == []
+}
+
+@test
+fn hyperbolic_functions_at_the_edges() {
+  [Lib.sinh, Lib.tanh, Lib.asinh, Lib.atanh]
+    |> List.each(|f| {
+      assert Support.is_zero(f(0.0), 1.0)
+      assert Support.is_zero(f(-0.0), -1.0)
+      assert f(5.0e-324) == 5.0e-324
+      assert Float.is_nan(f(NAN))
+    })
+  assert Lib.sinh(-INFINITY) == -INFINITY
+  assert Lib.cosh(0.0) == 1.0
+  assert Lib.cosh(-INFINITY) == INFINITY
+  assert Float.is_nan(Lib.cosh(NAN))
+  assert Lib.tanh(INFINITY) == 1.0
+  assert Lib.tanh(-INFINITY) == -1.0
+  assert Lib.asinh(-INFINITY) == -INFINITY
+  assert Support.is_zero(Lib.acosh(1.0), 1.0)
+  assert Lib.acosh(INFINITY) == INFINITY
+  assert Float.is_nan(Lib.acosh(0.9999999999999999))
+  assert Float.is_nan(Lib.acosh(-INFINITY))
+  assert Float.is_nan(Lib.acosh(NAN))
+  assert Lib.atanh(1.0) == INFINITY
+  assert Lib.atanh(-1.0) == -INFINITY
+  assert Float.is_nan(Lib.atanh(1.0000000000000002))
+  assert Float.is_nan(Lib.atanh(-INFINITY))
+}
+
+# The tables hold the last argument before this one.
+@test
+fn sinh_and_cosh_overflow_where_the_exact_value_does() {
+  assert Lib.sinh(710.475860073944) == INFINITY
+  assert Lib.sinh(-710.475860073944) == -INFINITY
+  assert Lib.sinh(1.0e300) == INFINITY
+  assert Lib.cosh(710.475860073944) == INFINITY
+  assert Lib.cosh(-1.0e300) == INFINITY
+}
+
+@test
+fn odd_functions_change_sign_and_cosh_does_not() {
+  [5.0e-324, 0.17, 0.7, 0.8, 0.9999999999999999, 1.0, 22.0, 710.0, 1.0e300]
+    |> List.each(|x| {
+      assert Lib.sinh(-x) == -Lib.sinh(x)
+      assert Lib.cosh(-x) == Lib.cosh(x)
+      assert Lib.tanh(-x) == -Lib.tanh(x)
+      assert Lib.asinh(-x) == -Lib.asinh(x)
+      if x <= 1.0 { assert Lib.atanh(-x) == -Lib.atanh(x) } else { () }
+    })
+}
+
+@test
+fn hyperbolic_functions_do_not_decrease_where_the_formula_changes() {
+  assert Support.falls([0.8, 1.0397207708399179, 22.0], Lib.sinh) == []
+  assert Support.falls([0.7, 1.0397207708399179, 22.0], Lib.cosh) == []
+  assert Support.falls([3.725290298461914e-9, 0.7, 0.8664339756999316, 22.0], Lib.tanh) == []
+  assert Support.falls([3.725290298461914e-9, 0.35355339059327373, 1.0, 268435456.0], Lib.asinh)
+    == []
+  assert Support.falls([1.0606601717798212, 2.0, 268435456.0], Lib.acosh) == []
+  assert Support.falls([0.17, 0.1715728752538099, 0.5], Lib.atanh) == []
+}

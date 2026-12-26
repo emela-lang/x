@@ -1,0 +1,204 @@
+# Powers.
+#
+# `pow` multiplies `y` by the logarithm of `x` to base 2, held with a tail, and raises 2 to the
+# product. This method, with `log2_parts` and `exp2_sum`, and the choice of the special values are
+# derived from `e_pow.c` of FreeBSD msun, which carries this notice:
+#
+# ====================================================
+# Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+#
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+
+import Exponential
+import Logarithm
+import Parts
+import Root
+
+## `x` raised to the power `y`.
+pub fn pow(x: Float, y: Float) -> Float {
+  if y == 0.0 || x == 1.0 {
+    1.0
+  } else if y == 2.0 {
+    x * x
+  } else if Float.is_nan(x) || Float.is_nan(y) {
+    0.0 / 0.0
+  } else {
+    p = magnitude(Float.abs(x), y)
+    if x > 0.0 || x == 0.0 && 1.0 / x > 0.0 {
+      p
+    } else if is_integer(y) {
+      # An odd number has no integer half.
+      if is_integer(0.5 * y) { p } else { -p }
+    } else if x == 0.0 || x == -1.0 / 0.0 {
+      p
+    } else {
+      0.0 / 0.0
+    }
+  }
+}
+
+# Whether `x`, which is not a NaN, is an integer or an infinity.
+fn is_integer(x: Float) -> Bool {
+  ax = Float.abs(x)
+  # From 2^52 up, every Float is an integer. Below, the addition of 2^52 rounds to one.
+  ax >= 4503599627370496.0 || ax + 4503599627370496.0 - 4503599627370496.0 == ax
+}
+
+# `x` raised to the power `y`, for an `x` from 0 to infinity and a `y` other than 0.
+fn magnitude(x: Float, y: Float) -> Float {
+  if x == 0.0 || x - x != 0.0 {
+    if y > 0.0 { x } else { 1.0 / x }
+  } else {
+    (lh, ll) = Logarithm.log2_parts(x)
+    # At 2^64, every `x` other than 1 overflows or underflows already.
+    b = Float.max(-1.8446744073709552e19, Float.min(y, 1.8446744073709552e19))
+    bh = Parts.high(b)
+    high = bh * lh
+    low = (b - bh) * lh + b * ll
+    t = high + low
+    if t > 1025.0 {
+      1.0 / 0.0
+    } else if t < -1076.0 {
+      0.0
+    } else if t < -1021.5 || t > 1023.5 {
+      at_limit(x, b, t)
+    } else {
+      Exponential.exp2_sum(high, low)
+    }
+  }
+}
+
+# Close to either end, the rounding may change a finite result into an infinity or a zero.
+# Carry two Floats through log, multiplication and exp before rounding in the final bin.
+type Extended(hi: Float, lo: Float)
+
+fn at_limit(x: Float, y: Float, t: Float) -> Float {
+  (k, m) = Parts.normalize(x)
+  n = t + 6755399441055744.0 - 6755399441055744.0
+  # Compute y * ln(m) + (k * y - n) * ln(2). The small difference is taken before multiplying by
+  # ln(2), so powers of two keep an exact zero remainder.
+  exponent = product(Extended(Float.from_int(k), 0.0), Extended(y, 0.0))
+  shift = add(exponent, Extended(-n, 0.0))
+  a = product(shift, Extended(0.6931471805599453, 2.3190468138462996e-17))
+  b = product(log_mantissa(m), Extended(y, 0.0))
+  r = add(a, b)
+  value = exp_series(r, 23, Extended(1.0, 0.0))
+  # A true midpoint is representable before scaling. An approximation error in its tail must not
+  # break the tie. Write the base as an odd integer times a power of two to recognize this case.
+  tail = if n <= -1022.0
+    && value.lo != 0.0
+    && y > 1.0
+    && y <= 1075.0
+    && is_midpoint(m * 9007199254740992.0, k - 53, y) {
+    0.0
+  } else {
+    value.lo
+  }
+  Parts.scale_sum(value.hi, tail, Float.truncate(n))
+}
+
+# A subnormal midpoint is an odd integer times 2^-1075. For negative y this is possible only for
+# a power of two, already exact above. For positive y the base's odd part must remain an integer.
+fn is_midpoint(a: Float, e: Int, y: Float) -> Bool {
+  if is_integer(0.5 * a) {
+    is_midpoint(0.5 * a, e + 1, y)
+  } else {
+    p = product(Extended(Float.from_int(e), 0.0), Extended(y, 0.0))
+    p.hi == -1075.0 && p.lo == 0.0 && odd_power(a, y)
+  }
+}
+
+# For a nonintegral binary exponent the odd base must be a perfect square at each halving.
+fn odd_power(a: Float, y: Float) -> Bool {
+  if a == 1.0 || is_integer(y) {
+    True
+  } else {
+    root = Root.sqrt(a)
+    is_integer(root) && root * root == a && odd_power(root, y * 2.0)
+  }
+}
+
+# TwoSum also recovers the error when the leading terms nearly cancel.
+fn split_sum(a: Float, b: Float) -> Extended {
+  s = a + b
+  v = s - a
+  Extended(s, a - (s - v) + (b - v))
+}
+
+fn add(a: Extended, b: Extended) -> Extended {
+  s = split_sum(a.hi, b.hi)
+  split_sum(s.hi, s.lo + (a.lo + b.lo))
+}
+
+# Dekker's product of the leading parts, followed by the two cross terms.
+fn product(a: Extended, b: Extended) -> Extended {
+  ah = Parts.high(a.hi)
+  al = a.hi - ah
+  bh = Parts.high(b.hi)
+  bl = b.hi - bh
+  p = a.hi * b.hi
+  e = ah * bh - p + ah * bl + al * bh + al * bl
+  split_sum(p, e + (a.hi * b.lo + a.lo * b.hi))
+}
+
+# The products with the small integer divisor are exact after splitting the quotient.
+fn divide(a: Extended, d: Int) -> Extended {
+  b = Float.from_int(d)
+  q = a.hi / b
+  h = Parts.high(q)
+  split_sum(q, (a.hi - h * b - (q - h) * b + a.lo) / b)
+}
+
+# ln(m) = 2 * atanh((m - 1) / (m + 1)). Here |s| < 0.172, so the first omitted term is
+# bounded by 2 * 0.172^45 / 45.
+fn log_mantissa(m: Float) -> Extended {
+  f = m - 1.0
+  d = split_sum(2.0, f)
+  q = f / d.hi
+  lost = add(Extended(f, 0.0), product(Extended(-q, 0.0), d))
+  s = split_sum(q, lost.hi / d.hi)
+  terms = log_series(product(s, s), 43, Extended(0.0, 0.0))
+  product(Extended(2.0 * s.hi, 2.0 * s.lo), terms)
+}
+
+fn log_series(z: Extended, n: Int, acc: Extended) -> Extended {
+  if n < 1 {
+    acc
+  } else {
+    term = divide(Extended(1.0, 0.0), n)
+    log_series(z, n - 2, add(term, product(z, acc)))
+  }
+}
+
+# Horner's form of the Taylor series. Here |r| < 0.347.
+fn exp_series(r: Extended, n: Int, acc: Extended) -> Extended {
+  if n == 0 {
+    acc
+  } else {
+    term = divide(product(r, acc), n)
+    exp_series(r, n - 1, add(Extended(1.0, 0.0), term))
+  }
+}
+
+## `x` raised to the integer power `n`. `1.0` when `n` is 0, for every `x`. For a negative `n`,
+## `1.0` divided by `x` raised to the magnitude of `n`.
+pub fn pow_int(x: Float, n: Int) -> Float {
+  p = pow_magnitude(x, n, 1.0)
+  if n < 0 { 1.0 / p } else { p }
+}
+
+# `acc` times `x` raised to the magnitude of `n`, by repeated squaring. Division and remainder
+# truncate toward zero, so a negative `n` reaches 0 as well, and the minimum Int needs no negation.
+# The last square is not computed, since it could overflow when the result does not.
+fn pow_magnitude(x: Float, n: Int, acc: Float) -> Float {
+  if n == 0 {
+    acc
+  } else {
+    next = if n % 2 == 0 { acc } else { acc * x }
+    rest = n / 2
+    if rest == 0 { next } else { pow_magnitude(x * x, rest, next) }
+  }
+}

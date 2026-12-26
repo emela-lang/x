@@ -1,0 +1,55 @@
+# What the tests of this Pome share.
+
+pub const INFINITY: Float = 1.0 / 0.0
+
+pub const NAN: Float = 0.0 / 0.0
+
+## The distance from `a`, which is neither 0 nor infinite, to the next Float away from 0.
+pub fn place(a: Float) -> Float {
+  # The product is too small for a Float when `a` is subnormal or close to it.
+  Float.max(power_of_two(Float.abs(a), 1.0) * 2.220446049250313e-16, 5.0e-324)
+}
+
+# The greatest power of 2 that is at most `a`, going from `p`.
+fn power_of_two(a: Float, p: Float) -> Float {
+  if p > a {
+    power_of_two(a, p * 0.5)
+  } else if p * 2.0 <= a {
+    power_of_two(a, p * 2.0)
+  } else {
+    p
+  }
+}
+
+## The arguments whose result is farther than `places` from the expected value.
+pub fn far(values: List[(Float, Float)], places: Float, f: fn(Float) -> Float) -> List[Float] {
+  values
+    |> List.filter(|(x, expected)| !(Float.abs(f(x) - expected) <= places * place(expected)))
+    |> List.map(|(x, _)| x)
+}
+
+## The positive arguments in `at` around which `f` decreases within 100 steps on either side.
+pub fn falls(at: List[Float], f: fn(Float) -> Float) -> List[Float] {
+  at |> List.filter(|x| falls_from(before(x, 100), 200, f))
+}
+
+# Below a power of two the spacing is half as large as above it.
+fn before(x: Float, steps: Int) -> Float {
+  if steps == 0 { x } else { before(x - place(x * 0.9999999999999999), steps - 1) }
+}
+
+fn falls_from(x: Float, steps: Int, f: fn(Float) -> Float) -> Bool {
+  next = x + place(x)
+  if steps == 0 {
+    False
+  } else if f(next) >= f(x) {
+    falls_from(next, steps - 1, f)
+  } else {
+    True
+  }
+}
+
+## Whether `x` is a zero with the sign of `sign`.
+pub fn is_zero(x: Float, sign: Float) -> Bool {
+  x == 0.0 && 1.0 / x == sign / 0.0
+}

@@ -1,0 +1,180 @@
+# Elementary functions of Float: roots, powers, exponentials, logarithms, and the trigonometric and
+# hyperbolic functions.
+#
+# ```emela
+# import Math
+#
+# fn distance(x: Float, y: Float) -> Float {
+#   Math.sqrt(x * x + y * y)
+# }
+#
+# fn heading(x: Float, y: Float) -> Float {
+#   Math.atan2(y, x)
+# }
+#
+# fn remaining(half_life: Float, time: Float) -> Float {
+#   Math.exp2(-time / half_life)
+# }
+# ```
+#
+# Everything is written over the arithmetic and the comparisons of Float, so that every target
+# evaluates the same IEEE 754 operations and gives the same bits. A multiplication and an addition
+# must be rounded one after the other: a C compiler that fuses them changes the results.
+#
+# `sqrt` is correctly rounded. The accuracy targets are 2 ulp for `atan2` and the hyperbolic
+# functions and their inverses, and 1 ulp for the others except `pow_int`. The README gives the
+# observed errors and the exact cases, such as `log2(8.0)`, `pow(3.0, 4.0)` and `cbrt(27.0)`.
+#
+# Many of the polynomials, constants and reductions are derived from FreeBSD msun. The modules that
+# hold them carry its notices.
+
+import Exponential
+import Hyperbolic
+import Logarithm
+import Power
+import Root
+import Trigonometric
+
+## The binary64 value nearest to π.
+pub const PI: Float = 3.141592653589793
+
+## The binary64 value nearest to e, the base of the natural logarithm. `exp(x)` is more accurate
+## than `pow(E, x)`, because `E` is rounded.
+pub const E: Float = 2.718281828459045
+
+## The correctly rounded square root. `sqrt(-0.0)` is `-0.0`. A negative argument other than
+## `-0.0`, and `-Infinity`, give NaN.
+pub fn sqrt(x: Float) -> Float {
+  Root.sqrt(x)
+}
+
+## The cube root. It has the sign of `x`, also for a zero.
+pub fn cbrt(x: Float) -> Float {
+  Root.cbrt(x)
+}
+
+## `x` raised to the integer power `n`, by repeated multiplication. `1.0` when `n` is 0, for every
+## `x`. For a negative `n`, `1.0` divided by `x` raised to the magnitude of `n`. The error is at
+## most the magnitude of `n` in ulp, when no product on the way overflows or is subnormal.
+pub fn pow_int(x: Float, n: Int) -> Float {
+  Power.pow_int(x, n)
+}
+
+## `x` raised to the power `y`. `1.0` when `y` is a zero or `x` is `1.0`, even if the other one is
+## NaN. A finite negative `x` gives NaN unless `y` is an integer or an infinity.
+##
+## An odd integer `y` keeps the sign of `x`, even for a zero or an infinity. Other non-NaN
+## results are nonnegative. `pow(-0.0, -2.0)` and `pow(0.0, -0.5)` are `+Infinity`, and
+## `pow(-1.0, y)` is `1.0` for an infinite `y`.
+pub fn pow(x: Float, y: Float) -> Float {
+  Power.pow(x, y)
+}
+
+## `e` raised to the power `x`. `+Infinity` above 709.782712893384, and `0.0` below
+## -745.1332191019411.
+pub fn exp(x: Float) -> Float {
+  Exponential.exp(x)
+}
+
+## `exp(x) - 1`, without the loss of digits that the subtraction would have near 0. The sign of a
+## zero is kept. `-Infinity` gives `-1.0`.
+pub fn expm1(x: Float) -> Float {
+  Exponential.expm1(x)
+}
+
+## `2` raised to the power `x`. An integer from -1074 to 1023 gives the power exactly.
+pub fn exp2(x: Float) -> Float {
+  Exponential.exp2(x)
+}
+
+## The natural logarithm. A zero of either sign gives `-Infinity`, and a negative argument NaN.
+pub fn log(x: Float) -> Float {
+  Logarithm.log(x)
+}
+
+## `log(1 + x)`, without the loss of digits that the addition would have near 0. The sign of a zero
+## is kept. `-1.0` gives `-Infinity`, and an argument below it NaN.
+pub fn log1p(x: Float) -> Float {
+  Logarithm.log1p(x)
+}
+
+## The logarithm to base 2. A power of 2 gives its exponent exactly. A zero of either sign gives
+## `-Infinity`, and a negative argument NaN.
+pub fn log2(x: Float) -> Float {
+  Logarithm.log2(x)
+}
+
+## The logarithm to base 10. The Float nearest to a power of 10 gives its exponent exactly, unless
+## it is subnormal. A zero of either sign gives `-Infinity`, and a negative argument NaN.
+pub fn log10(x: Float) -> Float {
+  Logarithm.log10(x)
+}
+
+## The sine of `x` radians. An infinity gives NaN. The sign of a zero is kept.
+pub fn sin(x: Float) -> Float {
+  Trigonometric.sin(x)
+}
+
+## The cosine of `x` radians. An infinity gives NaN. Either zero gives `1.0`.
+pub fn cos(x: Float) -> Float {
+  Trigonometric.cos(x)
+}
+
+## The tangent of `x` radians. An infinity gives NaN. The sign of a zero is kept.
+pub fn tan(x: Float) -> Float {
+  Trigonometric.tan(x)
+}
+
+## The inverse sine of `x`, in radians. A magnitude greater than 1 gives NaN.
+pub fn asin(x: Float) -> Float {
+  Trigonometric.asin(x)
+}
+
+## The inverse cosine of `x`, in radians. A magnitude greater than 1 gives NaN. `acos(1.0)` is
+## `+0.0`.
+pub fn acos(x: Float) -> Float {
+  Trigonometric.acos(x)
+}
+
+## The inverse tangent of `x`, in radians. `atan(+Infinity)` is `PI/2`.
+pub fn atan(x: Float) -> Float {
+  Trigonometric.atan(x)
+}
+
+## The angle of the point `(x, y)`, in radians, from `-PI` to `PI`. The sign of a zero `y` chooses
+## between `PI` and `-PI` on the negative x axis.
+pub fn atan2(y: Float, x: Float) -> Float {
+  Trigonometric.atan2(y, x)
+}
+
+## The hyperbolic sine. Above 710.4758600739439 in magnitude it is an infinity. The sign of a zero
+## is kept.
+pub fn sinh(x: Float) -> Float {
+  Hyperbolic.sinh(x)
+}
+
+## The hyperbolic cosine. Above 710.4758600739439 in magnitude it is `+Infinity`.
+pub fn cosh(x: Float) -> Float {
+  Hyperbolic.cosh(x)
+}
+
+## The hyperbolic tangent. An infinity gives `1.0` or `-1.0`. The sign of a zero is kept.
+pub fn tanh(x: Float) -> Float {
+  Hyperbolic.tanh(x)
+}
+
+## The inverse hyperbolic sine. The sign of a zero or an infinity is kept.
+pub fn asinh(x: Float) -> Float {
+  Hyperbolic.asinh(x)
+}
+
+## The inverse hyperbolic cosine, from 0 up. An argument below `1.0` gives NaN.
+pub fn acosh(x: Float) -> Float {
+  Hyperbolic.acosh(x)
+}
+
+## The inverse hyperbolic tangent. `1.0` and `-1.0` give the infinities, and a magnitude greater
+## than 1 NaN. The sign of a zero is kept.
+pub fn atanh(x: Float) -> Float {
+  Hyperbolic.atanh(x)
+}

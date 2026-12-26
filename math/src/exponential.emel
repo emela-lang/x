@@ -1,0 +1,110 @@
+# Exponentials.
+#
+# `x` is `k * ln(2) + r`, where the magnitude of `r` is at most ln(2) / 2. `e^r` is held as a sum
+# `high + low`, in which `high` is `1 + r` and `low` is at most 0.07, so that the errors of the
+# polynomial in `low` count little in the result `2^k * (high + low)`.
+#
+# The reduction and the polynomial of `exp_parts` and `kernel` are derived from `e_exp.c` of FreeBSD
+# msun, and `exp2_sum` from the end of its `e_pow.c`. Both carry this notice:
+#
+# ====================================================
+# Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+#
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+
+import Parts
+
+## `e^x`.
+pub fn exp(x: Float) -> Float {
+  if x >= -746.0 && x <= 710.0 {
+    (k, high, low) = exp_parts(x)
+    Parts.scale_sum(high, low, k)
+  } else {
+    beyond(x)
+  }
+}
+
+# The power of a base above 1 for an `x` at which it overflows or underflows, or for a NaN.
+fn beyond(x: Float) -> Float {
+  if x > 0.0 {
+    1.0 / 0.0
+  } else if x < 0.0 {
+    0.0
+  } else {
+    x
+  }
+}
+
+## `(k, high, low)` for which `e^x` is `2^k * (high + low)`, for an `x` from -746 to 711. The sum is
+## from sqrt(1/2) to sqrt(2).
+pub fn exp_parts(x: Float) -> (Int, Float, Float) {
+  # Adding and subtracting 1.5 * 2^52 rounds to an integer. `n * ln(2)` is subtracted in two parts,
+  # the first of which has few enough bits for the product to be exact.
+  n = x * 1.4426950408889634 + 6755399441055744.0 - 6755399441055744.0
+  (high, low) = kernel(x - n * 0.6931471803691238, n * -1.9082149292705877e-10)
+  (Float.truncate(n), high, low)
+}
+
+# `e^(a + b)` as a sum `high + low`, for an `a + b` of a magnitude of at most ln(2) / 2 and a small
+# `b`. With `c` as below, `e^x` is `1 + x + x * c / (2 - c)`. The last term is computed as
+# `x * x / 2` and a rest that is smaller by a factor of about `x / 3`, so that the errors of the
+# division count less.
+fn kernel(a: Float, b: Float) -> (Float, Float) {
+  x = a + b
+  z = x * x
+  p = 0.16666666666666602
+    + z * -0.0027777777777015593
+    + z * z * (0.00006613756321437934 + z * -1.6533902205465252e-6 + z * z * 4.1381367970572385e-8)
+  c = x - z * p
+  half = 0.5 * z
+  rest = half * ((c - 2.0 * x * p) / (2.0 - c))
+  high = 1.0 + a
+  # What the roundings of `high` and of `x` left out. The latter is multiplied by `x`, about the
+  # derivative of the last term.
+  lost = a - (high - 1.0) + b + x * (a - x + b)
+  (high, half + (rest + lost))
+}
+
+## `e^x - 1`.
+pub fn expm1(x: Float) -> Float {
+  ax = Float.abs(x)
+  if ax < 1.1102230246251565e-16 {
+    # Below 2^-53, `x` is the nearest value.
+    x
+  } else if ax < 40.0 {
+    (k, high, low) = exp_parts(x)
+    p = Parts.power_of_two(k)
+    # `b + e` is `p * high - 1`, exactly.
+    a = p * high
+    b = a - 1.0
+    v = b - a
+    e = a - (b - v) - (1.0 + v)
+    b + (e + p * low)
+  } else if x < 0.0 {
+    -1.0
+  } else {
+    # 1 is lost in the rounding.
+    exp(x)
+  }
+}
+
+## `2^x`.
+pub fn exp2(x: Float) -> Float {
+  if x >= -1076.0 && x <= 1025.0 { exp2_sum(x, 0.0) } else { beyond(x) }
+}
+
+## `2^(a + b)`, for a sum from -1076 to 1025 and a small `b`.
+pub fn exp2_sum(a: Float, b: Float) -> Float {
+  n = a + b + 6755399441055744.0 - 6755399441055744.0
+  rest = a - n
+  # The product of `rest + b` and ln(2) as a sum. `t` has few enough bits for the first product to
+  # be exact.
+  t = Parts.high(rest + b)
+  u = t * 0.6931471824645996
+  v = (b - (t - rest)) * 0.6931471805599453 + t * -1.904654299957768e-9
+  (high, low) = kernel(u, v)
+  Parts.scale_sum(high, low, Float.truncate(n))
+}
