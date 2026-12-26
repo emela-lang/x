@@ -1,0 +1,202 @@
+# Frames that the reference implementation has written, the command `zstd` 1.5.7. The comment on
+# each one has the command that made it, run in bash, and what is in the frame.
+
+import Std.Bytes.{Bytes}
+import Lib
+
+fn text(parts: List[String]) -> Bytes {
+  Bytes.encode_utf8(parts.join(""))
+}
+
+fn repeated(s: String, count: Int) -> Bytes {
+  text(List.range(0, count).map(|_| s))
+}
+
+#   printf 'hello' | zstd
+#
+# A raw block, in a frame that does not say how much it holds.
+const RAW_BLOCK: Bytes = Bytes.hex("28b52ffd045829000068656c6c6fa36d9f88")
+
+@test
+fn reads_a_raw_block() {
+  assert Lib.decompress(RAW_BLOCK, limit: 5) == Bytes.encode_utf8("hello")
+}
+
+#   printf '' | zstd
+#
+# A raw block of no bytes.
+const NOTHING: Bytes = Bytes.hex("28b52ffd240001000099e9d851")
+
+@test
+fn reads_an_empty_frame() {
+  assert Lib.decompress(NOTHING, limit: 0) == Bytes.empty()
+}
+
+#   printf 'a%.0s' $(seq 60) > x
+#   zstd -c --no-check x
+#
+# Literals as they are, one sequence with the tables of the format, no checksum.
+const NO_CHECKSUM: Bytes = Bytes.hex("28b52ffd203c45000010616101003f0116")
+
+@test
+fn reads_a_frame_without_a_checksum() {
+  assert Lib.decompress(NO_CHECKSUM, limit: 60) == repeated("a", 60)
+}
+
+#   printf 'a%.0s' $(seq 1200) > x
+#   zstd -c --zstd=wlog=10 x
+#
+# A compressed block and an RLE block. The size of the content is written in 2 bytes.
+const RLE_BLOCK: Bytes = Bytes.hex("28b52ffd4400b0034c00001061610100fb2b800583050061122b0223")
+
+@test
+fn reads_an_rle_block() {
+  assert Lib.decompress(RLE_BLOCK, limit: 1200) == repeated("a", 1200)
+}
+
+#   head -c 300000 /dev/zero > x
+#   zstd -c x
+#
+# The size of the content is written in 4 bytes.
+const LARGE: Bytes = Bytes.hex(
+  ["28b52ffda4e09304005400001000000100fbff39c00202001000039f04002d28de26"].join(""),
+)
+
+@test
+fn reads_a_size_in_4_bytes() {
+  assert Lib.decompress(LARGE, limit: 300000) == repeated("\u{0}", 300000)
+}
+
+#   python3 -c 'print(*(chr(i**3 % 251 % 2) for i in range(100)), sep="", end="")' > x
+#   zstd -c -1 --zstd=wlog=10,strat=9 x
+#
+# Literals in one stream, the weights of their code as they are. The sequences have tables of the
+# block, and all three repeated offsets after a run of no literals.
+const PLAIN_WEIGHTS: Bytes = Bytes.hex(
+  [
+    "28b52ffd24644501000241018010b64c010fa890b75a0c30cc417b103875dd71e2af175fdf0b3af76592265746",
+    "ce29665a54a91540",
+  ].join(""),
+)
+
+@test
+fn reads_huffman_weights_as_they_are() {
+  bits = Bytes.from_list(List.range(0, 100).map(|i| i * i * i % 251 % 2))
+  assert Some(Lib.decompress(PLAIN_WEIGHTS, limit: 100)) == bits
+}
+
+#   awk 'BEGIN { for (i = 0; i < 40; i++) {
+#     for (j = 0; j < i % 17; j++) printf "a"; printf "b" } }' > x
+#   zstd -c -13 x
+#
+# Literals in one stream, the weights of their code in FSE. The third repeated offset after a run.
+const THIRD_OFFSET: Bytes = Bytes.hex(
+  [
+    "28b52ffd6447000d0100b2c20204e00f815149924010220d06002b8ea1f04c71c4b4c78b325abc51f93a011710",
+    "3e5b",
+  ].join(""),
+)
+
+@test
+fn reads_the_third_offset() {
+  assert Lib.decompress(THIRD_OFFSET, limit: 327)
+    == text(List.range(0, 40).map(|i| "#{List.range(0, i % 17).map(|_| "a").join("")}b"))
+}
+
+#   awk 'BEGIN { for (i = 0; i < 40; i++) print i % 7, i * i % 11 }' > x
+#   zstd -c -6 --zstd=wlog=10,strat=1 x
+#
+# All sequences have the same codes for the run, the offset and the length.
+const RLE_TABLES: Bytes = Bytes.hex(
+  [
+    "28b52ffd24a0ad0400b4083020300a3120310a3220340a3320390a3420350a3520330a3620330a3020350a3120",
+    "39310a3420300a3520310a3620340a3020390a3120350a3220330a3320330a3420350a352039310a3120300a32",
+    "20310a3320340a3420390a3520350a3620330a3020330a3120350a322039310a3520300a3620310a3020340a31",
+    "20390a3220350a3320330a3420330a0354160404fdfe3e3d598c6f",
+  ].join(""),
+)
+
+@test
+fn reads_sequences_of_the_same_codes() {
+  assert Lib.decompress(RLE_TABLES, limit: 160)
+    == text(List.range(0, 40).map(|i| "#{i % 7} #{i * i % 11}\n"))
+}
+
+#   seq -f '%03g,7,ok' 0 299 > x
+#   zstd -c -6 --zstd=wlog=10,strat=9 x
+#
+# Three blocks. The second one has the Huffman code of the first, the third one the tables for the
+# runs and the lengths of the second. The literals of the third are all the same.
+const TABLES_AGAIN: Bytes = Bytes.hex(
+  [
+    "28b52ffd44008c09940300c2c8130ed0b5014001d7965cd93b3dc7518c233c88cb9ebd68c4257bf6a2119777f6",
+    "a2119776f6a211973f7bd188cb3a7bd1884b3a7bd188cb397bd1884b397bd1884b9fbd68c465cf5e34e292408c",
+    "f0403270a810e0b56fe0d71014e403ae5f6aed441ea91f21f2a4ee88c82375e6d8520adc0200e3c70d0fb76ddb",
+    "b66ddbb66ddbb66d9fbd68c4e59dbd68c4a59dbd68c4e5cf5e34e2b2ce5e34e292ce5e34e272ce5e34e252ce5e",
+    "34e2d2672f9a72a820fcf095dd101001313e9a3587f12f49695a6242b44492b0948462902290207d0000850432",
+    "49ece00f4a4a4a8ac11b2c1041637245",
+  ].join(""),
+)
+
+@test
+fn reads_literals_with_the_code_of_the_block_before() {
+  assert Lib.decompress(TABLES_AGAIN, limit: 2700)
+    == text(List.range(0, 300).map(|i| "#{i / 100}#{i / 10 % 10}#{i % 10},7,ok\n"))
+}
+
+#   awk 'BEGIN { split("red green blue yellow", c); split("cat dog bird", a)
+#     for (i = 0; i < 150; i++) print c[i * i % 11 % 4 + 1], a[i * i * i % 7 % 3 + 1] }' > x
+#   zstd -c -3 --zstd=wlog=10,strat=9 x
+#
+# Two blocks. The second one has the table for the offsets of the first.
+const OFFSETS_AGAIN: Bytes = Bytes.hex(
+  [
+    "28b52ffd4400a604240400c0726564206361740a677265656e20646f670a79656c6c6f774ca8f1ebec67002f88",
+    "d4011130080481041a0a9d0904031ac37239666b902c1f2612149e73b97295b360923a3d096f55ea5d6f5e7cbb",
+    "e2f613208b76b6d530fe9310b8913e05c8a2a2e0d7a21ee28e446d71d27efc7a2fb20d4c9525b66c3f1e2860f8",
+    "5d1536602b2056011d010020646f670a207c00564aa59ca9e120667f86625177530dd33d02c30df4d3502c920d",
+    "57d03f1c44",
+  ].join(""),
+)
+
+@test
+fn reads_offsets_with_the_table_of_the_block_before() {
+  colours = ["red", "green", "blue", "yellow"]
+  animals = ["cat", "dog", "bird"]
+  lines = List.range(0, 150).map(|i| {
+    "#{colours.get(i * i % 11 % 4).or("")} #{animals.get(i * i * i % 7 % 3).or("")}\n"
+  })
+  assert Lib.decompress(OFFSETS_AGAIN, limit: 1446) == text(lines)
+}
+
+#   awk 'BEGIN { for (i = 0; i < 300; i++) print i * i }' > x
+#   zstd -c -6 --zstd=wlog=10,strat=9 x
+#
+# Two blocks of literals in four streams, without sequences. The second one has the Huffman code of
+# the first.
+const FOUR_STREAMS: Bytes = Bytes.hex(
+  [
+    "28b52ffd440076053c0e000a40080709b0eb2449887052987569006f006b0014d324168af8a43105e329c4c4eb",
+    "07d605aa13a8034c274817887ed04e649f42a7387e625ca8388d38007176b888f0a3e074e5d3721af233e052e0",
+    "a41be0a6d862f5b5a6a2a734d57c9dc5648a0c209362697cd669fab4d3f1232ec2590ec0690b7d32c5d389df32",
+    "8766e442447e22e414259f0239d1801f107001014e287000004eb05b80ee03b989bda77053987d42b690d8b4da",
+    "00b4d9ab45aa3e9a9a2eea696b1aa8cf8c96164d1a1a40684a6931a0af3753d53ca5994ae66bcc629c2930039c",
+    "4c2a594af299c834214f2bd3817c74b188c56cc50001d109d60e30ed84b60b1cfb01b113837d0aec1405fd44a0",
+    "0b113acd8e03d071368e8bc0f1a3324e27c6a7354e73c5cfa8b8548a93581ce0885388b85810bf9238950d9fd2",
+    "70aa187ee57031134e21e100229c44e1d20b7e46c16924f8b4c1e9aefca8ca45a69c8d720096335350c527ad58",
+    "c828a609c500a498ad894562e2a393986e249e56621a8bf84c2296326252350690c614682c468cafc198ea209e",
+    "12c45485f87ad7c5e63aa5d701ce3a69ac4b6bfdccaad34cf569abd319f5a3a12e52eaec4d07a0e9b44e173ae9",
+    "27249d22a44f413ab1a21f48740106000d0900676747460046004600260388c9a42b593a259f41c93444f2b424",
+    "d3d5c84731b2c889cc8ec800149946210b35e413ab4c2195a7509948940f4a59c0402608c8000032812e16e8c5",
+    "076631512c9e824500a48903f41480a6989b4fe066a1b19906360350cd2c6b16219a8f48331dcd3cedcc3425f3",
+    "5965965acca48819e03a53a4b3d871be0e672ae03c2598a908f3b54e16ebc9140b5f476ab18b9a2251035c6b52",
+    "b4961aebb3b2a629a8a7859a8e8e3ee2d12264344ba301a8681a142d34449f00d11433f41486268ed00720b4c0",
+    "044d80a001a634014a0b0ce90b13e46c0133fba06613a9ec29944d21649fd8d8421d9b466203506c76c216b9da",
+    "47519bae684f4b9b86c03e03b0a57335e9ac0610ab2956b558abbe16d554a47a4a5353c15400c47b77b5",
+  ].join(""),
+)
+
+@test
+fn reads_literals_in_four_streams() {
+  assert Lib.decompress(FOUR_STREAMS, limit: 1654) == text(List.range(0, 300).map(|i| "#{i * i}\n"))
+}

@@ -1,0 +1,211 @@
+# Everything that `decompress` refuses, and what it says. The command `zstd` 1.5.7 refuses all of
+# the frames here too, except where a comment says so.
+
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Lib.{Best}
+import Lib
+import Support.{block, compressed, frame, frame_with, hex, lines, outcome, raw, repeated, rle, text}
+
+# Frames with this last block, and what is wrong with it. The names of the numbers are those of
+# RFC 8878, 3.1.1.3.
+const BLOCKS: List[(String, String)] = [
+  # The size of the literals, or where they end.
+  ("0d d430 61 00", "a block gives more than 131072 bytes"),
+  ("28 6161", "the literals of a block go on after its end"),
+  ("0c", "the literals of a block go on after its end"),
+  ("08 61 00 00", "a block goes on after its end"),
+  # A Huffman code: its description, and the code that the description gives.
+  ("134000 02 00", "a block uses the Huffman tree of a block before it, but there is none"),
+  ("424000 ff 00", "the description of a Huffman tree is cut off"),
+  ("424001 03f00301 01 00", "the weights of a Huffman tree are cut off"),
+  ("428001 04f0030004 01 00", "a Huffman tree has more weights than there are literals"),
+  ("42c000 8020 01 00", "the weights of a Huffman tree do not make a tree"),
+  ("42c000 8000 01 00", "the weights of a Huffman tree do not make a tree"),
+  ("42c000 81cc 01 00", "a Huffman code has 13 bits, but 11 is the most"),
+  # The streams of Huffman codes. The one of the first two has 3 literals.
+  ("22c000 8010 0b 00", "a stream of literals does not end with its last code"),
+  ("42c000 8010 0b 00", "a stream of literals does not end with its last code"),
+  ("42c000 8010 00 00", "a bit stream has no end mark"),
+  ("428000 8010 00", "a bit stream has no bytes"),
+  ("560003 8010 010001000100 02020202 00", "four streams of literals need more bytes"),
+  # The number of sequences and the modes of their tables.
+  ("00 ffffff 54 000000 01", "a block gives more than 131072 bytes"),
+  ("00 01 01", "a block has a reserved bit set"),
+  ("00 01 c0", "a block uses the table of a block before it, but there is none"),
+  ("00 01 40 24", "a sequence has a code that does not exist: 36"),
+  ("00 01 80 0f", "a table has 2^20 states, but 2^9 is the most"),
+  ("00 01 80 00", "the description of a table is cut off"),
+  ("00 01 80 10feffffff", "a table has more than 36 symbols"),
+  # The sequences.
+  ("00 01 00", "a bit stream has no bytes"),
+  ("00 01 00 00", "a bit stream has no end mark"),
+  ("08 61 01 54 010000 02", "the sequences of a block do not end with its bits"),
+  ("08 61 01 54 010020 01", "the sequences of a block do not end with its bits"),
+  ("08 61 01 54 020000 01", "the sequences of a block copy more literals than it has"),
+  ("00 01 54 000000 01", "a match starts before the bytes that it can copy"),
+]
+
+@test
+fn compressed_blocks_that_break_a_rule_are_malformed() {
+  wrong = BLOCKS.filter(|(content, message)| {
+    outcome(frame([compressed(content)]), limit: 1000000)
+      != "error: Malformed(message: \"#{message}\", offset: 6)"
+  })
+  assert wrong == []
+}
+
+@test
+fn a_compressed_block_gives_no_more_than_the_window_has() {
+  # 1000 bytes of the window of 1024, and then 5000 literals.
+  many = frame_with("00 00", [rle("a", 1000, False), compressed("8d3801 78 00")])
+  assert outcome(many, limit: 10000)
+    == "error: Malformed(message: \"a block gives more than 1024 bytes\", offset: 10)"
+  # The match has 65539 bytes and is copied twice.
+  long = frame([raw("abcdefgh", False), compressed("00 02 54 000034 0000000001")])
+  assert outcome(long, limit: 1000000)
+    == "error: Malformed(message: \"a block gives more than 131072 bytes\", offset: 17)"
+}
+
+# The command `zstd` reads the first one, because it has more than the window in memory.
+@test
+fn a_match_starts_in_the_window_and_in_the_frame() {
+  before = [raw("cb", False), rle("a", 1024, False), rle("a", 127, False)]
+  outside = frame_with("00 01", before.append([compressed("00 01 54 000a00 8404")]))
+  assert outcome(outside, limit: 10000)
+    == "error: Malformed(message: \"a match starts before the bytes that it can copy\", offset: 19)"
+  # After an offset of 1 without literals, the code for one less than the last offset gives 0.
+  zero = frame([raw("hello", False), compressed("00 02 54 000100 07")])
+  assert outcome(zero, limit: 10000)
+    == "error: Malformed(message: \"a match starts before the bytes that it can copy\", offset: 14)"
+}
+
+@test
+fn headers_and_sizes_that_break_a_rule_are_malformed() {
+  cases = [
+    (frame_with("28 00 05", [raw("hello", True)]), "the header has a reserved bit set", 4),
+    (frame([block(3, 1, text("a"), True)]), "a block has the reserved type 3", 6),
+    (frame([rle("a", 131073, True)]), "a block has more than 131072 bytes", 6),
+    (
+      frame_with("00 00", [block(0, 1025, repeated("a", 1025), True)]),
+      "a block has more than 1024 bytes",
+      6,
+    ),
+    (frame_with("20 04", [raw("hello", True)]), "a block has more than 4 bytes", 6),
+    (
+      frame_with("40 58 0000", [rle("a", 300, True)]),
+      "the frame gives more bytes than its header says",
+      8,
+    ),
+    (
+      frame_with("40 58 0000", [rle("a", 200, True)]),
+      "the frame gives fewer bytes than its header says",
+      0,
+    ),
+  ]
+  wrong = cases.filter(|(data, message, offset)| {
+    outcome(data, limit: 1000000) != "error: Malformed(message: \"#{message}\", offset: #{offset})"
+  })
+  assert wrong == []
+}
+
+@test
+fn other_data_is_not_zstd() {
+  assert outcome(text("hello, world"), limit: 100) == "error: NotZstd(offset: 0)"
+  # What gzip writes starts with these bytes.
+  assert outcome(hex("1f8b0800000000000003"), limit: 100) == "error: NotZstd(offset: 0)"
+  assert outcome(frame([raw("ab", True)]).append(text("x")), limit: 100)
+    == "error: NotZstd(offset: 11)"
+}
+
+@test
+fn a_part_of_a_frame_is_truncated() {
+  data = Lib.compress(lines(20), Best)
+  first = frame([raw("ab", True)])
+  skippable = hex("502a4d18 03000000 616263")
+  assert outcome(data, limit: 1000) == "#{lines(20).size()} bytes"
+  assert List.range(0, data.size()).filter(|n| {
+    outcome(data.slice(0, n), limit: 1000) != "error: Truncated(offset: 0)"
+  })
+    == []
+  assert List.range(1, data.size()).filter(|n| {
+    outcome(first.append(data.slice(0, n)), limit: 1000) != "error: Truncated(offset: 11)"
+  })
+    == []
+  assert List.range(0, skippable.size()).filter(|n| {
+    outcome(skippable.slice(0, n), limit: 1000) != "error: Truncated(offset: 0)"
+  })
+    == []
+}
+
+@test
+fn a_changed_content_does_not_have_its_checksum() {
+  # The five letters before the checksum are the content.
+  before = hex("28b52ffd 04 58 290000")
+  checksum = hex("a36d9f88")
+  data = Bytes.concat([before, text("hello"), checksum])
+  assert outcome(data, limit: 5) == "5 bytes"
+  changed = Bytes.concat([before, text("hallo"), checksum])
+  assert outcome(changed, limit: 5) == "error: ChecksumMismatch(offset: 0)"
+  assert outcome(data.append(changed), limit: 10) == "error: ChecksumMismatch(offset: 18)"
+}
+
+@test
+fn a_dictionary_is_needed() {
+  hello = [raw("hello", True)]
+  assert outcome(frame_with("21 2a 05", hello), limit: 5)
+    == "error: DictionaryNeeded(id: 42, offset: 0)"
+  assert outcome(frame_with("22 0180 05", hello), limit: 5)
+    == "error: DictionaryNeeded(id: 32769, offset: 0)"
+  assert outcome(frame_with("23 fffffff0 05", hello), limit: 5)
+    == "error: DictionaryNeeded(id: -251658241, offset: 0)"
+}
+
+# ---- The limit ----
+
+@test
+fn the_limit_holds_for_all_frames_together() {
+  a = frame([raw("hello", False), rle("a", 10, True)])
+  b = frame_with("20 05", [raw("hello", True)])
+  assert outcome(a, limit: 15) == "15 bytes"
+  assert outcome(a, limit: 14) == "error: TooLarge(limit: 14)"
+  assert outcome(b, limit: 4) == "error: TooLarge(limit: 4)"
+  assert outcome(Bytes.concat([a, b, a]), limit: 35) == "35 bytes"
+  assert outcome(Bytes.concat([a, b, a]), limit: 34) == "error: TooLarge(limit: 34)"
+  assert outcome(Bytes.concat([a, b, a]), limit: 19) == "error: TooLarge(limit: 19)"
+  assert outcome(b, limit: -1) == "error: TooLarge(limit: -1)"
+}
+
+# The frames have no blocks, so that anything else would be `Truncated`.
+@test
+fn a_size_over_the_limit_fails_before_the_blocks() {
+  wrong = [
+    "a0 41420f00",
+    "a0 ffffff7f",
+    "a0 ffffffff",
+    "e0 0000000001000000",
+    "e0 ffffffffffffffff",
+  ].filter(|header| {
+    outcome(frame_with(header, []), limit: 1000000) != "error: TooLarge(limit: 1000000)"
+  })
+  assert wrong == []
+}
+
+# 16 GiB of the same byte in 512 KiB.
+@test
+fn a_bomb_stops_at_the_limit() {
+  block = rle("a", 131072, False)
+  data = frame([doubled(block, 17), rle("a", 0, True)])
+  assert outcome(data, limit: 1000000) == "error: TooLarge(limit: 1000000)"
+}
+
+fn doubled(b: Bytes, times: Int) -> Bytes {
+  if times == 0 { b } else { doubled(b.append(b), times - 1) }
+}
+
+@test
+fn even_an_empty_result_exceeds_a_negative_limit() {
+  skip = hex("502a4d18 00000000")
+  assert outcome(skip, limit: 0) == "0 bytes"
+  assert outcome(skip, limit: -1) == "error: TooLarge(limit: -1)"
+}

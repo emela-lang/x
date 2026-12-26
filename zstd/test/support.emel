@@ -1,0 +1,84 @@
+# What the tests share: frames put together by hand, data to compress, and how decompressing ends as
+# a value.
+
+import Std.Bytes
+import Std.Bytes.{Bytes}
+import Std.Exit
+import Std.Exit.{Failure, Success}
+import Lib
+
+## What `decompress` says about `data`: the error as a program prints it, or the size of the
+## content.
+pub fn outcome(data: Bytes, limit: Int) -> String {
+  Exit.attempt(|| Lib.decompress(data, limit)) match {
+    Success(content) -> "#{content.size()} bytes"
+    Failure(cause)   -> cause.to_string()
+  }
+}
+
+pub fn text(s: String) -> Bytes {
+  Bytes.encode_utf8(s)
+}
+
+## `s` `count` times.
+pub fn repeated(s: String, count: Int) -> Bytes {
+  text(List.range(0, count).map(|_| s).join(""))
+}
+
+## The bytes of hexadecimal digits, which may have spaces between them.
+pub fn hex(digits: String) -> Bytes {
+  Bytes.from_hex(digits.split(" ").join("")) match {
+    Some(b) -> b
+    None    -> panic("not hexadecimal: #{digits}")
+  }
+}
+
+## A block (RFC 8878, 3.1.1.2) of the type `kind`, whose header says that it has `size` bytes.
+pub fn block(kind: Int, size: Int, content: Bytes, is_last: Bool) -> Bytes {
+  number = size * 8 + kind * 2 + (if is_last { 1 } else { 0 })
+  header = [number % 256, number / 256 % 256, number / 65536]
+  Bytes.from_list(header).or(Bytes.empty()).append(content)
+}
+
+pub fn raw(content: String, is_last: Bool) -> Bytes {
+  block(0, content.byte_size(), text(content), is_last)
+}
+
+## The byte `content` `size` times.
+pub fn rle(content: String, size: Int, is_last: Bool) -> Bytes {
+  block(1, size, text(content), is_last)
+}
+
+## A compressed block, the last one of its frame.
+pub fn compressed(content: String) -> Bytes {
+  block(2, hex(content).size(), hex(content), True)
+}
+
+## A frame with `header`, which follows the magic number.
+pub fn frame_with(header: String, blocks: List[Bytes]) -> Bytes {
+  Bytes.concat([hex("28b52ffd"), hex(header), ..blocks])
+}
+
+## A frame with a window of 2 MiB. Its header does not say how much it holds. The first block starts
+## at the byte 6.
+pub fn frame(blocks: List[Bytes]) -> Bytes {
+  frame_with("00 58", blocks)
+}
+
+## `count` numbers from 0 to `below` - 1 in no order.
+pub fn noise(seed: Int, count: Int, below: Int) -> Bytes {
+  numbers = loop go(x: seed, left: count, acc: []) {
+    if left == 0 {
+      acc
+    } else {
+      next = x * 1103515245 + 12345
+      go(next, left - 1, [next.shift_right_unsigned(16) % below, ..acc])
+    }
+  }
+  Bytes.from_list(numbers).or(Bytes.empty())
+}
+
+## Lines that differ a little from each other, as in a log or a table.
+pub fn lines(count: Int) -> Bytes {
+  text(List.range(0, count).map(|i| "#{i} is a number, #{i * i} is its square\n").join(""))
+}
