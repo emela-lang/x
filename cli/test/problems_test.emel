@@ -1,0 +1,470 @@
+# What is wrong with a command line, in the exact words.
+import Std.Duration.{Duration}
+import Std.Dynamic.{Decode, DecodeError, Bool, Text}
+import Std.Dynamic
+import Std.Instant.{Instant}
+import Std.Shape.{Shape, Shaped, Named, Record, Field}
+import Lib
+import Lib.{Command, InvalidArguments, Problem, TextRequested, option, positional}
+import Programs.{answer, packing, PACK, Pack, TOOL, REPORT}
+
+@test
+fn problems_name_their_argument() {
+  problems = {
+    PACK.parse(["--level", "x"])
+    []
+  } escape {
+    InvalidArguments(problems:) -> problems
+    TextRequested(..)           -> []
+  }
+  assert problems
+    == [
+      Problem(argument: "<FILES>...", message: "is missing"),
+      Problem(argument: "--level", message: "expected an integer, got \"x\""),
+    ]
+}
+
+# ---- Words without a place ----
+
+@test
+fn an_unknown_option_is_a_problem() {
+  assert answer(PACK, ["--levle", "3", "a"]) == "--levle: no such option; did you mean --level?"
+  assert answer(PACK, ["--levle=3", "a"]) == "--levle: no such option; did you mean --level?"
+  assert answer(PACK, ["--zzz", "a"]) == "--zzz: no such option"
+  assert answer(PACK, ["--dry_run"]) == "--dry_run: no such option; did you mean --dry-run?"
+  assert answer(PACK, ["--no-colour"]) == "--no-colour: no such option; did you mean --no-color?"
+  assert answer(PACK, ["--hlep"]) == "--hlep: no such option; did you mean --help?"
+  assert answer(PACK, ["--versoin"]) == "--versoin: no such option; did you mean --version?"
+}
+
+@test
+fn a_name_is_not_abbreviated() {
+  assert answer(PACK, ["--out", "x", "a"]) == "--out: no such option; did you mean --output?"
+}
+
+@test
+fn an_unknown_short_name_is_a_problem() {
+  assert answer(PACK, ["-x", "a"]) == "-x: no such option"
+  assert answer(PACK, ["-nx3", "a"]) == "-x: no such option"
+  assert answer(PACK, ["-dry-run", "a"]) == "-d: no such option; did you mean --dry-run?"
+  assert answer(PACK, ["-é", "a"]) == "-é: no such option"
+}
+
+@test
+fn a_flag_without_a_default_has_no_no() {
+  assert answer(PACK, ["--no-dry-run", "a"]) == "--no-dry-run: no such option"
+}
+
+@test
+fn an_option_of_a_subcommand_does_not_stand_before_it() {
+  assert answer(TOOL, ["--release", "build"])
+    == "--release: no such option here; write it after build"
+  assert answer(TOOL, ["build", "--url", "x"]) == "--url: no such option"
+}
+
+@test
+fn a_value_may_not_be_missing() {
+  assert answer(PACK, ["a", "--output"]) == "--output: needs a value"
+  assert answer(PACK, ["a", "-o"]) == "--output: needs a value"
+  assert answer(PACK, ["a", "-no"]) == "--output: needs a value"
+  assert answer(PACK, ["a", "-o", "--level", "3"])
+    == "--output: needs a value; to give it \"--level\", write --output=--level"
+  assert answer(PACK, ["a", "-o", "--", "3"])
+    == "--output: needs a value; to give it \"--\", write --output=--"
+}
+
+@test
+fn a_flag_takes_no_value() {
+  assert answer(PACK, ["--dry-run=yes", "a"]) == "--dry-run: takes no value, got \"yes\""
+  assert answer(PACK, ["-n=", "a"]) == "--dry-run: takes no value, got \"\""
+  assert answer(PACK, ["--no-color=1", "a"]) == "--no-color: takes no value, got \"1\""
+  assert answer(TOOL, ["-v=3", "clean"]) == "--verbose: takes no value, got \"3\""
+}
+
+@test
+fn an_argument_too_many_is_a_problem() {
+  assert answer(REPORT, ["a", "b", "c"]) == "\"b\": unexpected argument"
+  assert answer(TOOL, ["clean", "all"]) == "\"all\": unexpected argument"
+  assert answer(REPORT, ["a", "tab\there \"x\""]) == "\"tab\\there \\\"x\\\"\": unexpected argument"
+}
+
+@test
+fn every_word_without_a_place_is_a_problem() {
+  # The words after an unknown option may be its values, so they are not unexpected.
+  assert answer(REPORT, ["--fromat", "json", "-", "-x", "--colunm=a"])
+    == [
+      "--fromat: no such option; did you mean --format?",
+      "-x: no such option",
+      "--colunm: no such option; did you mean --column?",
+    ].join("; ")
+}
+
+@test
+fn values_are_read_when_every_word_has_a_place() {
+  assert answer(PACK, ["--levle", "3", "--level", "x"])
+    == "--levle: no such option; did you mean --level?"
+}
+
+@test
+fn an_unknown_subcommand_is_a_problem() {
+  assert answer(TOOL, ["biuld", "--release"])
+    == "\"biuld\": no such subcommand; did you mean build?"
+  assert answer(TOOL, ["deploy"]) == "\"deploy\": no such subcommand"
+  assert answer(TOOL, ["remote", "ad"]) == "\"ad\": no such subcommand; did you mean add?"
+  assert answer(TOOL, ["help", "remote", "rm"]) == "\"rm\": no such subcommand"
+}
+
+# ---- Values ----
+
+@test
+fn a_value_that_does_not_read_is_a_problem() {
+  assert answer(PACK, ["a", "--level", "fast"]) == "--level: expected an integer, got \"fast\""
+  assert answer(PACK, ["a", "--level="]) == "--level: expected an integer, got \"\""
+  assert answer(PACK, ["a", "--level", "3000000000"])
+    == "--level: expected an integer from -2147483648 to 2147483647, got \"3000000000\""
+}
+
+@test
+fn a_choice_that_does_not_exist_is_a_problem() {
+  assert answer(REPORT, ["-", "-f", "jsno"])
+    == "--format: expected json, json-lines or text, got \"jsno\"; did you mean json?"
+  assert answer(REPORT, ["-", "-f", "yaml"])
+    == "--format: expected json, json-lines or text, got \"yaml\""
+}
+
+type Zip(level: Int, only: List[String]) derive Eq, Show, Shaped, Decode
+
+const ZIP: Command[Zip] = Lib.command(
+  "zip",
+  "",
+  [
+    option("level", "").choices(["1", "9"]).default("9"),
+    option("only", "").choices(["src", "doc"]),
+  ],
+)
+
+@test
+fn choices_can_be_given_for_any_type() {
+  assert ZIP.parse(["--level", "1", "--only", "doc", "--only", "src"])
+    == Zip(level: 1, only: ["doc", "src"])
+  assert answer(ZIP, ["--level", "01", "--only", "doc", "--only", "dox", "--only", "x"])
+    == [
+      "--level: expected 1 or 9, got \"01\"",
+      "--only: expected src or doc, got \"dox\"; did you mean doc?",
+      "--only: expected src or doc, got \"x\"",
+    ].join("; ")
+}
+
+@test
+fn an_option_may_not_repeat_unless_it_is_a_list() {
+  assert answer(PACK, ["a", "-l", "3", "--level", "3"]) == "--level: given more than once"
+  assert answer(TOOL, ["--config", "a", "clean", "--config", "b"])
+    == "--config: given more than once"
+  assert answer(PACK, ["a", "--color", "--no-color"]) == "--color: given together with --no-color"
+}
+
+@test
+fn what_is_required_may_not_be_missing() {
+  assert answer(PACK, []) == "<FILES>...: is missing"
+  assert answer(REPORT, []) == "<INPUT>: is missing"
+  assert answer(TOOL, []) == "<COMMAND>: is missing; expected build, test, remote or clean"
+  assert answer(TOOL, ["remote"]) == "<COMMAND>: is missing; expected add or remove"
+}
+
+@test
+fn all_problems_with_values_come_at_once() {
+  assert answer(REPORT, ["--format", "x", "--format", "y"])
+    == "<INPUT>: is missing; --format: given more than once"
+  assert answer(TOOL, ["--config", "a", "--config", "b", "remote", "add", "x"])
+    == "--config: given more than once; <URL>: is missing"
+}
+
+# ---- Values with a Decode of their own ----
+
+type Values(
+  wait: Option[Duration],
+  since: Option[Instant],
+  ratio: Option[Float],
+  size: Option[Int64],
+  switch: Option[Bool],
+  on: List[Bool],
+  mail: List[Mail],
+  password: Option[Secret],
+  pin: Option[Pin],
+)
+  derive Shaped, Decode
+
+type Mail(address: String) derive Show
+
+impl Mail: Shaped {
+  fn shape_in(proxy, visiting) { Named(name: "Mail", shape: Shape.String) }
+}
+
+impl Mail: Decode {
+  fn from_dynamic(d) {
+    address = Dynamic.string(d)
+    if address.contains("@") {
+      Mail(address:)
+    } else {
+      fail DecodeError(expected: "a mail address", actual: d, path: [])
+    }
+  }
+}
+
+type Secret(text: String)
+
+impl Secret: Shaped {
+  fn shape_in(proxy, visiting) { Shape.annotate(Shape.String, "writeOnly", Bool(True)) }
+}
+
+impl Secret: Decode {
+  fn from_dynamic(d) {
+    text = Dynamic.string(d)
+    if text.byte_size() >= 8 {
+      Secret(text:)
+    } else {
+      fail DecodeError(expected: "at least 8 letters", actual: Text(""), path: [])
+    }
+  }
+}
+
+type Pin(digits: Int)
+
+impl Pin: Shaped {
+  fn shape_in(proxy, visiting) { Shape.annotate(Shape.Int, "writeOnly", Bool(True)) }
+}
+
+impl Pin: Decode {
+  fn from_dynamic(d) { Pin(digits: Dynamic.int(d)) }
+}
+
+const VALUES: Command[Values] = Lib.command("values", "", [])
+
+fn text_of(words: List[String]) -> String {
+  {
+    v = VALUES.parse(words)
+    "#{v.wait} #{v.since} #{v.ratio} #{v.size} #{v.switch} #{v.on} #{v.mail}"
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+}
+
+@test
+fn every_type_of_value_is_read() {
+  assert text_of([]) == "None None None None None [] []"
+  assert text_of(["--wait", "1h30m", "--since=2026-01-31T09:00:00Z", "--ratio", "-.5"])
+    == "Some(5400000ms) Some(2026-01-31T09:00:00.000Z) Some(-0.5) None None [] []"
+  assert text_of(["--size", "-9223372036854775808", "--no-switch", "--on", "yes", "--on", "off"])
+    == "None None None Some(-9223372036854775808) Some(False) [True, False] []"
+  assert text_of(["--mail", "a@b", "--mail=c@d"])
+    == "None None None None None [] [Mail(address: \"a@b\"), Mail(address: \"c@d\")]"
+}
+
+@test
+fn problems_of_a_decode_are_with_the_others() {
+  assert text_of(
+    [
+      "--wait",
+      "5",
+      "--since",
+      "today",
+      "--ratio",
+      "x",
+      "--size",
+      "1.5",
+      "--mail",
+      "a@b",
+      "--mail",
+      "c",
+    ],
+  )
+    == [
+      "--wait: expected a duration such as 1h30m, got \"5\"",
+      "--since: expected a time such as 2026-01-31T09:00:00Z, got \"today\"",
+      "--ratio: expected a number, got \"x\"",
+      "--size: expected an integer, got \"1.5\"",
+      "--mail: expected a mail address, got \"c\"",
+    ].join("; ")
+}
+
+@test
+fn a_secret_is_not_in_the_message() {
+  assert text_of(["--password", "hunter2", "--pin", "12e4"])
+    == "--password: expected at least 8 letters; --pin: expected an integer"
+}
+
+type Letter(mail: Mail, copy: List[Mail]) derive Shaped, Decode
+
+enum Post {
+  Send(Letter)
+  Invite(to: List[Mail])
+}
+  derive Shaped, Decode
+
+const POST: Command[Post] = Lib.command("post", "", [])
+
+fn posted(words: List[String]) -> List[Problem] {
+  {
+    POST.parse(words)
+    []
+  } escape {
+    InvalidArguments(problems:) -> problems
+    TextRequested(..)           -> []
+  }
+}
+
+@test
+fn problems_of_a_decode_name_the_option_of_the_subcommand() {
+  wrong = |argument, text| {
+    Problem(argument:, message: "expected a mail address, got \"#{text}\"")
+  }
+  assert posted(["send", "--copy", "a@b", "--copy", "y", "--mail", "x"])
+    == [wrong("--mail", "x"), wrong("--copy", "y")]
+  assert posted(["invite", "--to", "a@b", "--to", "c", "--to", "d"])
+    == [wrong("--to", "c"), wrong("--to", "d")]
+  assert posted(["send", "--mail", "a@b"]) == []
+}
+
+# A type whose values depend on each other.
+type Range(first: Int, last: Int) derive Show
+
+impl Range: Shaped {
+  fn shape_in(proxy, visiting) {
+    Record(
+      name: "Range",
+      fields: [
+        Field(name: "first", shape: Shape.Int),
+        Field(name: "last", shape: Shape.description(Shape.Int, "The last page")),
+      ],
+    )
+  }
+}
+
+impl Range: Decode {
+  fn from_dynamic(d) {
+    first = Dynamic.field(d, "first", Dynamic.int)
+    last = Dynamic.field(d, "last", Dynamic.int)
+    if first <= last {
+      Range(first:, last:)
+    } else {
+      fail DecodeError(expected: "the first page to be before the last", actual: d, path: [])
+    }
+  }
+}
+
+const RANGE: Command[Range] = Lib.command("range", "", [option("first", "").default("1")])
+
+@test
+fn a_problem_of_the_whole_type_names_no_argument() {
+  assert answer(RANGE, ["--last", "9"]) == "Range(first: 1, last: 9)"
+  assert answer(RANGE, ["--first", "3", "--last", "2"])
+    == "expected the first page to be before the last"
+}
+
+# ---- Environment variables ----
+
+type Server(port: Int, tags: List[String], color: Bool, level: Int, host: String)
+  derive Shaped, Decode
+
+const SERVER: Command[Server] = Lib.command(
+  "server",
+  "",
+  [
+    option("port", "").env("PORT").default("8080"),
+    option("tags", "").env("TAGS").separator(","),
+    option("color", "").env("COLOR"),
+    option("level", "").env("LEVEL").counted(),
+    positional("host", "").env("HOST"),
+  ],
+)
+
+fn served(words: List[String], variables: List[(String, String)]) -> String {
+  {
+    server = SERVER.parse_with_env(words, |name| {
+      variables.find(|(n, _)| n == name).map(|(_, text)| text)
+    })
+    "#{server.port} #{server.tags} #{server.color} #{server.level} #{server.host}"
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+}
+
+@test
+fn a_variable_stands_in_for_what_is_not_given() {
+  variables = [("PORT", "80"), ("TAGS", "a, b"), ("COLOR", "yes"), ("LEVEL", "2"), ("HOST", "h")]
+  assert served([], variables) == "80 [\"a\", \"b\"] True 2 h"
+  assert served(["--port", "1", "--tags", "c", "--no-color", "--level", "g"], variables)
+    == "1 [\"c\"] False 1 g"
+  assert served([], [("HOST", "h")]) == "8080 [] False 0 h"
+}
+
+@test
+fn spaces_around_a_number_in_a_variable_mean_nothing() {
+  assert served([], [("PORT", " 80 "), ("COLOR", "on "), ("LEVEL", " 1"), ("HOST", " h ")])
+    == "80 [] True 1  h "
+}
+
+@test
+fn an_empty_variable_is_unset() {
+  assert served([], [("PORT", ""), ("COLOR", ""), ("HOST", "")]) == "<HOST>: is missing"
+}
+
+@test
+fn a_variable_that_does_not_read_is_named_without_its_text() {
+  assert served([], [("PORT", "http"), ("COLOR", "maybe"), ("LEVEL", "x"), ("HOST", "h")])
+    == [
+      "--port: expected an integer in the variable PORT",
+      "--color: expected true or false in the variable COLOR",
+      "--level: expected an integer in the variable LEVEL",
+    ].join("; ")
+  # It is not looked at when the option is given.
+  assert served(["h", "--port", "1"], [("PORT", "http")]) == "1 [] False 0 h"
+}
+
+@test
+fn parse_reads_no_variables() {
+  assert PACK.parse(["a"]) == packing(["a"])
+  assert PACK.parse_with_env(["a"], |_| Some("9")) == Pack(level: 9, ..packing(["a"]))
+}
+
+type Passwords(tokens: List[Secret]) derive Shaped, Decode
+
+@test
+fn the_items_of_a_list_can_be_secret() {
+  cmd: Command[Passwords] = Lib.command("passwords", "", [])
+  message = {
+    _ = cmd.parse(["--tokens", "hidden"])
+    "ok"
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+  assert message == "--tokens: expected at least 8 letters"
+}
+
+type Credentials(token: Secret, output: Option[String]) derive Shaped, Decode
+
+@test
+fn a_missing_value_does_not_echo_the_argument_after_it() {
+  cmd: Command[Credentials] = Lib.command(
+    "login",
+    "",
+    [option("token", "").short("t").default("private-default")],
+  )
+  answer = |command: Command[Credentials], words: List[String]| {
+    {
+      command.parse(words)
+      panic("expected invalid arguments")
+    } escape {
+      InvalidArguments(problems:) -> problems.map(|p| "#{p.argument}: #{p.message}").join("; ")
+      TextRequested(..)           -> panic("expected invalid arguments")
+    }
+  }
+  assert !cmd.help([]).contains("private-default")
+  assert !answer(cmd, ["--output", "--token=private-value"]).contains("private-value")
+  assert !answer(cmd, ["--output", "-tprivate-value"]).contains("private-value")
+  assert !answer(cmd, ["--token", "--my-private-value"]).contains("my-private-value")
+  assert !answer(cmd, ["--output", "--\u{1b}[31mred"]).contains("\u{1b}")
+}

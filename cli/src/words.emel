@@ -1,0 +1,334 @@
+# Which option, positional or subcommand each word of a command line is for. `Fill` makes the values
+# of the words. Not part of the API of this Pome.
+
+import Std.Map
+import Std.Map.{Map}
+import Names
+import Spec
+import Spec.{Node, Route, Arg, One, Many}
+
+## A mistake in the words: where it is, and what is wrong there.
+pub type Fault(argument: String, message: String)
+
+## What the words ask for. The route is the way to the command that they name.
+pub enum Sorted {
+  AsksHelp(Route)
+  AsksVersion
+  Mistaken(Route, List[Fault])
+  ## The words of each argument, by its `Spec.key`, the last one first.
+  Given(Route, Map[String, List[String]])
+}
+
+type State(
+  # The words not read yet.
+  words: List[String],
+  route: Route,
+  has_version: Bool,
+  given: Map[String, List[String]],
+  # The words that belong to no option, the last one first.
+  loose: List[String],
+  # Whether no word is an option any more.
+  literal: Bool,
+  faults: List[Fault],
+)
+
+enum Step {
+  Next(State)
+  Done(Sorted)
+}
+
+pub fn sort(node: Node, has_version: Bool, words: List[String]) -> Sorted {
+  read(
+    State(
+      words:,
+      route: Route(node:, outer: []),
+      has_version:,
+      given: Map.empty(),
+      loose: [],
+      literal: False,
+      faults: [],
+    ),
+  )
+}
+
+fn read(state: State) -> Sorted {
+  state.words match {
+    [] -> ended(state)
+    [word, ..words] -> step(State(words:, ..state), word) match {
+      Next(state)  -> read(state)
+      Done(sorted) -> sorted
+    }
+  }
+}
+
+fn step(state: State, word: String) -> Step {
+  if state.literal || !is_option(word) {
+    loose_word(state, word)
+  } else if word == "--" {
+    Next(State(literal: True, ..state))
+  } else if word.starts_with("--") {
+    long(state, word)
+  } else {
+    letters(state, word.code_points().drop(1), word)
+  }
+}
+
+# A word that starts with `-` is an option, but for `-` itself, which often means standard input,
+# and for a negative number.
+fn is_option(word: String) -> Bool {
+  if word.starts_with("-") {
+    word.code_points() match {
+      [_]            -> False
+      [_, 46, c, ..] -> !Names.is_digit(c)
+      [_, c, ..]     -> !Names.is_digit(c)
+      []             -> False
+    }
+  } else {
+    False
+  }
+}
+
+# The options that can be given here. Those of an inner command come first, so they win over an
+# option of the same name around it.
+fn options(state: State) -> List[Arg] {
+  state.route.nodes().reverse().flat_map(|node| node.args.filter(|arg| !arg.positional))
+}
+
+fn with_fault(state: State, argument: String, message: String) -> State {
+  State(faults: [Fault(argument:, message:), ..state.faults], ..state)
+}
+
+fn give(state: State, arg: Arg, word: String) -> State {
+  State(given: state.given.update(Spec.key(arg), |words| Some([word, ..words.or([])])), ..state)
+}
+
+# ---- Options ----
+
+# `--name`, `--no-name` or `--name=value`.
+fn long(state: State, word: String) -> Step {
+  (name, value) = word.split("=") match {
+    [name, first, ..rest] -> (name, Some([first, ..rest].join("=")))
+    _                     -> (word, None)
+  }
+  found = options(state).flat_map(|arg| Spec.names_of(arg).map(|n| ("--#{n}", arg))).find(
+    |(n, _)| n == name,
+  )
+  found match {
+    Some((_, arg)) -> Next(option(state, arg, "--#{arg.name}" == name, value))
+    None where name == "--help" -> Done(AsksHelp(state.route))
+    None where name == "--version" && state.has_version -> Done(AsksVersion)
+    None -> Next(with_fault(state, shown_name(name), "no such option#{hint(state, name)}"))
+  }
+}
+
+# The letters of `word`, of which `rest` are not read yet: options without a value, and at the end
+# maybe one with its value.
+fn letters(state: State, rest: List[Int], word: String) -> Step {
+  rest match {
+    [] -> Next(state)
+    [c, ..rest] -> {
+      letter = text([c])
+      value = rest match {
+        []            -> None
+        [61, ..after] -> Some(text(after))
+        _             -> Some(text(rest))
+      }
+      options(state).find(|arg| arg.note.letter == Some(letter)) match {
+        Some(arg) where takes_word(arg) || rest.head() == Some(61) -> {
+          Next(option(state, arg, True, value))
+        }
+        Some(arg) -> letters(give(state, arg, "true"), rest, word)
+        None where letter == "h" -> Done(AsksHelp(state.route))
+        None where letter == "V" && state.has_version -> Done(AsksVersion)
+        None -> Next(
+          with_fault(state, shown_name("-#{letter}"), unknown_letter(state, letter, word)),
+        )
+      }
+    }
+  }
+}
+
+fn text(characters: List[Int]) -> String {
+  String.concat(characters.filter_map(String.from_code_point))
+}
+
+fn takes_word(arg: Arg) -> Bool {
+  arg.takes == One || arg.takes == Many
+}
+
+# Gives `arg` its value: `value`, which was in the same word, or the next word.
+fn option(state: State, arg: Arg, on: Bool, value: Option[String]) -> State {
+  name = if on { "--#{arg.name}" } else { "--no-#{arg.name}" }
+  (takes_word(arg), value, state.words) match {
+    (True, Some(value), _)  -> give(state, arg, value)
+    (True, None, [word, ..words]) where !is_option(word) -> {
+      give(State(words:, ..state), arg, word)
+    }
+    (True, None, [word, ..]) -> {
+      # The following word may contain the value of another option.
+      if !arg.secret && (word == "--" || options(state).any(|a| "--#{a.name}" == word)) {
+        with_fault(state, name, "needs a value; to give it #{inspect(word)}, write #{name}=#{word}")
+      } else {
+        # Do not report a possible secret as an unknown option, either.
+        next = if arg.secret { State(words: [], ..state) } else { state }
+        with_fault(next, name, "needs a value; for a value starting with '-', write #{name}=-x")
+      }
+    }
+    (True, None, [])        -> with_fault(state, name, "needs a value")
+    (False, None, _)        -> give(state, arg, if on { "true" } else { "false" })
+    (False, Some(_), _) where arg.secret -> with_fault(state, name, "takes no value")
+    (False, Some(value), _) -> with_fault(state, name, "takes no value, got #{inspect(value)}")
+  }
+}
+
+# What is said about the option `name`, which does not exist: the subcommands that have it, or the
+# option that was perhaps meant.
+fn hint(state: State, name: String) -> String {
+  below = with_option(state.route.node, name)
+  if below != [] {
+    " here; write it after #{Names.alternatives(below)}"
+  } else {
+    names = options(state).flat_map(Spec.names_of).append(["help"])
+    names = if state.has_version { names.append(["version"]) } else { names }
+    Names.did_you_mean(Names.closest(names, name).map(|n| "--#{n}"))
+  }
+}
+
+# The subcommands inside `node` that have the option `name`, as they are typed.
+fn with_option(node: Node, name: String) -> List[String] {
+  node.commands.flat_map(|command| {
+    here = command.args.any(|arg| {
+      !arg.positional
+        && (
+          Spec.names_of(arg).any(|n| "--#{n}" == name)
+            || arg.note.letter.map(|l| "-#{l}") == Some(name)
+        )
+    })
+    inner = with_option(command, name).map(|path| "#{command.name} #{path}")
+    if here { [command.name, ..inner] } else { inner }
+  })
+}
+
+# An unknown option can contain a terminal control character.
+fn shown_name(name: String) -> String {
+  if name.code_points().any(|c| c < 32 || c == 127) { inspect(name) } else { name }
+}
+
+# In `-pvalue` the suffix can be a secret. Only repeat the full name if it matches a known one.
+fn unknown_letter(state: State, letter: String, word: String) -> String {
+  below = with_option(state.route.node, "-#{letter}")
+  if below != [] {
+    "no such option here; write it after #{Names.alternatives(below)}"
+  } else if options(state).flat_map(Spec.names_of).any(|name| "-#{name}" == word) {
+    "no such option; did you mean -#{word}?"
+  } else {
+    "no such option"
+  }
+}
+
+# ---- Positionals and subcommands ----
+
+fn loose_word(state: State, word: String) -> Step {
+  if state.route.node.commands.is_empty() {
+    loose = [word, ..state.loose]
+    literal = state.literal || starts_rest(state.route.node, loose)
+    Next(State(loose:, literal:, ..state))
+  } else {
+    subcommand(state, word)
+  }
+}
+
+# Once the program name is known, even its first option belongs to it. With just a List,
+# allow options of the wrapper until the first positional or the option terminator.
+fn starts_rest(node: Node, loose: List[String]) -> Bool {
+  positionals = node.args.filter(|arg| arg.positional)
+  positionals.last() match {
+    Some(arg) where arg.note.takes_rest -> loose.length() >= Int.max(positionals.length() - 1, 1)
+    _                                   -> False
+  }
+}
+
+fn subcommand(state: State, word: String) -> Step {
+  state.route.subcommand(word) match {
+    Some(node)                -> Next(State(route: state.route.into(node), ..state))
+    None where word == "help" -> help_of(state)
+    None                      -> no_subcommand(state, word)
+  }
+}
+
+# The help of the subcommand that the words after `help` name. An option among them says nothing.
+fn help_of(state: State) -> Step {
+  state.words match {
+    []                                    -> Done(AsksHelp(state.route))
+    [word, ..words] where is_option(word) -> help_of(State(words:, ..state))
+    [word, ..words] -> state.route.subcommand(word) match {
+      Some(node) -> help_of(State(words:, route: state.route.into(node), ..state))
+      None       -> no_subcommand(state, word)
+    }
+  }
+}
+
+# The words after an unknown subcommand are not read: what they mean depends on it.
+fn no_subcommand(state: State, word: String) -> Step {
+  # After an unknown option we cannot tell its value from an unknown subcommand.
+  if state.faults.is_empty() {
+    names = state.route.node.commands.map(|command| command.name)
+    meant = Names.closest(names, word)
+    Done(
+      Mistaken(
+        state.route,
+        [Fault(argument: inspect(word), message: "no such subcommand#{Names.did_you_mean(meant)}")],
+      ),
+    )
+  } else {
+    Done(Mistaken(state.route, state.faults.reverse()))
+  }
+}
+
+fn ended(state: State) -> Sorted {
+  positionals = state.route.node.args.filter(|arg| arg.positional)
+  loose = state.loose.reverse()
+  endless = positionals.any(|arg| arg.takes == Many)
+  faults = (state.faults, loose.drop(positionals.length())) match {
+    ([], [word, ..]) where !endless -> [
+      Fault(argument: inspect(word), message: "unexpected argument"),
+    ]
+    _ -> state.faults.reverse()
+  }
+  if faults.is_empty() {
+    needed = positionals.filter(|arg| arg.required).length()
+    spare = Int.max(loose.length() - needed, 0)
+    Given(state.route, share(positionals, loose, spare, state.given))
+  } else {
+    Mistaken(state.route, faults)
+  }
+}
+
+# Gives `words` to `positionals` in order. Each that is required gets one; the `spare` words
+# beyond those go to the others from the left, and what is left of them to the List.
+fn share(
+  positionals: List[Arg],
+  words: List[String],
+  spare: Int,
+  given: Map[String, List[String]],
+) -> Map[String, List[String]] {
+  positionals match {
+    [] -> given
+    [arg, ..rest] -> {
+      needed = if arg.required { 1 } else { 0 }
+      extra = if arg.takes == Many {
+        # Every positional after a List is required, and already has one word reserved.
+        spare
+      } else {
+        Int.min(spare, 1 - needed)
+      }
+      n = needed + extra
+      share(
+        rest,
+        words.drop(n),
+        spare - extra,
+        given.insert(Spec.key(arg), words.take(n).reverse()),
+      )
+    }
+  }
+}

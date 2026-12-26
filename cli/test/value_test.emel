@@ -1,0 +1,99 @@
+import Std.Dynamic.{Dynamic, Bool, Number, Text}
+import Std.Dynamic.Number
+import Value
+import Value.{Value, Unreadable, Truth, Whole, LongWhole, Real, OneOf, Plain}
+
+fn number(n: Int) -> Dynamic { Number(Number.from_int(n)) }
+
+fn parsed(text: String) -> Dynamic {
+  Number(Number.parse(text)) escape {
+    ParseError(..) -> panic("#{text} is not a number")
+  }
+}
+
+# The value as text, or what was expected.
+fn outcome(value: Value, word: String) -> String {
+  Value.read(value, word) match {
+    Number(n) -> n.to_string()
+    other     -> inspect(other)
+  } escape {
+    Unreadable(expected:, meant: None)       -> "expected #{expected}"
+    Unreadable(expected:, meant: Some(word)) -> "expected #{expected}, not #{word}"
+  }
+}
+
+@test
+fn text_is_taken_as_it_is() {
+  assert Value.read(Plain, " a=b ") == Text(" a=b ")
+  assert Value.read(Plain, "") == Text("")
+}
+
+@test
+fn truth_has_the_words_of_config() {
+  assert ["true", "1", "yes", "ON"].map(|w| outcome(Truth, w))
+    == List.range(0, 4).map(|_| "Bool(True)")
+  assert ["false", "0", "No", "off"].map(|w| outcome(Truth, w))
+    == List.range(0, 4).map(|_| "Bool(False)")
+  assert outcome(Truth, "") == "expected true or false"
+  assert outcome(Truth, "yep") == "expected true or false"
+}
+
+@test
+fn integers_are_digits_with_a_sign() {
+  assert ["5", "-5", "+5", "007", "-0", "2147483647", "-2147483648"].map(|w| outcome(Whole, w))
+    == ["5", "-5", "5", "7", "0", "2147483647", "-2147483648"]
+  assert ["", "-", "+", "abc", "1.0", "1e3", "1_000", " 5", "0x10", "--5", "５"].map(
+    |w| outcome(Whole, w),
+  )
+    == List.range(0, 11).map(|_| "expected an integer")
+}
+
+@test
+fn integers_have_a_range() {
+  whole = "expected an integer from -2147483648 to 2147483647"
+  assert outcome(Whole, "2147483648") == whole
+  assert outcome(Whole, "-2147483649") == whole
+  assert outcome(Whole, "99999999999999999999999999") == whole
+  assert outcome(LongWhole, "9223372036854775807") == "9223372036854775807"
+  assert outcome(LongWhole, "-9223372036854775808") == "-9223372036854775808"
+  long = "expected an integer from -9223372036854775808 to 9223372036854775807"
+  assert outcome(LongWhole, "9223372036854775808") == long
+  assert outcome(LongWhole, "x") == "expected an integer"
+}
+
+@test
+fn numbers_keep_their_digits() {
+  assert ["1.5", "-1.5", "+2", ".5", "-.5", "5.", "5.e3", "007.50", "1e-3", "2E5"].map(
+    |w| outcome(Real, w),
+  )
+    == ["1.5", "-1.5", "2", "0.5", "-0.5", "5", "5000", "7.5", "0.001", "200000"]
+  assert Value.read(Real, "0.1000000000000000055511151231257827")
+    == parsed("0.1000000000000000055511151231257827")
+}
+
+@test
+fn what_no_float_holds_is_not_a_number() {
+  assert ["", ".", "-", "abc", "NaN", "Infinity", "inf", "1e", "1.2.3", "1e99999999999"].map(
+    |w| outcome(Real, w),
+  )
+    == List.range(0, 10).map(|_| "expected a number")
+  assert outcome(Real, "-1e309") == "expected a number from -1.8e308 to 1.8e308"
+  assert outcome(Real, "1e-400") == "1e-400"
+}
+
+@test
+fn a_number_of_any_length_ends() {
+  digits = List.range(0, 1000).map(|_| "9").join("")
+  assert outcome(Real, "0.#{digits.split("9").take(900).join("9")}") != "expected a number"
+  assert outcome(Real, "#{digits}0") == "expected a number"
+  assert outcome(Whole, "#{digits}#{digits}") == "expected an integer"
+}
+
+@test
+fn a_choice_is_one_of_its_words() {
+  format = OneOf([("json", "Json"), ("json-lines", "JsonLines"), ("text", "Text")])
+  assert Value.read(format, "json-lines") == Dynamic.variant("JsonLines", None)
+  assert outcome(format, "txet") == "expected json, json-lines or text, not text"
+  assert Value.read(format, "JsonLines") == Dynamic.variant("JsonLines", None)
+  assert outcome(format, "yaml") == "expected json, json-lines or text"
+}

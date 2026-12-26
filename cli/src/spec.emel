@@ -1,0 +1,563 @@
+# The command line of a type: its options, positionals and subcommands, read from the `Shape` of
+# the type and from what the program says about its fields. Not part of the API of this Pome.
+#
+# A description that does not fit the type is a mistake in the program. All of them are found here,
+# where the command is made, and panic: a program or a test that only touches the command finds
+# them, whatever its arguments are.
+
+import Std.Dynamic.{Segment, Key, Index, Bool, Text}
+import Std.Shape.{Shape, Field, Variant, Record, Variants, NoFields, NamedFields, PositionalFields}
+import Names
+import Value
+import Value.{Value, Unreadable, Truth, Whole, OneOf}
+
+## What the program says about one field, or about one variant and what is inside it.
+pub type Note(
+  name: String,
+  text: String,
+  role: Role,
+  letter: Option[String],
+  label: Option[String],
+  fallback: Option[String],
+  variable: Option[String],
+  separator: Option[String],
+  allowed: List[String],
+  needs_one: Bool,
+  counts: Bool,
+  takes_rest: Bool,
+)
+  derive Eq
+
+pub enum Role {
+  Named
+  Placed
+  Command(List[Note])
+}
+  derive Eq
+
+## How often an argument is given, and what its value is then.
+pub enum Takes {
+  ## No word of its own: a Bool, True when the option is given.
+  Presence
+  ## No word of its own: an Int, how often the option is given.
+  Count
+  ## One word.
+  One
+  ## A word each time, for a List.
+  Many
+}
+  derive Eq
+
+## An option or a positional.
+pub type Arg(
+  ## The name on the command line, without the dashes.
+  name: String,
+  positional: Bool,
+  takes: Takes,
+  value: Value,
+  ## Whether the program cannot run without it.
+  required: Bool,
+  ## Whether a missing value is None, and not an empty value of the type.
+  optional: Bool,
+  ## Whether `--no-name` is an option too.
+  negatable: Bool,
+  ## Whether messages leave out what was given.
+  secret: Bool,
+  ## Where the value is in the Dynamic of the whole command line.
+  path: List[Segment],
+  note: Note,
+)
+
+## The program itself or a subcommand of it.
+pub type Node(
+  name: String,
+  ## The tag of its variant. "" for the program itself.
+  tag: String,
+  text: String,
+  args: List[Arg],
+  commands: List[Node],
+  ## Where the subcommand goes: into a field of this name, or None if it is the whole value.
+  slot: Option[String],
+  ## Whether the subcommand can be left out.
+  may_omit: Bool,
+  holds: Holds,
+  ## Where the value is in the Dynamic of the whole command line.
+  path: List[Segment],
+)
+
+## The way to a command: `node`, and the commands around it, the innermost first.
+pub type Route(node: Node, outer: List[Node])
+
+## The way to `node`, a subcommand of the last command of `route`.
+pub fn into(route: Route, node: Node) -> Route {
+  Route(node:, outer: [route.node, ..route.outer])
+}
+
+## The commands of `route`, from the program itself to the last one.
+pub fn nodes(route: Route) -> List[Node] {
+  [route.node, ..route.outer].reverse()
+}
+
+## The subcommand of the last command of `route` that is typed as `name`.
+pub fn subcommand(route: Route, name: String) -> Option[Node] {
+  route.node.commands.find(|node| node.name == name)
+}
+
+## The contents of the variant of a subcommand.
+pub enum Holds {
+  Nothing
+  Fields
+  ## A record or an enum, as `Build(BuildOptions)`.
+  Boxed
+}
+  derive Eq
+
+## The command line of the program `name` that reads a type of `shape`.
+pub fn make(name: String, text: String, shape: Shape, notes: List[Note]) -> Node {
+  node = Node(
+    name:,
+    tag: "",
+    text:,
+    args: [],
+    commands: [],
+    slot: None,
+    may_omit: False,
+    holds: Fields,
+    path: [],
+  )
+  inside(node, shape, notes) match {
+    Some(node) -> node
+    None       -> panic("x/cli: `#{shape.name_of()}` is neither a record nor an enum")
+  }
+}
+
+# Panics with the first mistake in the description, if there is one.
+fn stop(mistake: Option[String]) -> () {
+  mistake match {
+    Some(message) -> panic("x/cli: #{message}")
+    None          -> ()
+  }
+}
+
+# `node` with what a record or an enum of `shape` holds. None for another shape.
+fn inside(node: Node, shape: Shape, notes: List[Note]) -> Option[Node] {
+  shape.strip() match {
+    Record(name:, fields:) -> Some(with_fields(node, name, fields, notes))
+    Variants(name:, variants:) -> {
+      stop(
+        notes.find(|note| !is_command(note)).map(|note| {
+          "`#{name}` is an enum of subcommands, so it has no field `#{note.name}`"
+        }),
+      )
+      Some(Node(commands: commands(name, variants, notes, node.path), ..node))
+    }
+    _                      -> None
+  }
+}
+
+fn is_command(note: Note) -> Bool {
+  note.role match {
+    Command(_) -> True
+    _          -> False
+  }
+}
+
+# `node` with the fields of the record or variant `owner`.
+fn with_fields(node: Node, owner: String, fields: List[Field], notes: List[Note]) -> Node {
+  (about_commands, about_fields) = notes.partition(is_command)
+  (holders, plain) = fields.partition(|field| holds_subcommands(field, fields, about_commands))
+  names = plain.map(|field| field.name)
+  stop(
+    about_fields.find(|note| !names.any(|name| name == note.name)).map(|note| {
+      if holders.any(|field| field.name == note.name) {
+        "`#{owner}.#{note.name}` holds the subcommands; describe its variants with `subcommand`"
+      } else {
+        "`#{owner}` has no field `#{note.name}`; #{it_has("fields", names)}"
+      }
+    }),
+  )
+  stop(twice(owner, about_fields))
+
+  # The order of the notes is the order of the help and of the positionals. Fields without a note
+  # follow in the order of the type.
+  noted = about_fields.flat_map(|note| plain.filter(|field| field.name == note.name))
+  others = plain.filter(|field| !about_fields.any(|note| note.name == field.name))
+  args = noted.append(others).map(|field| {
+    note = about_fields.find(|note| note.name == field.name).or(silent(field.name))
+    arg(owner, field, note, node.path)
+  })
+  stop(same_option(owner, args))
+  stop(crowded(owner, args))
+
+  node = Node(args:, ..node)
+  holders match {
+    [] -> {
+      stop(
+        about_commands.head().map(|note| {
+          "`#{owner}` has no field that is an enum of subcommands, so it has no `#{note.name}`"
+        }),
+      )
+      node
+    }
+    [field, ..more] -> {
+      stop(
+        more.head().map(|other| {
+          "`#{owner}.#{field.name}` and `#{owner}.#{other.name}` both hold subcommands; only one field can"
+        }),
+      )
+      stop(
+        args.find(|arg| arg.positional).map(|arg| {
+          "`#{owner}` has the positional `#{arg.note.name}` and subcommands; a word could be either"
+        }),
+      )
+      (may_omit, name, variants) = enum_of(field.shape)
+      path = node.path.append([Key(field.name)])
+      Node(
+        commands: commands(name, variants, about_commands, path),
+        slot: Some(field.name),
+        may_omit:,
+        ..node,
+      )
+    }
+  }
+}
+
+# An enum with fields in its variants holds subcommands. One without them is a choice, but if none
+# of `fields` has such an enum, notes about its variants make them subcommands.
+fn holds_subcommands(field: Field, fields: List[Field], notes: List[Note]) -> Bool {
+  if fields.any(has_contents) {
+    has_contents(field)
+  } else {
+    (_, _, variants) = enum_of(field.shape)
+    variants.any(|variant| notes.any(|note| note.name == variant.name))
+  }
+}
+
+fn has_contents(field: Field) -> Bool {
+  (_, _, variants) = enum_of(field.shape)
+  variants.any(|variant| variant.contents != NoFields)
+}
+
+# Whether a field may be left out, and the name and the variants of its enum. No variants for
+# another type.
+fn enum_of(shape: Shape) -> (Bool, String, List[Variant]) {
+  (may_omit, inner) = without_option(shape)
+  inner.strip() match {
+    Variants(name:, variants:) -> (may_omit, name, variants)
+    _                          -> (may_omit, "", [])
+  }
+}
+
+fn without_option(shape: Shape) -> (Bool, Shape) {
+  shape.strip() match {
+    Shape.Option(inner) -> (True, inner)
+    _                   -> (False, shape)
+  }
+}
+
+# The subcommands of the enum `owner`, whose value is at `path`.
+fn commands(
+  owner: String,
+  variants: List[Variant],
+  notes: List[Note],
+  path: List[Segment],
+) -> List[Node] {
+  names = variants.map(|variant| variant.name)
+  stop(
+    notes.find(|note| !names.any(|name| name == note.name)).map(|note| {
+      "`#{owner}` has no variant `#{note.name}`; #{it_has("variants", names)}"
+    }),
+  )
+  stop(twice(owner, notes))
+  stop(
+    notes.find(|note| note != Note(text: note.text, role: note.role, ..silent(note.name))).map(
+      |note| {
+        "`#{owner}.#{note.name}` is a subcommand, but it is given what only an option or a positional has"
+      },
+    ),
+  )
+
+  noted = notes.flat_map(|note| variants.filter(|variant| variant.name == note.name))
+  others = variants.filter(|variant| !notes.any(|note| note.name == variant.name))
+  nodes = noted.append(others).map(|variant| {
+    command(variant, notes.find(|note| note.name == variant.name), path.append([Key("value")]))
+  })
+  stop(
+    pairs(nodes).find(|(a, b)| a.name == b.name).map(|(a, b)| {
+      "`#{owner}.#{a.tag}` and `#{owner}.#{b.tag}` are both the subcommand #{a.name}"
+    }),
+  )
+  nodes
+}
+
+fn command(variant: Variant, note: Option[Note], path: List[Segment]) -> Node {
+  tag = variant.name
+  (text, notes) = note match {
+    Some(Note(text:, role: Command(notes), ..)) -> (text, notes)
+    _                                           -> ("", [])
+  }
+  node = Node(
+    name: valid(tag, Names.kebab(tag)),
+    tag:,
+    text:,
+    args: [],
+    commands: [],
+    slot: None,
+    may_omit: False,
+    holds: Fields,
+    path:,
+  )
+  variant.contents match {
+    NoFields            -> with_fields(Node(holds: Nothing, ..node), tag, [], notes)
+    NamedFields(fields) -> with_fields(node, tag, fields, notes)
+    PositionalFields([shape]) -> {
+      boxed = Node(holds: Boxed, path: path.append([Index(0)]), ..node)
+      inside(boxed, shape, notes) match {
+        Some(node) -> node
+        None -> shape.strip() match {
+          Shape.Ref(name) -> panic("x/cli: the subcommand `#{tag}` is recursive through `#{name}`")
+          Shape.Option(_) -> wrapped(tag, shape)
+          Shape.List(_)   -> wrapped(tag, shape)
+          _               -> without_names(tag)
+        }
+      }
+    }
+    PositionalFields(_) -> without_names(tag)
+  }
+}
+
+fn wrapped[A](tag: String, shape: Shape) -> A {
+  panic(
+    "x/cli: the subcommand `#{tag}` contains a `#{shape.name_of()}`; put it in a named field of a record",
+  )
+}
+
+fn without_names[A](tag: String) -> A {
+  panic(
+    "x/cli: the subcommand `#{tag}` holds a value without a name; write `#{tag}(name: Type)`, or give it a record",
+  )
+}
+
+# The option or the positional of a field of `owner`, whose fields are at `path`.
+fn arg(owner: String, field: Field, note: Note, path: List[Segment]) -> Arg {
+  place = "#{owner}.#{field.name}"
+  (optional, inner) = without_option(field.shape)
+  (many, item) = inner.strip() match {
+    Shape.List(item) -> (True, item)
+    _                -> (False, inner)
+  }
+  value = Value.of_shape(item) match {
+    Some(value) -> value
+    None -> panic(
+      "x/cli: `#{place}` is a `#{field.shape.name_of()}`, which words cannot hold; use a String, Int, Int64, Float, Bool, Duration, Instant, a type whose shape is one of them, an enum without fields, or a List or an Option of these",
+    )
+  }
+  value match {
+    OneOf(words) -> stop(
+      pairs(words).find(|((a, _), (b, _))| a == b).map(
+        |((name, _), _)| "`#{place}` has two choices written as `#{name}`",
+      ),
+    )
+    _ -> ()
+  }
+  positional = note.role == Placed
+  takes = if note.counts {
+    Count
+  } else if many {
+    Many
+  } else if value == Truth && !positional {
+    Presence
+  } else {
+    One
+  }
+  name = valid(place, Names.kebab(field.name))
+  help = if note.text != "" {
+    note.text
+  } else {
+    [field.shape, inner, item].map(description).find(|text| text != "").or("")
+  }
+  arg = Arg(
+    name:,
+    positional:,
+    takes:,
+    value:,
+    required: note.needs_one || takes == One && !optional && note.fallback == None,
+    optional:,
+    negatable: takes == Presence
+      && !name.starts_with("no-")
+      && (optional || note.variable != None || is_true(note.fallback)),
+    secret: [field.shape, inner, item].any(|shape| shape.note("writeOnly") == Some(Bool(True))),
+    path: path.append([Key(field.name)]),
+    note: Note(text: help, ..note),
+  )
+  stop(misfit(place, arg, many))
+  arg
+}
+
+# The help of a field that the program gives none, from the shape of its type.
+fn description(shape: Shape) -> String {
+  shape.note("description") match {
+    Some(Text(text)) -> text
+    _                -> ""
+  }
+}
+
+fn is_true(fallback: Option[String]) -> Bool {
+  Value.read(Truth, fallback.or("no")) == Bool(True) escape {
+    Unreadable(..) -> False
+  }
+}
+
+# ---- Mistakes in the notes ----
+
+fn misfit(place: String, arg: Arg, many: Bool) -> Option[String] {
+  note = arg.note
+  wordless = arg.takes == Presence || arg.takes == Count
+  has_words = arg.value match {
+    Truth    -> True
+    OneOf(_) -> True
+    _        -> False
+  }
+  [
+    (note.letter != None && arg.positional, "is a positional, so it has no short name"),
+    (
+      !is_letter(note.letter.or("x").code_points()),
+      "has the short name `#{note.letter.or("")}`, but a short name is one letter from a to z or A to Z",
+    ),
+    (
+      note.counts && (arg.positional || many || arg.value != Whole),
+      "is counted, but only an option that is an Int counts how often it is given",
+    ),
+    (
+      note.takes_rest && !(arg.positional && many),
+      "takes the rest of the words, but only a positional that is a List can",
+    ),
+    (
+      note.needs_one && !many,
+      "is not a List; a field of another type is required unless it is an Option, a flag or has a default",
+    ),
+    (note.needs_one && arg.optional, "is an Option, so it is not required"),
+    (note.needs_one && note.fallback != None, "has a default, so it is never missing"),
+    (note.separator != None && !many, "is not a List, so it has no separator"),
+    (
+      note.separator != None && note.takes_rest,
+      "takes the rest of the words unchanged, so it has no separator",
+    ),
+    (note.label != None && wordless, "takes no value, so its value has no name"),
+    (note.allowed != [] && (wordless || has_words), "has the choices of its type"),
+  ].find(|(wrong, _)| wrong).map(|(_, message)| "`#{place}` #{message}")
+}
+
+fn is_letter(letter: List[Int]) -> Bool {
+  letter match {
+    [c] -> c >= 65 && c <= 90 || c >= 97 && c <= 122
+    _   -> False
+  }
+}
+
+# Two options of one command with the same name, or one with the name of the help.
+fn same_option(owner: String, args: List[Arg]) -> Option[String] {
+  options = args.filter(|arg| !arg.positional)
+  names = options.flat_map(|arg| names_of(arg).map(|name| ("--#{name}", arg.note.name)))
+  letters = options.filter_map(|arg| arg.note.letter.map(|l| ("-#{l}", arg.note.name)))
+  pairs(names.append(letters)).find(|((a, _), (b, _))| a == b) match {
+    Some(((name, a), (_, b))) -> {
+      Some("`#{owner}.#{a}` and `#{owner}.#{b}` are both the option #{name}")
+    }
+    None -> names.find(|(name, _)| name == "--help").map(|(_, field)| {
+      "`#{owner}.#{field}` cannot be the option --help, which prints the help"
+    })
+  }
+}
+
+## Tells the arguments of a route apart.
+pub fn key(arg: Arg) -> String {
+  inspect(arg.path)
+}
+
+## The long names of an option, without the dashes.
+pub fn names_of(arg: Arg) -> List[String] {
+  if arg.negatable { [arg.name, "no-#{arg.name}"] } else { [arg.name] }
+}
+
+# Positionals that leave open which of them a word is for.
+fn crowded(owner: String, args: List[Arg]) -> Option[String] {
+  positionals = args.filter(|arg| arg.positional)
+  positionals.filter(|arg| arg.takes == Many) match {
+    [a, b, ..] -> Some(
+      "`#{owner}.#{a.note.name}` and `#{owner}.#{b.note.name}` are both Lists of positionals; only one can take the words that are left",
+    )
+    [a] where a.note.takes_rest && positionals.last().map(|arg| arg.name) != Some(a.name) -> Some(
+      "`#{owner}.#{a.note.name}` takes the rest of the words, so it must be the last positional",
+    )
+    [_] -> pairs(positionals).find(|(a, b)| a.takes == Many && !b.required).map(
+      |(
+        a,
+        b,
+      )| "`#{owner}.#{b.note.name}` is optional after the List `#{owner}.#{a.note.name}`; put it before the List or make it an option",
+    )
+    _ -> None
+  }
+}
+
+fn twice(owner: String, notes: List[Note]) -> Option[String] {
+  pairs(notes).find(|(a, b)| a.name == b.name).map(
+    |(a, _)| "`#{owner}.#{a.name}` is described twice",
+  )
+}
+
+# Every two elements of `xs`, in order.
+fn pairs[A](xs: List[A]) -> List[(A, A)] {
+  xs match {
+    []          -> []
+    [x, ..rest] -> rest.map(|y| (x, y)).append(pairs(rest))
+  }
+}
+
+fn it_has(what: String, names: List[String]) -> String {
+  if names == [] { "it has no #{what}" } else { "its #{what} are #{names.join(", ")}" }
+}
+
+# A name that can be typed: `--a=b` would be the option `a` with a value.
+fn valid(place: String, name: String) -> String {
+  if name == "" || name.code_points().any(|c| c <= 32 || c == 61 || c == 127) {
+    panic(
+      "x/cli: `#{place}` cannot be written on a command line; give it a name of letters, digits and `-` with `@key` or `@tag`",
+    )
+  } else {
+    name
+  }
+}
+
+## A field that the program says nothing about.
+pub fn silent(name: String) -> Note {
+  Note(
+    name:,
+    text: "",
+    role: Named,
+    letter: None,
+    label: None,
+    fallback: None,
+    variable: None,
+    separator: None,
+    allowed: [],
+    needs_one: False,
+    counts: False,
+    takes_rest: False,
+  )
+}
+
+## How an argument is written in messages and in the usage line: `--level`, `<INPUT>`, `[FILES]...`.
+pub fn shown(arg: Arg) -> String {
+  if arg.positional {
+    body = if arg.required { "<#{label(arg)}>" } else { "[#{label(arg)}]" }
+    if arg.takes == Many { "#{body}..." } else { body }
+  } else {
+    "--#{arg.name}"
+  }
+}
+
+## What stands for the value of an argument.
+pub fn label(arg: Arg) -> String {
+  arg.note.label.or(Names.label(arg.name))
+}

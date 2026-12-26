@@ -1,0 +1,161 @@
+# What one word of a command line can hold, and reading it. Not part of the API of this Pome.
+#
+# A word becomes the `Dynamic` that the `Decode` of its field reads: a number for an Int, the tag of
+# a variant for an enum without fields, and the text itself for a String and for every other type
+# that is written as text (Duration, Instant, a type of the program).
+
+import Std.Dynamic
+import Std.Dynamic.{Dynamic, Bool, Number, Text}
+import Std.Dynamic.Number
+import Std.Dynamic.Number.{OutOfRange}
+import Std.Shape.{Shape, Variants, NoFields}
+import Names
+
+pub enum Value {
+  Truth
+  Whole
+  LongWhole
+  Real
+  ## One of the words, each with the tag of its variant.
+  OneOf(List[(String, String)])
+  Plain
+}
+  derive Eq
+
+## A word that does not read as `expected`. `meant` is the word it was perhaps meant to be.
+pub error Unreadable(expected: String, meant: Option[String])
+
+## What a word holds for a type of `shape`. `None` if one word cannot hold a value of the type.
+pub fn of_shape(shape: Shape) -> Option[Value] {
+  shape.strip() match {
+    Shape.Bool   -> Some(Truth)
+    Shape.Int    -> Some(Whole)
+    Shape.Int64  -> Some(LongWhole)
+    Shape.Float  -> Some(Real)
+    Shape.String -> Some(Plain)
+    Variants(variants:, ..) where variants.all(|v| v.contents == NoFields) -> {
+      Some(OneOf(variants.map(|v| (Names.kebab(v.name), v.name))))
+    }
+    _            -> None
+  }
+}
+
+## `word` as the Dynamic of a `value`.
+pub fn read(value: Value, word: String) -> Dynamic fails Unreadable {
+  value match {
+    Truth -> Bool(truth(word))
+    Whole -> {
+      n = integer(word)
+      n.to_int() escape {
+        OutOfRange(_) -> unreadable("an integer from -2147483648 to 2147483647")
+      }
+      Number(n)
+    }
+    LongWhole -> {
+      n = integer(word)
+      n.to_int64() escape {
+        OutOfRange(_) -> unreadable("an integer from -9223372036854775808 to 9223372036854775807")
+      }
+      Number(n)
+    }
+    Real  -> Number(real(word))
+    OneOf(words) -> words.find(|(name, tag)| name == word || tag == word) match {
+      Some((_, tag)) -> Dynamic.variant(tag, None)
+      None           -> none_of(words.map(|(name, _)| name), word)
+    }
+    Plain -> Text(word)
+  }
+}
+
+fn unreadable[A](expected: String) -> A fails Unreadable {
+  fail Unreadable(expected:, meant: None)
+}
+
+## The failure of a `word` that is none of `words`.
+pub fn none_of[A](words: List[String], word: String) -> A fails Unreadable {
+  fail Unreadable(expected: Names.alternatives(words), meant: Names.closest(words, word))
+}
+
+# The words that x/config reads in an environment variable.
+fn truth(word: String) -> Bool fails Unreadable {
+  small = word.to_ascii_lowercase()
+  if ["true", "1", "yes", "on"].any(|w| w == small) {
+    True
+  } else if ["false", "0", "no", "off"].any(|w| w == small) {
+    False
+  } else {
+    unreadable("true or false")
+  }
+}
+
+# Digits after an optional sign. A number with a point or an exponent is not read, even when its
+# value is an integer: `--jobs 1e3` is more likely a mistake.
+fn integer(word: String) -> Number.Number fails Unreadable {
+  digits = word.code_points() match {
+    [43, ..rest] -> rest
+    [45, ..rest] -> rest
+    all          -> all
+  }
+  if digits.all(Names.is_digit) { numeral(word) } else { None } match {
+    Some(n) -> n
+    None    -> unreadable("an integer")
+  }
+}
+
+fn real(word: String) -> Number.Number fails Unreadable {
+  numeral(word) match {
+    None                                         -> unreadable("a number")
+    Some(n) where n.to_float().abs() <= GREATEST -> n
+    Some(_)                                      -> unreadable("a number from -1.8e308 to 1.8e308")
+  }
+}
+
+# The greatest Float. A number above it would become an infinity.
+const GREATEST: Float = 1.7976931348623157e308
+
+# The most characters of a number. `Number.parse` takes stack for each digit.
+const NUMERAL = 1000
+
+# `word` read as people write numbers, which is wider than the grammar of `Number.parse`: with a
+# `+`, with zeros in front, and without the digits before or after the point (`.5`, `5.`).
+fn numeral(word: String) -> Option[Number.Number] {
+  characters = word.code_points()
+  (sign, unsigned) = characters match {
+    [43, ..rest] -> ("", rest)
+    [45, ..rest] -> ("-", rest)
+    _            -> ("", characters)
+  }
+  (whole, after_whole) = digits(unsigned, [])
+  (fraction, rest) = after_whole match {
+    [46, ..after] -> digits(after, [])
+    _             -> ([], after_whole)
+  }
+  if whole == [] && fraction == [] || characters.length() > NUMERAL {
+    None
+  } else {
+    point = if fraction == [] { "" } else { ".#{text(fraction)}" }
+    Some(Number.parse("#{sign}#{text(without_zeros(whole))}#{point}#{text(rest)}")) escape {
+      ParseError(..) -> None
+    }
+  }
+}
+
+# Splits off the digits that `characters` starts with. `done` holds those split off, reversed.
+fn digits(characters: List[Int], done: List[Int]) -> (List[Int], List[Int]) {
+  characters match {
+    [c, ..rest] where Names.is_digit(c) -> digits(rest, [c, ..done])
+    _                                   -> (done.reverse(), characters)
+  }
+}
+
+fn without_zeros(whole: List[Int]) -> List[Int] {
+  whole match {
+    []                 -> [48]
+    [48, next, ..rest] -> without_zeros([next, ..rest])
+    _                  -> whole
+  }
+}
+
+fn text(characters: List[Int]) -> String {
+  String.concat(characters.filter_map(String.from_code_point))
+}

@@ -1,0 +1,95 @@
+# How the names of a type are written on a command line, and which name a mistyped word stands for.
+# The modules other than the root are `pub` only so that they can call each other; they are not
+# part of the API of this Pome.
+
+## `name` in lower case with `-` between its words: `dry_run` and `DryRun` are `dry-run`,
+## `HTTPServer` is `http-server` and `type_` is `type`.
+pub fn kebab(name: String) -> String {
+  characters = apart(name.code_points(), 0, [])
+  text = String.concat(characters.filter_map(String.from_code_point))
+  text.to_ascii_lowercase().split("-").filter(|word| word != "").join("-")
+}
+
+# Puts a `-` in front of each capital that starts a word: one after a lower-case letter or a digit,
+# and one before a lower-case letter (the `S` of `HTTPServer`). `before` is the character before
+# `characters`, and `done` what is read so far, reversed.
+fn apart(characters: List[Int], before: Int, done: List[Int]) -> List[Int] {
+  characters match {
+    []           -> done.reverse()
+    [95, ..rest] -> apart(rest, 45, [45, ..done])
+    [c, ..rest] -> {
+      after = rest.head().or(0)
+      starts = is_capital(c) && (is_small(before) || is_digit(before) || is_small(after))
+      apart(rest, c, if starts { [c, 45, ..done] } else { [c, ..done] })
+    }
+  }
+}
+
+fn is_capital(c: Int) -> Bool { c >= 65 && c <= 90 }
+
+fn is_small(c: Int) -> Bool { c >= 97 && c <= 122 }
+
+pub fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+## What stands for the value of `name` in a help text: `output_dir` is `OUTPUT_DIR`.
+pub fn label(name: String) -> String {
+  kebab(name).split("-").join("_").to_ascii_uppercase()
+}
+
+## The one of `names` that `word` was most likely meant to be: the one that takes the fewest slips
+## (a letter added, left out or changed, or two neighbors swapped), at most one for every three
+## letters of the name, or else the first one that starts with `word`.
+pub fn closest(names: List[String], word: String) -> Option[String] {
+  typed = kebab(word)
+  a = typed.code_points()
+  loop within(slips: 0) {
+    near = names.find(|name| {
+      b = name.code_points()
+      slips <= b.length() / 3 && is_near(a, b, slips)
+    })
+    near match {
+      Some(name)           -> Some(name)
+      None where slips < 3 -> within(slips + 1)
+      None                 -> names.find(|name| typed != "" && name.starts_with(typed))
+    }
+  }
+}
+
+# Whether at most `slips` slips make `b` of `a`. `slips` is small and bounds the branches, so no
+# table of the distances is needed.
+fn is_near(a: List[Int], b: List[Int], slips: Int) -> Bool {
+  (a, b) match {
+    ([], [])                            -> True
+    ([x, ..xs], [y, ..ys]) where x == y -> is_near(xs, ys, slips)
+    _ where slips == 0                  -> False
+    ([], [_, ..ys])                     -> is_near([], ys, slips - 1)
+    ([_, ..xs], [])                     -> is_near(xs, [], slips - 1)
+    ([x, ..xs], [y, ..ys]) -> {
+      left = slips - 1
+      swapped = xs.head() == Some(y) && ys.head() == Some(x)
+      (
+        is_near(xs, ys, left)
+          || is_near(xs, b, left)
+          || is_near(a, ys, left)
+          || swapped && is_near(xs.drop(1), ys.drop(1), left)
+      )
+    }
+  }
+}
+
+## `words` as a choice: `a`, `a or b`, `a, b or c`.
+pub fn alternatives(words: List[String]) -> String {
+  words.reverse() match {
+    []             -> ""
+    [only]         -> only
+    [last, ..rest] -> "#{rest.reverse().join(", ")} or #{last}"
+  }
+}
+
+## The end of a message about a word, if there is one that was perhaps meant.
+pub fn did_you_mean(meant: Option[String]) -> String {
+  meant match {
+    Some(word) -> "; did you mean #{word}?"
+    None       -> ""
+  }
+}

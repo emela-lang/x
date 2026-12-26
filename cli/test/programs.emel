@@ -1,0 +1,108 @@
+# The programs whose command lines the tests read, and how the tests look at an answer.
+import Std.Dynamic.{Decode}
+import Std.Shape.{Shaped}
+import Lib
+import Lib.{Command, InvalidArguments, TextRequested, option, positional, subcommand}
+
+## A program with positionals and options.
+pub type Pack(
+  files: List[String],
+  output: Option[String],
+  level: Int,
+  exclude: List[String],
+  dry_run: Bool,
+  color: Bool,
+)
+  derive Eq, Show, Shaped, Decode
+
+pub const PACK: Command[Pack] = Lib.command(
+  "pack",
+  "Pack files into one archive",
+  [
+    positional("files", "The files to pack").required(),
+    option("output", "Where to write the archive").short("o").value_name("FILE"),
+    option("level", "From 1 (fast) to 9 (small)").short("l").default("6").env("PACK_LEVEL"),
+    option("exclude", "Leave out the files that match this pattern").value_name("PATTERN"),
+    option("dry_run", "List the files and write nothing").short("n"),
+    option("color", "Color the output").default("true"),
+  ],
+).version("1.2.0")
+
+## What `pack a.txt` is.
+pub fn packing(files: List[String]) -> Pack {
+  Pack(files:, output: None, level: 6, exclude: [], dry_run: False, color: True)
+}
+
+## A program with nested subcommands and options common to all of them.
+pub type Tool(verbose: Int, config: Option[String], action: Action)
+  derive Eq, Show, Shaped, Decode
+
+pub enum Action {
+  Build(release: Bool, target: Option[String])
+  Test(filter: Option[String])
+  Remote(RemoteAction)
+  Clean
+}
+  derive Eq, Show, Shaped, Decode
+
+pub enum RemoteAction {
+  Add(name: String, url: String)
+  Remove(name: String)
+}
+  derive Eq, Show, Shaped, Decode
+
+pub const TOOL: Command[Tool] = Lib.command(
+  "tool",
+  "Build and test a project",
+  [
+    option("verbose", "Print every step").short("v").counted(),
+    option("config", "Read the settings from this file").value_name("FILE"),
+    subcommand(
+      "Build",
+      "Build the project",
+      [
+        option("release", "Build with optimizations").short("r"),
+        option("target", "The platform to build for").value_name("TRIPLE"),
+      ],
+    ),
+    subcommand("Test", "Run the tests", [positional("filter", "Only the tests with this name")]),
+    subcommand(
+      "Remote",
+      "Manage the remotes",
+      [
+        subcommand(
+          "Add",
+          "Add a remote",
+          [positional("name", "What to call it"), positional("url", "Where it is")],
+        ),
+        subcommand("Remove", "Remove a remote", [positional("name", "The remote to remove")]),
+      ],
+    ),
+  ],
+).version("0.3.0")
+
+## A program with an option that is a choice and one that repeats.
+pub type Report(input: String, format: Format, column: List[String])
+  derive Eq, Show, Shaped, Decode
+
+pub enum Format { Json, JsonLines, Text } derive Eq, Show, Shaped, Decode
+
+pub const REPORT: Command[Report] = Lib.command(
+  "report",
+  "Print a table",
+  [
+    positional("input", "The table, or - for standard input"),
+    option("format", "How to print it").short("f").default("text"),
+    option("column", "A column to print; all of them if none is given").short("c"),
+  ],
+)
+
+## What `words` come to, as text: the value, the problems or the text that was asked for.
+pub fn answer[A: Show](command: Command[A], words: List[String]) -> String {
+  Lib.parse(command, words) match {
+    value -> "#{value}"
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+}

@@ -1,0 +1,402 @@
+# The help texts, to the letter.
+import Std.Dynamic
+import Std.Dynamic.{Decode}
+import Std.Shape.{Shape, Shaped, Record, Field}
+import Layout
+import Lib
+import Lib.{Command, option, positional, subcommand}
+import Programs.{answer, PACK, TOOL, REPORT}
+
+fn text(lines: List[String]) -> String {
+  lines.join("\n")
+}
+
+const PACK_HELP: String = text(
+  [
+    "Pack files into one archive",
+    "",
+    "Usage: pack [OPTIONS] <FILES>...",
+    "",
+    "Arguments:",
+    "  <FILES>...  The files to pack",
+    "",
+    "Options:",
+    "  -o, --output <FILE>      Where to write the archive",
+    "  -l, --level <LEVEL>      From 1 (fast) to 9 (small) [default: 6]",
+    "                           [env: PACK_LEVEL]",
+    "      --exclude <PATTERN>  Leave out the files that match this pattern",
+    "                           [repeatable]",
+    "  -n, --dry-run            List the files and write nothing",
+    "      --[no-]color         Color the output [default: true]",
+    "  -h, --help               Print help",
+    "  -V, --version            Print version",
+  ],
+)
+
+const TOOL_HELP: String = text(
+  [
+    "Build and test a project",
+    "",
+    "Usage: tool [OPTIONS] <COMMAND>",
+    "",
+    "Commands:",
+    "  build   Build the project",
+    "  test    Run the tests",
+    "  remote  Manage the remotes",
+    "  clean",
+    "  help    Print the help of a command",
+    "",
+    "Options:",
+    "  -v, --verbose        Print every step [repeatable]",
+    "      --config <FILE>  Read the settings from this file",
+    "  -h, --help           Print help",
+    "  -V, --version        Print version",
+  ],
+)
+
+const ADD_HELP: String = text(
+  [
+    "Add a remote",
+    "",
+    "Usage: tool remote add [OPTIONS] <NAME> <URL>",
+    "",
+    "Arguments:",
+    "  <NAME>  What to call it",
+    "  <URL>   Where it is",
+    "",
+    "Options:",
+    "  -h, --help  Print help",
+    "",
+    "Global options:",
+    "  -v, --verbose        Print every step [repeatable]",
+    "      --config <FILE>  Read the settings from this file",
+  ],
+)
+
+@test
+fn the_help_of_positionals_and_options() {
+  assert answer(PACK, ["--help"]) == PACK_HELP
+  assert PACK.help([]) == PACK_HELP
+}
+
+@test
+fn the_help_of_subcommands() {
+  assert answer(TOOL, ["--help"]) == TOOL_HELP
+  assert answer(TOOL, ["remote", "add", "--help"]) == ADD_HELP
+  assert TOOL.help(["remote", "add"]) == ADD_HELP
+}
+
+@test
+fn the_help_of_choices() {
+  assert answer(REPORT, ["-h"])
+    == text(
+      [
+        "Print a table",
+        "",
+        "Usage: report [OPTIONS] <INPUT>",
+        "",
+        "Arguments:",
+        "  <INPUT>  The table, or - for standard input",
+        "",
+        "Options:",
+        "  -f, --format <FORMAT>  How to print it [default: text]",
+        "                         [choices: json, json-lines, text]",
+        "  -c, --column <COLUMN>  A column to print; all of them if none is given",
+        "                         [repeatable]",
+        "  -h, --help             Print help",
+      ],
+    )
+}
+
+@test
+fn the_ways_to_ask_for_help() {
+  assert answer(PACK, ["-h"]) == PACK_HELP
+  assert answer(PACK, ["-nh"]) == PACK_HELP
+  assert answer(TOOL, ["-h", "remote"]) == TOOL_HELP
+  assert answer(TOOL, ["remote", "add", "-h"]) == ADD_HELP
+  assert answer(TOOL, ["help"]) == TOOL_HELP
+  assert answer(TOOL, ["help", "remote", "add"]) == ADD_HELP
+  assert answer(TOOL, ["remote", "help", "add"]) == ADD_HELP
+  assert answer(TOOL, ["help", "-v", "remote", "add", "--help"]) == ADD_HELP
+}
+
+@test
+fn help_comes_before_problems() {
+  assert answer(PACK, ["--levle", "--help"]) == PACK_HELP
+  assert answer(PACK, ["--level", "x", "-h"]) == PACK_HELP
+  assert answer(PACK, ["--output", "--help"]) == PACK_HELP
+  # But not when it is a value.
+  assert answer(PACK, ["--level", "x", "--", "--help"]) == "--level: expected an integer, got \"x\""
+  assert answer(PACK, ["--output=--help"]) == "<FILES>...: is missing"
+  # Nor after a subcommand that does not exist.
+  assert answer(TOOL, ["biuld", "--help"]) == "\"biuld\": no such subcommand; did you mean build?"
+}
+
+@test
+fn the_version_is_that_of_the_program() {
+  assert answer(PACK, ["--version"]) == "pack 1.2.0"
+  assert answer(PACK, ["-V"]) == "pack 1.2.0"
+  assert answer(TOOL, ["build", "--version"]) == "tool 0.3.0"
+  # A command without a version has no such option.
+  assert answer(REPORT, ["--version"]) == "--version: no such option"
+  assert answer(REPORT, ["-V"]) == "-V: no such option"
+}
+
+# ---- Every note, and what has no text ----
+
+enum Speed { Fast, Small } derive Shaped, Decode
+
+type Notes(
+  input: String,
+  extra: Option[Bool],
+  rest: List[String],
+  host: String,
+  speed: Speed,
+  size: Int,
+  ask: Option[Bool],
+  on: List[Bool],
+  name: String,
+  plain: Option[Int],
+)
+  derive Shaped, Decode
+
+const NOTES: Command[Notes] = Lib.command(
+  "notes",
+  "",
+  [
+    positional("input", "").value_name("IN"),
+    positional("extra", "Read more"),
+    positional("rest", ""),
+    option("host", "").short("h"),
+    option("size", "In MiB").choices(["1", "2"]).default("1").env("SIZE"),
+    option("name", "").short("V").default(""),
+    option("ask", "Ask first"),
+  ],
+).version("1.0.0")
+
+@test
+fn the_notes_of_a_type_and_its_parts() {
+  assert NOTES.help([])
+    == text(
+      [
+        "Usage: notes [OPTIONS] --host <HOST> --speed <SPEED> <IN> [EXTRA] [REST]...",
+        "",
+        "Arguments:",
+        "  <IN>",
+        "  [EXTRA]    Read more [choices: true, false]",
+        "  [REST]...",
+        "",
+        "Options:",
+        "  -h, --host <HOST>",
+        "      --size <SIZE>    In MiB [default: 1] [env: SIZE] [choices: 1, 2]",
+        "  -V, --name <NAME>    [default: \"\"]",
+        "      --[no-]ask       Ask first",
+        "      --speed <SPEED>  [choices: fast, small]",
+        "      --on <ON>        [choices: true, false] [repeatable]",
+        "      --plain <PLAIN>",
+        "      --help           Print help",
+        "      --version        Print version",
+      ],
+    )
+}
+
+type Many(source_directory: String, target_directory: String, connections: Int, note: List[String])
+  derive Shaped, Decode
+
+const MANY: Command[Many] = Lib.command(
+  "many",
+  "",
+  [option("connections", ""), positional("note", "")],
+)
+
+@test
+fn a_long_usage_line_is_wrapped_between_its_options() {
+  assert MANY.help([]).split("\n\n").take(1)
+    == [
+      text(
+        [
+          "Usage: many --connections <CONNECTIONS> --source-directory <SOURCE_DIRECTORY>",
+          "       --target-directory <TARGET_DIRECTORY> [NOTE]...",
+        ],
+      ),
+    ]
+}
+
+type Described(port: Int, host: Int)
+
+impl Described: Shaped {
+  fn shape_in(proxy, visiting) {
+    fields = ["port", "host"].map(|name| {
+      Field(name:, shape: Shape.description(Shape.Int, "The #{name} of the type"))
+    })
+    Record(name: "Described", fields:)
+  }
+}
+
+impl Described: Decode {
+  fn from_dynamic(d) {
+    Described(
+      port: Dynamic.field(d, "port", Dynamic.int),
+      host: Dynamic.field(d, "host", Dynamic.int),
+    )
+  }
+}
+
+const DESCRIBED: Command[Described] = Lib.command(
+  "described",
+  "",
+  [option("host", "The host of the program")],
+)
+
+@test
+fn the_description_of_a_shape_is_the_help_of_a_field_without_one() {
+  assert DESCRIBED.help([]).split("\n").drop(3)
+    == [
+      "      --host <HOST>  The host of the program",
+      "      --port <PORT>  The port of the type",
+      "  -h, --help         Print help",
+    ]
+}
+
+type Plain(name: String) derive Shaped, Decode
+
+const PLAIN: Command[Plain] = Lib.command("plain", "", [positional("name", "")]).version("1.0.0")
+
+@test
+fn the_usage_line_does_not_mention_that_there_is_a_help() {
+  assert PLAIN.help([])
+    == text(
+      [
+        "Usage: plain <NAME>",
+        "",
+        "Arguments:",
+        "  <NAME>",
+        "",
+        "Options:",
+        "  -h, --help     Print help",
+        "  -V, --version  Print version",
+      ],
+    )
+}
+
+# ---- Options of the commands around ----
+
+type Outer(config: Option[String], quiet: Bool, token: String, middle: Middle)
+  derive Shaped, Decode
+
+enum Middle { Inner(config: Option[String], query: Option[String], last: Option[Last]) }
+  derive Shaped, Decode
+
+enum Last { Help, Show } derive Shaped, Decode
+
+const OUTER: Command[Outer] = Lib.command(
+  "outer",
+  "Outer.\nWith a second line.",
+  [
+    option("config", "Outer").short("c"),
+    option("quiet", "Print less").short("q"),
+    subcommand(
+      "Inner",
+      "Inner.\nWith a second line.",
+      [
+        option("config", "Inner"),
+        option("query", "").short("q"),
+        subcommand("Help", "Help of the program's own", []),
+        subcommand("Show", "", []),
+      ],
+    ),
+  ],
+)
+
+@test
+fn an_inner_option_hides_the_one_around_it() {
+  assert OUTER.help(["inner"])
+    == text(
+      [
+        "Inner.",
+        "With a second line.",
+        "",
+        "Usage: outer inner [OPTIONS] --token <TOKEN> [COMMAND]",
+        "",
+        "Commands:",
+        "  help  Help of the program's own",
+        "  show",
+        "",
+        "Options:",
+        "      --config <CONFIG>  Inner",
+        "  -q, --query <QUERY>",
+        "  -h, --help             Print help",
+        "",
+        "Global options:",
+        "      --quiet          Print less",
+        "      --token <TOKEN>",
+      ],
+    )
+}
+
+@test
+fn a_list_of_commands_has_the_first_line_of_each() {
+  assert OUTER.help([]).split("\n").drop(5).take(3)
+    == ["Commands:", "  inner  Inner.", "  help   Print the help of a command"]
+}
+
+# ---- Wide characters ----
+
+type Asshuku(input: List[String], output: Option[String], level: Int) derive Shaped, Decode
+
+const ASSHUKU: Command[Asshuku] = Lib.command(
+  "asshuku",
+  "ファイルを 1 つにまとめて圧縮する．",
+  [
+    positional(
+      "input",
+      "まとめるファイル．ディレクトリを渡すと，その中のファイルを全部まとめる．隠しファイルは含めない．",
+    ).value_name("入力"),
+    option("output", "書き出す先．省くと標準出力に書く").short("o").value_name("ファイル"),
+    option(
+      "level",
+      "1（速い）から 9（小さい）まで．大きいほど時間がかかり，書き出すファイルは小さくなる",
+    ).short("l").default("6"),
+  ],
+)
+
+@test
+fn wide_characters_are_aligned_and_wrapped() {
+  assert ASSHUKU.help([])
+    == text(
+      [
+        "ファイルを 1 つにまとめて圧縮する．",
+        "",
+        "Usage: asshuku [OPTIONS] [入力]...",
+        "",
+        "Arguments:",
+        "  [入力]...  まとめるファイル．ディレクトリを渡すと，その中のファイルを全部まと",
+        "             める．隠しファイルは含めない．",
+        "",
+        "Options:",
+        "  -o, --output <ファイル>  書き出す先．省くと標準出力に書く",
+        "  -l, --level <LEVEL>      1（速い）から 9（小さい）まで．大きいほど時間がかか",
+        "                           り，書き出すファイルは小さくなる [default: 6]",
+        "  -h, --help               Print help",
+      ],
+    )
+  assert ASSHUKU.help([]).split("\n").all(|line| Layout.columns(line) <= 80)
+}
+
+type Seconds(value: Int)
+
+impl Seconds: Shaped {
+  fn shape_in(proxy, visiting) { Shape.description(Shape.Int, "Timeout in seconds") }
+}
+
+impl Seconds: Decode {
+  fn from_dynamic(d) { Seconds(value: Dynamic.int(d)) }
+}
+
+type Limits(wait: Option[Seconds], time: List[Seconds]) derive Shaped, Decode
+
+@test
+fn an_optional_or_repeated_value_keeps_its_description() {
+  cmd: Command[Limits] = Lib.command("limits", "", [])
+  assert cmd.help([]).split("Timeout in seconds").length() == 3
+}
