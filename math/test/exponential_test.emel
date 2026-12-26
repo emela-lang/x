@@ -1,0 +1,169 @@
+# The expected values are the exact ones rounded to the nearest Float. They were computed with 1300
+# bits by mpmath 1.4.1.
+
+import Lib
+import Lib.{E}
+import Support
+import Support.{INFINITY, NAN}
+
+const EXP_VALUES: List[(Float, Float)] = [
+  (1.0, 2.718281828459045),
+  (-1.0, 0.36787944117144233),
+  (1.0e-9, 1.000000001),
+  (0.3, 1.3498588075760032),
+  (0.34657359027997264, 1.414213562373095),
+  (0.3465735902799727, 1.4142135623730951),
+  (-0.3465735902799727, 0.7071067811865475),
+  (1.0397207708399179, 2.82842712474619),
+  (10.0, 22026.465794806718),
+  (-20.5, 1.2501528663867426e-9),
+  (100.0, 2.6881171418161356e43),
+  (-300.0, 5.148200222412013e-131),
+  (709.782712893384, 1.7976931348622732e308),
+  (-708.3964185322641, 2.2250738585072626e-308),
+  (-708.4, 2.217119081664265e-308),
+  (-720.25, 1.5827029403e-313),
+  (-740.0, 4.2e-322),
+  (-745.1332191019411, 5.0e-324),
+]
+
+const EXPM1_VALUES: List[(Float, Float)] = [
+  (1.0e-20, 1.0e-20),
+  (1.2e-16, 1.2e-16),
+  (1.0e-9, 1.0000000005000001e-9),
+  (-1.0e-9, -9.999999995e-10),
+  (0.0001, 0.00010000500016667084),
+  (0.1, 0.10517091807564763),
+  (-0.1, -0.09516258196404043),
+  (0.34657359027997264, 0.41421356237309503),
+  (0.3465735902799727, 0.4142135623730951),
+  (-0.3465735902799727, -0.2928932188134525),
+  (0.5, 0.6487212707001282),
+  (1.0, 1.7182818284590453),
+  (-1.0, -0.6321205588285577),
+  (10.0, 22025.465794806718),
+  (-30.0, -0.9999999999999064),
+  (39.99999999999999, 2.353852668370183e17),
+  (40.0, 2.3538526683702e17),
+  (-36.0, -0.9999999999999998),
+  (709.782712893384, 1.7976931348622732e308),
+]
+
+const EXP2_VALUES: List[(Float, Float)] = [
+  (0.5, 1.4142135623730951),
+  (-0.5, 0.7071067811865476),
+  (1.0e-9, 1.000000000693147),
+  (0.3, 1.2311444133449163),
+  (-0.3, 0.8122523963562356),
+  (10.25, 1217.7480857627863),
+  (-33.3, 9.455862412651036e-11),
+  (500.7, 5.31763873094723e150),
+  (1023.9999999999999, 1.7976931348621742e308),
+  (-1022.5, 1.5733648139913585e-308),
+  (-1050.3, 6.7327976e-317),
+  (-1074.9999999999998, 5.0e-324),
+]
+
+@test
+fn exponentials_are_within_a_place() {
+  assert Support.far(EXP_VALUES, 1.0, Lib.exp) == []
+  assert Support.far(EXPM1_VALUES, 1.0, Lib.expm1) == []
+  assert Support.far(EXP2_VALUES, 1.0, Lib.exp2) == []
+}
+
+const EXP_NEAREST: List[(Float, Float)] = [
+  # Rounded to 53 bits first, this result would be another one.
+  (-722.0459395752, 2.6268348045e-314),
+  (-157.8992216007, 2.66219192624747e-69),
+  (-0.1134818758609, 0.8927203760528366),
+  (0.8470246101787, 2.332695836615514),
+  (29.03147780786, 4057052366905.841),
+]
+
+const EXPM1_NEAREST: List[(Float, Float)] = [
+  (-8.391123200782, -0.9997731276879621),
+  (2.507268319937e-8, 2.5072683513689722e-8),
+  (4.854073227268, 127.26176660734069),
+  (14.91709679331, 3008934.1197322197),
+  (19.41589769765, 270531119.48851854),
+  (30.23167132712, 13472495154829.969),
+  (276.8014783075, 1.634385917568937e120),
+  (579.4757241959, 4.603725441901846e251),
+  (652.9071215662, 3.5806353218981126e283),
+]
+
+const EXP2_NEAREST: List[(Float, Float)] = [
+  (-1059.418063897, 1.2117e-319),
+  # Rounded to 53 bits first, this result would be another one.
+  (-1034.616216723, 3.543926988164e-312),
+  (-411.356846235, 1.4765574919521278e-124),
+  (0.01618496774295, 1.0112817288385534),
+  (594.8443493525, 1.1641043345277393e179),
+]
+
+# At these arguments the functions give the nearest value, and a small mistake does not.
+@test
+fn hard_arguments_give_the_nearest_value() {
+  assert Support.far(EXP_NEAREST, 0.0, Lib.exp) == []
+  assert Support.far(EXPM1_NEAREST, 0.0, Lib.expm1) == []
+  assert Support.far(EXP2_NEAREST, 0.0, Lib.exp2) == []
+}
+
+@test
+fn exp2_of_an_integer_is_exact() {
+  assert inexact(0, 1.0, 1023, 1, 2.0) == []
+  assert inexact(0, 1.0, -1074, -1, 0.5) == []
+}
+
+# The integers from `n`, whose power is `power`, to `last` for which `exp2` does not give the power.
+fn inexact(n: Int, power: Float, last: Int, step: Int, factor: Float) -> List[Int] {
+  rest = if n == last { [] } else { inexact(n + step, power * factor, last, step, factor) }
+  if Lib.exp2(Float.from_int(n)) == power { rest } else { [n, ..rest] }
+}
+
+@test
+fn exponentials_at_the_edges() {
+  assert Lib.exp(0.0) == 1.0
+  assert Lib.exp(-0.0) == 1.0
+  assert Lib.exp(1.0) == E
+  assert Lib.exp(INFINITY) == INFINITY
+  assert Support.is_zero(Lib.exp(-INFINITY), 1.0)
+  assert Float.is_nan(Lib.exp(NAN))
+  assert Support.is_zero(Lib.expm1(0.0), 1.0)
+  assert Support.is_zero(Lib.expm1(-0.0), -1.0)
+  assert Lib.expm1(5.0e-324) == 5.0e-324
+  assert Lib.expm1(INFINITY) == INFINITY
+  assert Lib.expm1(-INFINITY) == -1.0
+  assert Float.is_nan(Lib.expm1(NAN))
+  assert Lib.exp2(-0.0) == 1.0
+  assert Lib.exp2(INFINITY) == INFINITY
+  assert Support.is_zero(Lib.exp2(-INFINITY), 1.0)
+  assert Float.is_nan(Lib.exp2(NAN))
+}
+
+# The tables hold the last arguments before these.
+@test
+fn exponentials_overflow_and_underflow_where_the_exact_value_does() {
+  assert Lib.exp(709.7827128933841) == INFINITY
+  assert Lib.exp(1.0e300) == INFINITY
+  assert Support.is_zero(Lib.exp(-745.1332191019412), 1.0)
+  assert Support.is_zero(Lib.exp(-1.0e300), 1.0)
+  assert Lib.expm1(709.7827128933841) == INFINITY
+  assert Lib.expm1(-1.0e300) == -1.0
+  assert Lib.exp2(1024.0) == INFINITY
+  assert Lib.exp2(1.0e300) == INFINITY
+  assert Support.is_zero(Lib.exp2(-1075.0), 1.0)
+  assert Support.is_zero(Lib.exp2(-1.0e300), 1.0)
+}
+
+@test
+fn exponentials_do_not_decrease_where_the_formula_changes() {
+  # The multiples of ln(2) that are nearest to `x` change here.
+  halves = [0.34657359027997264, 1.0397207708399179, 2.4260151319598084, 346.2270166896927]
+  assert Support.falls(halves, Lib.exp) == []
+  assert Support.falls(halves, |x| -Lib.exp(-x)) == []
+  assert Support.falls([1.1102230246251565e-16, 40.0, ..halves], Lib.expm1) == []
+  assert Support.falls([1.1102230246251565e-16, 40.0, ..halves], |x| -Lib.expm1(-x)) == []
+  assert Support.falls([0.5, 1.5, 31.5, 1000.5], Lib.exp2) == []
+  assert Support.falls([0.5, 1.5, 31.5, 1000.5, 1022.0], |x| -Lib.exp2(-x)) == []
+}

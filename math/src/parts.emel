@@ -1,0 +1,116 @@
+# Taking a Float apart and putting it together by multiplication, since its bits cannot be read.
+
+## `x` rounded to 26 bits, so that the product of two such values is exact.
+pub fn high(x: Float) -> Float {
+  t = 134217729.0 * x
+  t - (t - x)
+}
+
+## `(k, m)` for which `x` is `2^k * m` and `m` is from sqrt(1/2) to sqrt(2), for a finite `x` above
+## 0.
+pub fn normalize(x: Float) -> (Int, Float) {
+  if x >= 0.7071067811865476 && x < 1.4142135623730951 { (0, x) } else { normalize_from(x, 0) }
+}
+
+# `normalize(x)` with `k` added to the exponent. All products are by powers of 2, and exact. Below
+# 2^32, each step halves what may be left of the exponent. It chooses between values, since a
+# processor cannot predict branches for arguments of many sizes.
+fn normalize_from(x: Float, k: Int) -> (Int, Float) {
+  if x >= 4294967296.0 {
+    # 2^32
+    if x >= 1.157920892373162e77 {
+      # 2^256
+      normalize_from(x * 8.636168555094445e-78, k + 256)
+    } else {
+      normalize_from(x * 2.3283064365386963e-10, k + 32)
+    }
+  } else if x < 1.0 {
+    if x < 8.636168555094445e-78 {
+      normalize_from(x * 1.157920892373162e77, k - 256)
+    } else {
+      normalize_from(x * 4294967296.0, k - 32)
+    }
+  } else {
+    x4 = if x >= 65536.0 { x * 0.0000152587890625 } else { x }
+    k4 = if x >= 65536.0 { k + 16 } else { k }
+    x3 = if x4 >= 256.0 { x4 * 0.00390625 } else { x4 }
+    k3 = if x4 >= 256.0 { k4 + 8 } else { k4 }
+    x2 = if x3 >= 16.0 { x3 * 0.0625 } else { x3 }
+    k2 = if x3 >= 16.0 { k3 + 4 } else { k3 }
+    x1 = if x2 >= 4.0 { x2 * 0.25 } else { x2 }
+    k1 = if x2 >= 4.0 { k2 + 2 } else { k2 }
+    if x1 >= 2.8284271247461903 {
+      (k1 + 2, x1 * 0.25)
+    } else if x1 >= 1.4142135623730951 {
+      (k1 + 1, x1 * 0.5)
+    } else {
+      (k1, x1)
+    }
+  }
+}
+
+## `2^n`, for an `n` from -1022 to 1023.
+pub fn power_of_two(n: Int) -> Float {
+  if n >= -31 && n <= 31 {
+    small_power_of_two(n)
+  } else {
+    # The power of 32 of `2^(n / 32)`, and the rest.
+    a = small_power_of_two(n / 32)
+    a2 = a * a
+    a4 = a2 * a2
+    a8 = a4 * a4
+    a16 = a8 * a8
+    a16 * a16 * small_power_of_two(n % 32)
+  }
+}
+
+# For an `n` from -31 to 31. An Int holds `-2^31` but not `2^31`, so `-1` is shifted.
+fn small_power_of_two(n: Int) -> Float {
+  if n >= 0 {
+    -Float.from_int(Int.shift_left(-1, n))
+  } else {
+    Float.from_int(Int.shift_left(-1, n + 31)) * -4.656612873077393e-10
+  }
+}
+
+## `x * 2^n`, rounded only if it is subnormal, for an `x` from 1/2 to 2 and an `n` from -1076 to
+## 1025.
+pub fn scale(x: Float, n: Int) -> Float {
+  if n >= -31 && n <= 31 {
+    x * small_power_of_two(n)
+  } else {
+    # `2^n` may be too large or too small for a Float, but its halves are not.
+    half = n / 2
+    x * power_of_two(half) * power_of_two(n - half)
+  }
+}
+
+## `(high + low) * 2^n` rounded once, with `abs(high) >= abs(low)` and the magnitude of their
+## sum and the exponent in the range of `scale`.
+pub fn scale_sum(high: Float, low: Float, n: Int) -> Float {
+  sum = high + low
+  if n > -1022 || n == -1022 && Float.abs(sum) > 1.0 {
+    scale(sum, n)
+  } else {
+    # FastTwoSum recovers the exact part lost when rounding to 53 bits. Its sign decides which
+    # side of a subnormal midpoint the original sum was on.
+    tail = high - sum + low
+    if sum < 0.0 { -subnormal(-sum, -tail, n) } else { subnormal(sum, tail, n) }
+  }
+}
+
+# In units of 2^-1074, every midpoint below the smallest normal is exactly representable.
+# Round the leading part to an integer, correcting only a midpoint with a nonzero tail.
+fn subnormal(sum: Float, tail: Float, n: Int) -> Float {
+  units = sum * power_of_two(n + 1074)
+  nearest = units + 4503599627370496.0 - 4503599627370496.0
+  gap = units - nearest
+  rounded = if gap == 0.5 && tail > 0.0 {
+    nearest + 1.0
+  } else if gap == -0.5 && tail < 0.0 {
+    nearest - 1.0
+  } else {
+    nearest
+  }
+  rounded * 5.0e-324
+}

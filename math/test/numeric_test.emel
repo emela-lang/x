@@ -64,4 +64,7 @@ fn real_gives_the_rest_of_the_functions_of_lib() {
   assert Real.asin(b) == Lib.asin(b)
   assert Real.acos(b) == Lib.acos(b)
   assert Real.atan(b) == Lib.atan(b)
+  assert Real.exp(b) == Lib.exp(b)
+  assert Real.log(b) == Lib.log(b)
+  assert Real.pow(a, b) == Lib.pow(a, b)
 }
