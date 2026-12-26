@@ -1,0 +1,387 @@
+// Host functions of SystemUdp (lib.emel) on JS, over `node:dgram`.
+//
+// A registry holds the sockets of one SystemUdp in slots. The program names a socket by its slot
+// and its serial number; the serial of a slot changes when its socket is closed, so a handle of a
+// closed socket is recognized after the slot has been used again.
+//
+// Node gives datagrams as events. They go into a queue of the socket, which holds as many bytes as
+// the receive buffer that was asked for; what does not fit is dropped and counted, as the system
+// does with its own buffer. `take` takes from the queue without waiting, and `waitDatagram` only
+// waits until there is something to take, so an interrupted wait loses nothing.
+//
+// The numbers that say how a function ended are explained by `raise_open` and `raise_send`.
+
+const dgram = globalThis.process?.getBuiltinModule?.("node:dgram");
+const dns = globalThis.process?.getBuiltinModule?.("node:dns");
+const net = globalThis.process?.getBuiltinModule?.("node:net");
+const os = globalThis.process?.getBuiltinModule?.("node:os");
+const linux = globalThis.process?.platform === "linux";
+
+const OK = 0;
+const WAIT = 1;
+const CLOSED = 2;
+const INVALID = 8;
+/** This and more is any other error, whose name `describe` tells. */
+const FAILED = 1000;
+
+const CODES = {
+  EADDRINUSE: 3,
+  EADDRNOTAVAIL: 4,
+  ENODEV: 4,
+  EACCES: 5,
+  EPERM: 5,
+  EMSGSIZE: 6,
+  ENETUNREACH: 7,
+  EHOSTUNREACH: 7,
+  ENETDOWN: 7,
+  EHOSTDOWN: 7,
+  ERR_SOCKET_DGRAM_NOT_RUNNING: CLOSED,
+};
+
+/** What a datagram counts in the queue beyond its bytes, so that empty ones count too. */
+const OVERHEAD = 256;
+/** The largest datagram and some room: a send buffer below it refuses large datagrams (macOS). */
+const SEND_BUFFER = 128 * 1024;
+
+let registries = 0;
+let serials = 0;
+
+export const openRegistry = () => ({
+  id: ++registries,
+  slots: [],
+  free: [],
+  data: undefined,
+  host: "",
+  port: 0,
+});
+
+export const registryId = (registry) => registry.id;
+
+export function releaseRegistry(registry) {
+  for (const s of registry.slots) if (s !== undefined) shut(registry, s);
+}
+
+/** The names of the errors that have no number of their own, by number less FAILED. */
+const names = [];
+
+export const describe = (code) =>
+  names[code - FAILED] ?? Object.keys(CODES).find((key) => CODES[key] === code) ?? `error ${code}`;
+
+const code = (e) => {
+  const known = CODES[e?.code];
+  if (known !== undefined) return known;
+  const name = e?.code ?? e?.message ?? String(e);
+  const at = names.indexOf(name);
+  return FAILED + (at >= 0 ? at : names.push(name) - 1);
+};
+
+/** The addresses are numeric already: calls back at once, so that `bind` and `send` do not wait. */
+const lookup = (host, options, done) => {
+  const callback = typeof options === "function" ? options : done;
+  callback(null, host, host.includes(":") ? 6 : 4);
+};
+
+// A misspelled interface can otherwise silently select the default route.
+function knownZone(host) {
+  const at = host.indexOf("%");
+  if (at === -1) return true;
+  const zone = host.slice(at + 1);
+  if (/^[0-9]+$/.test(zone)) return true;
+  try {
+    return Object.hasOwn(os.networkInterfaces(), zone);
+  } catch {
+    return false;
+  }
+}
+
+const find = (registry, slot, serial) => {
+  const s = registry.slots[slot];
+  return s !== undefined && s.serial === serial && !s.closed ? s : undefined;
+};
+
+// ---- Opening ----
+
+export function startBind(registry, host, port, receiveBuffer, shared, broadcast, from, hops, loopback) {
+  const slot = registry.free.pop() ?? registry.slots.length;
+  const s = {
+    slot,
+    serial: ++serials,
+    socket: undefined,
+    six: net.isIPv6(host),
+    claimed: false,
+    closed: false,
+    settled: false,
+    result: OK,
+    queue: [],
+    head: 0,
+    size: 0,
+    limit: 0,
+    dropped: 0,
+    failure: undefined,
+    waiting: new Set(),
+    opening: undefined,
+  };
+  registry.slots[slot] = s;
+  if (!net.isIP(host) || !knownZone(host) || !knownZone(from)) {
+    s.settled = true;
+    s.result = INVALID;
+    return slot;
+  }
+  s.socket = dgram.createSocket({ type: s.six ? "udp6" : "udp4", reuseAddr: shared, lookup });
+  s.settle = (result) => {
+    if (s.settled) return;
+    s.settled = true;
+    s.result = result;
+    s.opening?.();
+    s.opening = undefined;
+  };
+  s.socket.on("error", (e) => {
+    if (s.closed) return;
+    if (!s.settled) {
+      s.settle(code(e));
+    } else if (CODES[e?.code] !== 7 && e?.code !== "ECONNREFUSED") {
+      // Errors of earlier sends that come back while receiving say nothing about receiving.
+      s.failure = e;
+      wake(s);
+    }
+  });
+  s.socket.on("listening", () => {
+    if (s.closed) {
+      s.socket.close();
+      return;
+    }
+    try {
+      s.limit = resize(s.socket, receiveBuffer);
+      if (s.socket.getSendBufferSize() < SEND_BUFFER) s.socket.setSendBufferSize(SEND_BUFFER);
+      if (broadcast) s.socket.setBroadcast(true);
+      if (from !== "") s.socket.setMulticastInterface(from);
+      s.socket.setMulticastTTL(hops);
+      s.socket.setMulticastLoopback(loopback);
+      s.settle(OK);
+    } catch (e) {
+      s.settle(code(e));
+    }
+  });
+  s.socket.on("message", (data, info) => {
+    if (s.closed) return;
+    const cost = data.length + OVERHEAD;
+    if (s.size + cost > s.limit && s.size > 0) {
+      s.dropped++;
+      return;
+    }
+    s.queue.push(data, info);
+    s.size += cost;
+    wake(s);
+  });
+  try {
+    s.socket.bind({ address: host, port, exclusive: true });
+  } catch (e) {
+    s.settle(code(e));
+  }
+  return slot;
+}
+
+/** Sets the receive buffer to `wanted`, or to the largest that the system accepts. */
+function resize(socket, wanted) {
+  const granted = () => (linux ? socket.getRecvBufferSize() / 2 : socket.getRecvBufferSize());
+  if (wanted === 0) return granted();
+  const set = (n) => {
+    try {
+      socket.setRecvBufferSize(n);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!set(wanted)) {
+    let low = granted();
+    let high = wanted;
+    while (high - low > 4096) {
+      const middle = Math.floor((low + high) / 2);
+      if (set(middle)) low = middle;
+      else high = middle;
+    }
+  }
+  return granted();
+}
+
+export function waitBound(registry, slot, signal) {
+  const s = registry.slots[slot];
+  if (s.settled || signal?.aborted) return undefined;
+  return new Promise((resolve) => {
+    s.opening = () => {
+      signal?.removeEventListener("abort", s.opening);
+      resolve();
+    };
+    signal?.addEventListener("abort", s.opening, { once: true });
+  });
+}
+
+export function opened(registry, slot) {
+  const s = registry.slots[slot];
+  if (s.result === OK) {
+    const { address, port } = s.socket.address();
+    registry.host = plain(address);
+    registry.port = port;
+  }
+  return s.result;
+}
+
+export function join(registry, slot, group, through) {
+  const s = registry.slots[slot];
+  const [address, zone, more] = group.split("%");
+  if (more !== undefined || (zone !== undefined && (!s.six || !zone))) return INVALID;
+  if (!net.isIP(address) || !knownZone(group)) return INVALID;
+  if (net.isIPv6(address) !== s.six) return INVALID;
+  try {
+    if (s.six) s.socket.addMembership(address, zone === undefined ? undefined : `::%${zone}`);
+    else s.socket.addMembership(address, through === "" ? undefined : through);
+    return OK;
+  } catch (e) {
+    return e?.code === "EINVAL" ? INVALID : code(e);
+  }
+}
+
+export const receiveBuffer = (registry, slot) => registry.slots[slot].limit;
+
+export function claim(registry, slot) {
+  registry.slots[slot].claimed = true;
+  return registry.slots[slot].serial;
+}
+
+export function abandon(registry, slot) {
+  const s = registry.slots[slot];
+  if (s !== undefined && !s.claimed) shut(registry, s);
+}
+
+// ---- Receiving ----
+
+/** An IPv4 address that arrived on an IPv6 socket, as IPv4. */
+const plain = (address) => (address.startsWith("::ffff:") && address.includes(".") ? address.slice(7) : address);
+
+function wake(s) {
+  if (s.waiting.size === 0) return;
+  // All of them: one that is interrupted before it runs would otherwise swallow the wake-up.
+  const waiting = [...s.waiting];
+  s.waiting.clear();
+  for (const resolve of waiting) resolve();
+}
+
+export function take(registry, slot, serial) {
+  const s = find(registry, slot, serial);
+  if (s === undefined) return CLOSED;
+  if (s.head < s.queue.length) {
+    const data = s.queue[s.head];
+    const info = s.queue[s.head + 1];
+    s.queue[s.head] = s.queue[s.head + 1] = undefined;
+    s.head += 2;
+    if (s.head === s.queue.length) {
+      s.queue.length = 0;
+      s.head = 0;
+    } else if (s.head > 2048 && s.head * 2 > s.queue.length) {
+      s.queue.splice(0, s.head);
+      s.head = 0;
+    }
+    s.size -= data.length + OVERHEAD;
+    registry.data = data;
+    registry.host = s.six ? plain(info.address) : info.address;
+    registry.port = info.port;
+    return OK;
+  }
+  if (s.failure !== undefined) {
+    const e = s.failure;
+    s.failure = undefined;
+    return code(e);
+  }
+  return WAIT;
+}
+
+export function takenData(registry) {
+  const data = registry.data;
+  registry.data = undefined;
+  return data;
+}
+export const takenHost = (registry) => registry.host;
+export const takenPort = (registry) => registry.port;
+
+export function waitDatagram(registry, slot, serial, signal) {
+  const s = find(registry, slot, serial);
+  if (s === undefined || s.head < s.queue.length || s.failure !== undefined || signal?.aborted) return undefined;
+  return new Promise((resolve) => {
+    const finish = () => {
+      s.waiting.delete(finish);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    s.waiting.add(finish);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
+// ---- Sending ----
+
+/** `node:dgram` tells how a send ended only through a callback. */
+export const sendNow = () => WAIT;
+
+export function sendLater(registry, slot, serial, data, host, port) {
+  const s = find(registry, slot, serial);
+  if (s === undefined) return CLOSED;
+  const family = net.isIP(host);
+  if (family === 0 || (family === 6 && (!s.six || !knownZone(host)))) return INVALID;
+  return new Promise((resolve) => {
+    try {
+      const to = s.six && family === 4 ? `::ffff:${host}` : host;
+      s.socket.send(data, port, to, (e) => resolve(e ? code(e) : OK));
+    } catch (e) {
+      resolve(code(e));
+    }
+  });
+}
+
+export function resolve(registry, slot, serial, host) {
+  const s = find(registry, slot, serial);
+  if (s === undefined) return "closed|";
+  const family = net.isIP(host);
+  if (family === 4 || (family === 6 && s.six && knownZone(host))) return `found|${host}`;
+  if (host.includes(":") || host.includes("%")) return "missing|";
+  return new Promise((done) => {
+    dns.lookup(host, { family: s.six ? 0 : 4 }, (e, address) => {
+      if (!e) done(`found|${plain(address)}`);
+      else if (e.code === "ENOTFOUND" || e.code === "EAI_NONAME" || e.code === "EAI_NODATA") done("missing|");
+      else done(`failed|${e.code}`);
+    });
+  });
+}
+
+// ---- Losses ----
+
+// Node exposes the user-space queue only. The kernel may have dropped more.
+export const countsLosses = () => false;
+
+export function lost(registry, slot, serial) {
+  const s = find(registry, slot, serial);
+  return s === undefined ? -1 : Math.min(0x7fffffff, s.dropped);
+}
+
+// ---- Closing ----
+
+export function close(registry, slot, serial) {
+  const s = find(registry, slot, serial);
+  if (s !== undefined) shut(registry, s);
+}
+
+function shut(registry, s) {
+  s.closed = true;
+  registry.slots[s.slot] = undefined;
+  registry.free.push(s.slot);
+  s.opening?.();
+  s.opening = undefined;
+  try {
+    s.socket?.close();
+  } catch {
+    // It never got as far as being open.
+  }
+  s.queue = [];
+  s.head = 0;
+  wake(s);
+}

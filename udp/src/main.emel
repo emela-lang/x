@@ -1,0 +1,27 @@
+# Port zero keeps the example independent of other programs on this machine.
+import Std.Bytes.{Bytes}
+import Std.Console.{Console}
+import Std.Process.{Process}
+import Std.Task.{Task}
+import Lib
+import Lib.{SystemUdp}
+
+fn main() {
+  with Process, SystemUdp {
+    console <- Console
+    Lib.with_socket("127.0.0.1", 0, Lib.options(), |server| {
+      Lib.with_socket("127.0.0.1", 0, Lib.options(), |client| {
+        reply = Task.timeout(2000, || {
+          client.send(Bytes.encode_utf8("ping"), server.address())
+          request = server.receive()
+          server.send(request.data, request.from)
+          client.receive()
+        })
+        reply match {
+          Some(packet) -> console.print_line(packet.data.decode_utf8().or("?"))
+          None         -> console.print_error_line("timeout")
+        }
+      })
+    })
+  }
+}
