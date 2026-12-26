@@ -1,0 +1,154 @@
+# The zlib format (RFC 1950). The streams were made by zlib 1.3.1:
+#
+#   python3 -c 'import zlib; print(zlib.compress(b"hello, hello, hello!\n", LEVEL).hex())'
+#
+# and the one with a dictionary by `zlib.compressobj(zdict=b"hello, world!\n")`.
+
+import Std.Bytes.{Bytes}
+import Lib.{
+  BadBlock,
+  BadChecksum,
+  BadHeader,
+  Best,
+  Default,
+  Fast,
+  NeedsDictionary,
+  Stored,
+  TrailingData,
+  Truncated,
+}
+import Lib
+import Support.{Fine, Invalid, Larger, Outcome, filled, from_ints, hex, lines, noise, outcome, text}
+
+const HELLO: Bytes = hex(["789ccb48cdc9c9d751c840a214b900521e0700"])
+
+const WITH_DICTIONARY: Bytes = hex(["78bb26b204b4cb80f09029452e00521e0700"])
+
+# The Adler-32 of the dictionary, 0x26b204b4.
+const ID: Int = 649200820
+
+fn hello() -> Bytes {
+  text("hello, hello, hello!\n")
+}
+
+fn dictionary() -> Bytes {
+  text("hello, world!\n")
+}
+
+fn unpack(data: Bytes) -> Outcome {
+  outcome(|| Lib.decompress_zlib(data, 100000))
+}
+
+fn unpack_with(data: Bytes, dictionary: Bytes) -> Outcome {
+  outcome(|| Lib.decompress_zlib_with_dictionary(data, 100000, dictionary))
+}
+
+@test
+fn reads_what_zlib_writes() {
+  assert unpack(HELLO) == Fine(hello())
+  stored = "7801011500eaff68656c6c6f2c2068656c6c6f2c2068656c6c6f210a521e0700"
+  assert unpack(hex([stored])) == Fine(hello())
+  assert unpack(hex(["7801cb48cdc9c9d751c840a214b900521e0700"])) == Fine(hello())
+  assert unpack(hex(["78dacb48cdc9c9d751c840a214b900521e0700"])) == Fine(hello())
+  assert unpack(hex(["789c030000000001"])) == Fine(Bytes.empty())
+}
+
+@test
+fn reads_what_zlib_writes_with_a_dictionary() {
+  assert unpack_with(WITH_DICTIONARY, dictionary()) == Fine(hello())
+  # The data does not say that it needs one.
+  assert unpack_with(HELLO, dictionary()) == Fine(hello())
+}
+
+@test
+fn names_the_dictionary_that_is_missing() {
+  assert unpack(WITH_DICTIONARY) == Invalid(NeedsDictionary(ID), 2)
+  assert unpack_with(WITH_DICTIONARY, text("hello")) == Invalid(NeedsDictionary(ID), 2)
+}
+
+@test
+fn refuses_a_header_that_breaks_a_rule() {
+  method = BadHeader("this is not zlib data with DEFLATE")
+  assert unpack(text("not zlib")) == Invalid(method, 0)
+  # The start of a gzip file, and a window of 64 KiB.
+  assert unpack(hex(["1f8b"])) == Invalid(method, 0)
+  assert unpack(hex(["881c"])) == Invalid(method, 0)
+  check = BadHeader("the check of the zlib header does not match")
+  assert unpack(hex(["789d"])) == Invalid(check, 1)
+}
+
+@test
+fn refuses_what_does_not_match_the_data() {
+  data = HELLO.slice(0, HELLO.size() - 1).append(hex(["01"]))
+  assert unpack(data) == Invalid(BadChecksum, 15)
+}
+
+@test
+fn refuses_data_after_the_end() {
+  assert unpack(HELLO.append(hex(["00"]))) == Invalid(TrailingData, 19)
+}
+
+@test
+fn notices_the_end_of_the_data_at_every_byte() {
+  others = List.range(0, HELLO.size()).filter(|n| {
+    unpack(HELLO.slice(0, n)) != Invalid(Truncated, n)
+  })
+  assert others == []
+  # The identifier of the dictionary is at the bytes 2 to 5.
+  cut = |n| unpack_with(WITH_DICTIONARY.slice(0, n), dictionary())
+  assert List.range(0, WITH_DICTIONARY.size()).filter(|n| cut(n) != Invalid(Truncated, n)) == []
+}
+
+@test
+fn stops_at_the_limit() {
+  assert Lib.decompress_zlib(HELLO, limit: 21) == hello()
+  assert outcome(|| Lib.decompress_zlib(HELLO, limit: 20)) == Larger(20)
+  # The dictionary does not count.
+  assert Lib.decompress_zlib_with_dictionary(WITH_DICTIONARY, 21, dictionary()) == hello()
+}
+
+@test
+fn writes_the_header_of_the_level() {
+  start = |level| Lib.compress_zlib(hello(), level).slice(0, 2)
+  assert start(Stored) == hex(["7801"])
+  assert start(Fast) == hex(["7801"])
+  assert start(Default) == hex(["789c"])
+  assert start(Best) == hex(["78da"])
+  with_dictionary = Lib.compress_zlib_with_dictionary(hello(), Default, dictionary())
+  assert with_dictionary.slice(0, 6) == hex(["78bb26b204b4"])
+}
+
+@test
+fn a_dictionary_makes_the_result_smaller() {
+  data = lines(20)
+  small = Lib.compress_zlib_with_dictionary(data, Default, lines(20))
+  assert small.size() * 5 < Lib.compress_zlib(data, Default).size()
+  assert unpack_with(small, lines(20)) == Fine(data)
+  assert unpack_with(Lib.compress_zlib_with_dictionary(data, Stored, lines(3)), lines(3))
+    == Fine(data)
+}
+
+@test
+fn only_the_end_of_a_long_dictionary_is_used() {
+  # The data is there again at the start of the last 32 KiB of the dictionary, where a match of 5
+  # bytes stands for it, and one byte earlier, where it is out of reach.
+  other = from_ints(noise(1, 32768 - 100, 256))
+  data = from_ints(noise(2, 100, 256))
+  sizes = [Bytes.empty(), text("-")].map(|more| {
+    long = Bytes.concat([from_ints(noise(3, 5000, 256)), data, other, more])
+    packed = Lib.compress_zlib_with_dictionary(data, Default, long)
+    assert unpack_with(packed, long) == Fine(data)
+    packed.size()
+  })
+  assert sizes == [2 + 4 + 5 + 4, 2 + 4 + 5 + 100 + 4]
+}
+
+@test
+fn the_window_in_the_header_can_be_smaller_than_32768() {
+  # A stored block of zeros, then a match of length 3 at distance 32768.
+  # Only the first two bytes differ. Both headers have a valid FCHECK.
+  body = Bytes.concat([hex(["000080ff7f"]), filled(0, 32768), hex(["03deff0f00", "80030001"])])
+  assert unpack(hex(["7801"]).append(body)) == Fine(filled(0, 32771))
+  assert unpack(hex(["081d"]).append(body))
+    == Invalid(BadBlock("a match goes back 32768 bytes, beyond the window of 256 bytes"), 32776)
+}

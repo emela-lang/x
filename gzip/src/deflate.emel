@@ -1,0 +1,486 @@
+# The encoder of DEFLATE (RFC 1951).
+
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+import Huffman
+import Symbols.{
+  DISTANCE_BASES,
+  DISTANCE_EXTRAS,
+  END_OF_BLOCK,
+  FIXED_DISTANCE_LENGTHS,
+  FIXED_LITERAL_LENGTHS,
+  LENGTH_BASES,
+  LENGTH_EXTRAS,
+  LENGTHS_ORDER,
+  repeat,
+}
+
+## How hard to look for repetitions. At a position, `chain` earlier positions are tried. A match of
+## `nice` bytes is taken at once, and one of fewer than `lazy` bytes only if the next position does
+## not have a longer one.
+pub type Effort(chain: Int, lazy: Int, nice: Int)
+
+# The most bytes in a block: what a stored block holds.
+const BLOCK: Int = 65535
+
+const WINDOW: Int = 32768
+
+const LAST: Int = 32767
+
+const LONGEST_MATCH: Int = 258
+
+# The text that matches are looked for in: a block after at most `WINDOW` bytes before it.
+# `links[i]` is the distance back to the last position before `i` with the same hash of 3 bytes,
+# more than `WINDOW` if there is none. `heads` has the offset in the input of the last position with
+# each hash.
+type Text(bytes: Array[Int], links: Array[Int], heads: Array[Int])
+
+# The bits that do not fill a byte yet.
+type Rest(bits: Int, count: Int)
+
+## What is in `data` from the offset `from` on, in blocks that are not compressed.
+pub fn store(data: Bytes, from: Int) -> Bytes {
+  loop go(at: from, out: []) {
+    to = end_of_block(data, at)
+    (pieces, _) = stored(data, at, to, Rest(bits: 0, count: 0))
+    all = pieces.append(out)
+    if to == data.size() { Bytes.concat(all.reverse()) } else { go(to, all) }
+  }
+}
+
+## Compresses what is in `data` from the offset `from` on. The bytes before it are a dictionary.
+pub fn deflate(data: Bytes, from: Int, effort: Effort) -> Bytes {
+  nothing = Text(
+    bytes: Array.empty(),
+    links: Array.empty(),
+    heads: repeat(-WINDOW - 1, table_size(data.size())),
+  )
+  before = extended(nothing, data, Int.max(from - WINDOW, 0), from)
+  loop go(at: from, before:, rest: Rest(bits: 0, count: 0), out: []) {
+    to = end_of_block(data, at)
+    text = extended(before, data, at, to)
+    (pieces, after) = block(data, at, to, tokens(text, to - at, effort), rest)
+    all = pieces.append(out)
+    if to == data.size() {
+      Bytes.concat([padding(after), ..all].reverse())
+    } else {
+      go(to, text, after, all)
+    }
+  }
+}
+
+fn end_of_block(data: Bytes, from: Int) -> Int {
+  Int.min(data.size() - from, BLOCK) + from
+}
+
+# The number of hashes to tell apart: a power of 2, and few for little data, which would spend more
+# time on making the table than on anything else.
+fn table_size(size: Int) -> Int {
+  loop go(n: 256) {
+    if n >= size || n == 32768 { n } else { go(n * 2) }
+  }
+}
+
+# The end of `before` with the bytes of `data` in the range after it.
+fn extended(before: Text, data: Bytes, from: Int, to: Int) -> Text {
+  size = before.links.size()
+  kept = Int.min(size, WINDOW)
+  base = from - kept
+  bytes = Array.from_list(List.map(List.range(base, to), |i| data.get(i).or(0)))
+  older = before.links
+  mask = before.heads.size() - 1
+  fresh = Array.from_list(
+    List.map(List.range(size - kept, size + to - from), |i| older.get(i).or(0)),
+  )
+  loop go(links: fresh, heads: before.heads, i: kept) {
+    if base + i == to {
+      Text(bytes:, links:, heads:)
+    } else {
+      h = hash(bytes.get(i).or(0), bytes.get(i + 1).or(0), bytes.get(i + 2).or(0)).bit_and(mask)
+      p = base + i
+      go(links.set(i, p - heads.get(h).or(0)), heads.set(h, p), i + 1)
+    }
+  }
+}
+
+fn bytes(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("a value that is not a byte in the output")
+  }
+}
+
+# The byte that the last bits are in, if there are any.
+fn padding(rest: Rest) -> Bytes {
+  if rest.count == 0 { Bytes.empty() } else { bytes([rest.bits]) }
+}
+
+# 1 for the last block of the data, or 0: the first bit of a block.
+fn final(data: Bytes, to: Int) -> Int {
+  if to == data.size() { 1 } else { 0 }
+}
+
+# The pieces of a stored block, the last one first (RFC 1951, 3.2.4).
+fn stored(data: Bytes, from: Int, to: Int, rest: Rest) -> (List[Bytes], Rest) {
+  (head, after) = written([(final(data, to), 3)], rest)
+  size = to - from
+  low = size.bit_and(255)
+  high = size / 256
+  sizes = bytes([low, high, 255 - low, 255 - high])
+  ([data.slice(from, to), sizes, padding(after), head], Rest(bits: 0, count: 0))
+}
+
+# Writes the numbers with their numbers of bits, at most 16.
+fn written(fields: List[(Int, Int)], rest: Rest) -> (Bytes, Rest) {
+  loop go(fields:, bits: rest.bits, count: rest.count, out: []) {
+    if count >= 8 {
+      go(fields, bits.shift_right_unsigned(8), count - 8, [bits.bit_and(255), ..out])
+    } else {
+      fields match {
+        []                   -> (bytes(out.reverse()), Rest(bits:, count:))
+        [(value, n), ..more] -> go(more, bits.bit_or(value.shift_left(count)), count + n, out)
+      }
+    }
+  }
+}
+
+# The pieces of the smallest block for a range of `data`, the last one first.
+fn block(data: Bytes, from: Int, to: Int, found: Found, rest: Rest) -> (List[Bytes], Rest) {
+  tally = tally(found)
+  dynamic = dynamic_codes(tally)
+  fixed_bits = 3
+    + tally.extra
+    + cost(tally.literals, FIXED_LITERAL_LENGTHS)
+    + cost(tally.distances, FIXED_DISTANCE_LENGTHS)
+  stored_bits = (rest.count + 3 + 7) / 8 * 8 - rest.count + 32 + (to - from) * 8
+  final = final(data, to)
+  if stored_bits <= fixed_bits && stored_bits <= dynamic.size {
+    stored(data, from, to, rest)
+  } else if fixed_bits <= dynamic.size {
+    (head, open) = written([(final + 2, 3)], rest)
+    (body, after) = compressed(found, FIXED_LITERALS, FIXED_DISTANCES, fixed_bits - 3, open)
+    ([body, head], after)
+  } else {
+    (head, open) = written([(final + 4, 3), ..dynamic.head], rest)
+    (body, after) = compressed(found, dynamic.literals, dynamic.distances, dynamic.body, open)
+    ([body, head], after)
+  }
+}
+
+# The first `n` of `tokens` are the block. A literal is its byte, and a match is
+# `distance * 512 + length`.
+type Found(tokens: Array[Int], n: Int)
+
+# The last `size` bytes of the text as literals and matches.
+fn tokens(text: Text, size: Int, effort: Effort) -> Found {
+  bytes = text.bytes
+  end = bytes.size()
+  # `held` is what was found at the position before `at` and is not written yet, because there may
+  # be something better at `at`: 0 for nothing, 1 for a literal, or a match.
+  loop go(tokens: repeat(0, size), n: 0, at: end - size, held: 0) {
+    if at == end {
+      if held == 0 {
+        Found(tokens:, n:)
+      } else {
+        Found(tokens: tokens.set(n, bytes.get(at - 1).or(0)), n: n + 1)
+      }
+    } else {
+      length = Int.bit_and(held, 511)
+      found = if length >= effort.lazy { 0 } else { search(text, at, length, effort) }
+      if found == 0 && held > 1 {
+        go(tokens.set(n, held), n + 1, at - 1 + length, 0)
+      } else if held == 0 {
+        go(tokens, n, at + 1, if found == 0 { 1 } else { found })
+      } else {
+        go(
+          tokens.set(n, bytes.get(at - 1).or(0)),
+          n + 1,
+          at + 1,
+          if found == 0 { 1 } else { found },
+        )
+      }
+    }
+  }
+}
+
+# The longest match at `at` if it is longer than `length`, or 0.
+fn search(text: Text, at: Int, length: Int, effort: Effort) -> Int {
+  bytes = text.bytes
+  links = text.links
+  most = Int.min(LONGEST_MATCH, bytes.size() - at)
+  nice = effort.nice
+  least = Int.max(length, 2)
+  # `next` is the byte that a longer match than `best` must have, too.
+  loop go(
+    distance: links.get(at).or(0),
+    left: effort.chain,
+    best: least,
+    next: bytes.get(at + least).or(0),
+    found: 0,
+  ) {
+    from = at - distance
+    if distance > WINDOW || left == 0 || best >= most {
+      found
+    } else if bytes.get(from + best).or(0) != next {
+      go(distance + links.get(from).or(0), left - 1, best, next, found)
+    } else {
+      n = common(bytes, from, at, most)
+      # A match of 3 bytes from far away takes more bits than the 3 bytes.
+      if n <= best || n == 3 && distance > 4096 {
+        go(distance + links.get(from).or(0), left - 1, best, next, found)
+      } else if n >= nice {
+        distance * 512 + n
+      } else {
+        go(
+          distance + links.get(from).or(0),
+          left - 1,
+          n,
+          bytes.get(at + n).or(0),
+          distance * 512 + n,
+        )
+      }
+    }
+  }
+}
+
+# 15 bits that depend on all bits of the 3 bytes. The factor is 2^32 divided by the golden ratio.
+fn hash(a: Int, b: Int, c: Int) -> Int {
+  ((a + b * 256 + c * 65536) * -1640531535).shift_right_unsigned(17)
+}
+
+# How many bytes from `i` and from `j` on are the same, at most `most`.
+fn common(text: Array[Int], i: Int, j: Int, most: Int) -> Int {
+  loop go(n: 0) {
+    if n < most && text.get(i + n).or(-1) == text.get(j + n).or(-1) { go(n + 1) } else { n }
+  }
+}
+
+# How often each symbol occurs in a block, and the number of extra bits.
+type Tally(literals: Array[Int], distances: Array[Int], extra: Int)
+
+fn tally(found: Found) -> Tally {
+  tokens = found.tokens
+  loop go(literals: repeat(0, 286).set(END_OF_BLOCK, 1), distances: repeat(0, 30), i: 0, extra: 0) {
+    if i == found.n {
+      Tally(literals:, distances:, extra:)
+    } else {
+      token = tokens.get(i).or(0)
+      if token < 512 {
+        go(literals.set(token, literals.get(token).or(0) + 1), distances, i + 1, extra)
+      } else {
+        l = length_symbol(token.bit_and(511))
+        d = distance_symbol(token / 512)
+        go(
+          literals.set(257 + l, literals.get(257 + l).or(0) + 1),
+          distances.set(d, distances.get(d).or(0) + 1),
+          i + 1,
+          extra + LENGTH_EXTRAS.get(l).or(0) + DISTANCE_EXTRAS.get(d).or(0),
+        )
+      }
+    }
+  }
+}
+
+fn length_symbol(length: Int) -> Int {
+  LENGTH_SYMBOLS.get(length).or(0)
+}
+
+fn distance_symbol(distance: Int) -> Int {
+  if distance <= 256 {
+    DISTANCE_SYMBOLS.get(distance).or(0)
+  } else {
+    DISTANCE_SYMBOLS.get(257 + (distance - 1) / 128).or(0)
+  }
+}
+
+# By length: the last symbol whose base is not above it.
+const LENGTH_SYMBOLS: Array[Int] = Array.from_list(
+  List.map(List.range(0, 259), |length| last_base(LENGTH_BASES, length)),
+)
+
+# By distance up to 256, and after them by `(distance - 1) / 128`: from 257 on, the bases are one
+# more than a multiple of 128.
+const DISTANCE_SYMBOLS: Array[Int] = Array.from_list(
+  List.map(
+    List.range(0, 513),
+    |i| last_base(DISTANCE_BASES, if i <= 256 { i } else { (i - 257) * 128 + 1 }),
+  ),
+)
+
+fn last_base(bases: Array[Int], value: Int) -> Int {
+  Int.max(bases.lower_bound(value + 1) - 1, 0)
+}
+
+fn cost(counts: Array[Int], lengths: Array[Int]) -> Int {
+  loop go(s: 0, sum: 0) {
+    if s == counts.size() {
+      sum
+    } else {
+      go(s + 1, sum + counts.get(s).or(0) * lengths.get(s).or(0))
+    }
+  }
+}
+
+const FIXED_LITERALS: Array[Int] = Huffman.codewords(FIXED_LITERAL_LENGTHS)
+
+const FIXED_DISTANCES: Array[Int] = Huffman.codewords(FIXED_DISTANCE_LENGTHS)
+
+# A block with its own codes: the fields that describe them, the codes, and the sizes of what follows
+# the fields and of the whole block in bits.
+type Dynamic(
+  head: List[(Int, Int)],
+  literals: Array[Int],
+  distances: Array[Int],
+  body: Int,
+  size: Int,
+)
+
+fn dynamic_codes(tally: Tally) -> Dynamic {
+  literals = Huffman.lengths(tally.literals, 15)
+  distances = Huffman.lengths(tally.distances, 15)
+  literal_count = used(literals, 257)
+  distance_count = used(distances, 1)
+  runs = runs(literals.slice(0, literal_count).append(distances.slice(0, distance_count)).to_list())
+  counts = runs.fold(repeat(0, 19), |counts, (s, _)| {
+    counts.set(s, counts.get(s).or(0) + 1)
+  })
+  lengths = Huffman.lengths(counts, 7)
+  codes = Huffman.codewords(lengths)
+  ordered = LENGTHS_ORDER.map(|s| lengths.get(s).or(0))
+  length_count = used(ordered, 4)
+  head = List.flatten(
+    [
+      [(literal_count - 257, 5), (distance_count - 1, 5), (length_count - 4, 4)],
+      ordered.slice(0, length_count).to_list().map(|n| (n, 3)),
+      runs.flat_map(|(s, times)| {
+        word = codes.get(s).or(0)
+        code = (word / 16, word.bit_and(15))
+        if s < 16 { [code] } else { [code, (times, run_bits(s))] }
+      }),
+    ],
+  )
+  body = tally.extra + cost(tally.literals, literals) + cost(tally.distances, distances)
+  Dynamic(
+    head:,
+    literals: Huffman.codewords(literals),
+    distances: Huffman.codewords(distances),
+    body:,
+    size: 3 + head.fold(0, |sum, (_, n)| sum + n) + body,
+  )
+}
+
+# The number of lengths to write when the zeros at the end are left out, at least `least`.
+fn used(lengths: Array[Int], least: Int) -> Int {
+  loop go(n: lengths.size()) {
+    if n == least || lengths.get(n - 1).or(0) != 0 { n } else { go(n - 1) }
+  }
+}
+
+fn run_bits(s: Int) -> Int {
+  if s == 16 {
+    2
+  } else if s == 17 {
+    3
+  } else {
+    7
+  }
+}
+
+# The lengths in the alphabet of RFC 1951, 3.2.7, each symbol with its extra bits: 0 to 15 are a
+# length, 16 repeats the last one 3 to 6 times, and 17 and 18 are 3 to 10 and 11 to 138 zeros.
+fn runs(lengths: List[Int]) -> List[(Int, Int)] {
+  loop go(lengths:, last: -1, acc: []) {
+    lengths match {
+      [] -> acc.reverse()
+      [length, ..] -> {
+        n = same(lengths, length)
+        if length == 0 && n >= 11 {
+          k = Int.min(n, 138)
+          go(lengths.drop(k), 0, [(18, k - 11), ..acc])
+        } else if length == 0 && n >= 3 {
+          go(lengths.drop(n), 0, [(17, n - 3), ..acc])
+        } else if length == last && n >= 3 {
+          k = Int.min(n, 6)
+          go(lengths.drop(k), length, [(16, k - 3), ..acc])
+        } else {
+          go(lengths.drop(1), length, [(length, 0), ..acc])
+        }
+      }
+    }
+  }
+}
+
+# How many of the first lengths are `length`.
+fn same(lengths: List[Int], length: Int) -> Int {
+  loop go(lengths:, n: 0) {
+    lengths match {
+      [x, ..rest] where x == length -> go(rest, n + 1)
+      _                             -> n
+    }
+  }
+}
+
+# The tokens in the given codes, and the end of the block: `size` bits.
+fn compressed(
+  found: Found,
+  literals: Array[Int],
+  distances: Array[Int],
+  size: Int,
+  rest: Rest,
+) -> (Bytes, Rest) {
+  tokens = found.tokens
+  total = found.n
+  # A match is written in three parts, `part` says which is next: the length, the codeword of the
+  # distance, and its extra bits. Together they may not fit beside the bits that are left over.
+  loop go(
+    out: repeat(0, (rest.count + size) / 8),
+    n: 0,
+    i: 0,
+    part: 0,
+    bits: rest.bits,
+    count: rest.count,
+  ) {
+    if count >= 8 {
+      go(out.set(n, bits.bit_and(255)), n + 1, i, part, bits.shift_right_unsigned(8), count - 8)
+    } else if i > total {
+      (bytes(out.to_list()), Rest(bits:, count:))
+    } else {
+      token = if i == total { END_OF_BLOCK } else { tokens.get(i).or(0) }
+      if token < 512 {
+        word = literals.get(token).or(0)
+        go(out, n, i + 1, 0, bits.bit_or((word / 16).shift_left(count)), count + word.bit_and(15))
+      } else if part == 0 {
+        length = token.bit_and(511)
+        s = length_symbol(length)
+        word = literals.get(257 + s).or(0)
+        x = length - LENGTH_BASES.get(s).or(0)
+        k = word.bit_and(15)
+        go(
+          out,
+          n,
+          i,
+          1,
+          bits.bit_or((word / 16 + x.shift_left(k)).shift_left(count)),
+          count + k + LENGTH_EXTRAS.get(s).or(0),
+        )
+      } else {
+        distance = token / 512
+        s = distance_symbol(distance)
+        if part == 1 {
+          word = distances.get(s).or(0)
+          go(out, n, i, 2, bits.bit_or((word / 16).shift_left(count)), count + word.bit_and(15))
+        } else {
+          x = distance - DISTANCE_BASES.get(s).or(0)
+          go(
+            out,
+            n,
+            i + 1,
+            0,
+            bits.bit_or(x.shift_left(count)),
+            count + DISTANCE_EXTRAS.get(s).or(0),
+          )
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,261 @@
+# Huffman codes as DEFLATE uses them (RFC 1951, 3.2.1 and 3.2.2): a code is given by the lengths of
+# its codewords alone, and the codewords are packed starting from their most significant bit, while
+# everything else is packed from the least significant one.
+
+import Std.Array.{Array}
+import Symbols.{repeat}
+
+const LONGEST: Int = 15
+
+# The codewords of at most this many bits are found with one look into a table.
+const QUICK_BITS: Int = 10
+
+## The entry of a symbol that must not occur.
+pub const NONE: Int = -16
+
+## A code for reading. `entries` says what each symbol means, as a number that is not 0 and whose
+## low 4 bits are. What is found for a codeword is the entry of its symbol with the length of the
+## codeword in these bits.
+pub type Decoder(
+  # Indexed by the next bits of the input: the entry, or 0 if the codeword is longer.
+  quick: Array[Int],
+  mask: Int,
+  # The number of codewords of each length, and the symbols in the order of their codewords.
+  counts: Array[Int],
+  symbols: Array[Int],
+  entries: Array[Int],
+)
+
+pub error BadCode(reason: String)
+
+## The code whose codeword for the symbol `s` has `lengths[s]` bits, 0 for a symbol without one.
+## A code with bit patterns that mean nothing is not allowed, except for one with a single codeword
+## of one bit (RFC 1951, 3.2.7) or with none.
+pub fn decoder(lengths: Array[Int], entries: Array[Int]) -> Decoder fails BadCode {
+  counts = count(lengths)
+  used = lengths.size() - counts.get(0).or(0)
+  longest = loop down(length: LONGEST) {
+    if length == 0 || counts.get(length).or(0) > 0 { length } else { down(length - 1) }
+  }
+  unused = loop up(length: 1, left: 1) {
+    if length > LONGEST || left < 0 {
+      left
+    } else {
+      up(length + 1, left * 2 - counts.get(length).or(0))
+    }
+  }
+  if unused < 0 {
+    fail BadCode(reason: "has more codewords than fit")
+  }
+  if unused > 0 && longest > 1 {
+    fail BadCode(reason: "leaves bit patterns without a meaning")
+  }
+  symbols = by_codeword(lengths, counts, used)
+  bits = Int.min(longest, QUICK_BITS)
+  Decoder(
+    quick: quick_table(counts, symbols, entries, bits),
+    mask: Int.shift_left(1, bits) - 1,
+    counts:,
+    symbols:,
+    entries:,
+  )
+}
+
+fn count(lengths: Array[Int]) -> Array[Int] {
+  loop go(counts: repeat(0, LONGEST + 1), s: 0) {
+    if s == lengths.size() {
+      counts
+    } else {
+      length = lengths.get(s).or(0)
+      go(counts.set(length, counts.get(length).or(0) + 1), s + 1)
+    }
+  }
+}
+
+# The symbols that have a codeword, by length and then by symbol, which is the order of the
+# codewords.
+fn by_codeword(lengths: Array[Int], counts: Array[Int], used: Int) -> Array[Int] {
+  starts = loop go(starts: repeat(0, LONGEST + 1), length: 1, start: 0) {
+    if length > LONGEST {
+      starts
+    } else {
+      go(starts.set(length, start), length + 1, start + counts.get(length).or(0))
+    }
+  }
+  loop go(symbols: repeat(0, used), next: starts, s: 0) {
+    if s == lengths.size() {
+      symbols
+    } else {
+      length = lengths.get(s).or(0)
+      if length == 0 {
+        go(symbols, next, s + 1)
+      } else {
+        at = next.get(length).or(0)
+        go(symbols.set(at, s), next.set(length, at + 1), s + 1)
+      }
+    }
+  }
+}
+
+# The table of `bits` bits. A codeword of fewer bits is found whatever the bits after it are, so
+# its entry repeats with a period of 2^length: the table is built length by length, doubled each
+# time.
+fn quick_table(
+  counts: Array[Int],
+  symbols: Array[Int],
+  entries: Array[Int],
+  bits: Int,
+) -> Array[Int] {
+  loop by_length(table: repeat(0, 1), length: 1, code: 0, k: 0) {
+    if length > bits {
+      table
+    } else {
+      n = counts.get(length).or(0)
+      longer = loop fill(table: table.append(table), i: 0) {
+        if i == n {
+          table
+        } else {
+          s = symbols.get(k + i).or(0)
+          e = entries.get(s).or(NONE).bit_or(length)
+          fill(table.set(reversed(code + i, length), e), i + 1)
+        }
+      }
+      by_length(longer, length + 1, (code + n) * 2, k + n)
+    }
+  }
+}
+
+## The low `length` bits of `code` in the opposite order.
+pub fn reversed(code: Int, length: Int) -> Int {
+  loop go(code:, left: length, acc: 0) {
+    if left == 0 { acc } else { go(code / 2, left - 1, acc * 2 + code % 2) }
+  }
+}
+
+## The entry of the codeword that `bits` starts with, found bit by bit: for a codeword that the
+## quick table does not have. `NONE` with a length of 1 if there is none, which happens only in a code
+## whose codewords are not longer than that.
+pub fn search(decoder: Decoder, bits: Int) -> Int {
+  loop go(length: 1, code: 0, first: 0, k: 0, rest: bits) {
+    if length > LONGEST {
+      NONE + 1
+    } else {
+      # The codewords of this length are the `n` numbers from `first`.
+      n = decoder.counts.get(length).or(0)
+      i = code + rest.bit_and(1) - first
+      if i < n {
+        s = decoder.symbols.get(k + i).or(0)
+        decoder.entries.get(s).or(NONE).bit_or(length)
+      } else {
+        go(
+          length + 1,
+          (code + rest.bit_and(1)) * 2,
+          (first + n) * 2,
+          k + n,
+          rest.shift_right_unsigned(1),
+        )
+      }
+    }
+  }
+}
+
+## The lengths of the codewords of a shortest code for symbols of which `s` occurs `counts[s]`
+## times, with no codeword longer than `longest`. A symbol that does not occur has none, and a
+## symbol that is the only one gets a codeword of one bit.
+##
+## This is the package-merge algorithm (Larmore and Hirschberg, 1990). There are `longest` rows of
+## items, in the order of their weights: each has an item for every symbol, and one for every two
+## neighbours of the row before. Of the last row the first `2n - 2` items are taken, and for a pair
+## the two items that it is made of. A codeword is as long as the number of rows of which its symbol
+## is taken.
+pub fn lengths(counts: Array[Int], longest: Int) -> Array[Int] {
+  # The weight and the symbol in one number, which sorts by the weight.
+  used = List.range(0, counts.size()).filter_map(|s| {
+    weight = counts.get(s).or(0)
+    if weight == 0 { None } else { Some(weight * 512 + s) }
+  })
+  symbols = Array.from_list(used).sort()
+  n = symbols.size()
+  # An item is twice its weight, plus 1 if it is a pair.
+  row = symbols.map(|x| x / 512 * 2)
+  rows = loop go(rows: [row], last: row, left: longest - 1) {
+    if left == 0 {
+      rows
+    } else {
+      next = merged(row, last)
+      go([next, ..rows], next, left - 1)
+    }
+  }
+  # The symbols taken of a row are always its lightest ones, so their number says which.
+  taken = loop go(rows:, take: Int.max(2 * n - 2, n), taken: []) {
+    rows match {
+      [] -> taken
+      [row, ..before] -> {
+        k = symbols_in(row, take)
+        go(before, 2 * (take - k), [k, ..taken])
+      }
+    }
+  }
+  loop go(lengths: repeat(0, counts.size()), rank: 0) {
+    if rank == n {
+      lengths
+    } else {
+      length = taken.fold(0, |length, k| if k > rank { length + 1 } else { length })
+      go(lengths.set(symbols.get(rank).or(0) % 512, length), rank + 1)
+    }
+  }
+}
+
+# The items of `row` and the pairs of neighbours in `last`, by weight.
+fn merged(row: Array[Int], last: Array[Int]) -> Array[Int] {
+  pairs = last.size() / 2
+  size = row.size() + pairs
+  loop go(out: repeat(0, size), i: 0, j: 0) {
+    if i + j == size {
+      out
+    } else {
+      symbol = row.get(i).or(HEAVIEST)
+      pair = if j < pairs {
+        (last.get(2 * j).or(0) / 2 + last.get(2 * j + 1).or(0) / 2) * 2 + 1
+      } else {
+        HEAVIEST
+      }
+      if symbol < pair {
+        go(out.set(i + j, symbol), i + 1, j)
+      } else {
+        go(out.set(i + j, pair), i, j + 1)
+      }
+    }
+  }
+}
+
+const HEAVIEST: Int = 0x7FFFFFFF
+
+# How many of the first `take` items are symbols.
+fn symbols_in(row: Array[Int], take: Int) -> Int {
+  loop go(i: 0, k: 0) {
+    if i == take { k } else { go(i + 1, k + 1 - row.get(i).or(0) % 2) }
+  }
+}
+
+## For each symbol its codeword in the order in which its bits are written, the first one lowest,
+## times 16, plus the length.
+pub fn codewords(lengths: Array[Int]) -> Array[Int] {
+  counts = count(lengths)
+  first = loop go(first: repeat(0, LONGEST + 1), length: 1, code: 0) {
+    if length > LONGEST {
+      first
+    } else {
+      go(first.set(length, code), length + 1, (code + counts.get(length).or(0)) * 2)
+    }
+  }
+  loop go(words: repeat(0, lengths.size()), next: first, s: 0) {
+    if s == lengths.size() {
+      words
+    } else {
+      length = lengths.get(s).or(0)
+      code = next.get(length).or(0)
+      go(words.set(s, reversed(code, length) * 16 + length), next.set(length, code + 1), s + 1)
+    }
+  }
+}
