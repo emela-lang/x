@@ -1,0 +1,1389 @@
+# TCP as effects: a client that connects, a server that listens, and the streams both use.
+#
+# ```emela
+# import Tcp
+# import Tcp.{SystemTcp}
+#
+# with SystemTcp {
+#   Tcp.with_listener("0.0.0.0", 7000, Tcp.options(), |listener| {
+#     listener.serve(100, |conn| echo(conn), |conn, cause| report(conn, cause))
+#   })
+# }
+# ```
+#
+# The requirements are apart: a client `uses { TcpConnect, TcpStream }`, a server
+# `uses { TcpListen, TcpStream }`, and a function that only speaks a protocol over a connection
+# `uses { TcpStream }`. One handler, SystemTcp, provides the three.
+#
+# A connection and a listener are opaque handles that name what the handler holds. They
+# can be kept in a record, a Map or a State, and compared. The handler closes what is still open
+# when its `with` ends; `with_connection`, `with_listener`, `closing` and `serve` close at the end
+# of their body, however it ends.
+#
+# The bytes that have arrived wait in one buffer, which the host holds. `read`, `read_exact`,
+# `read_until` and `read_line` all take from it, and take nothing until they have everything they
+# return, so they can be mixed, and a fiber that is interrupted while it waits (`Task.timeout`)
+# loses nothing: the next read finds what had arrived.
+#
+# An external function cannot fail, so a host function returns a number that says how it ended (see
+# `raise_listen`, `raise_connect` and `raise_stream`). Errors and defects are raised here, the same on
+# every target.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Exit.{Exit, Failure, Success}
+import Std.Map.{Map}
+import Std.Queue.{Queue, QueueClosed}
+import Std.Semaphore.{Semaphore}
+import Std.State.{State}
+import Std.Task.{Task}
+
+## The addresses of listeners and connections have a numeric host, such as `127.0.0.1`, `::1` or
+## `fe80::1%en0`. An IPv4 peer on a dual-stack listener has an IPv4 address too.
+pub type Address(host: String, port: Int) derive Eq, Ord, Show
+
+## An open connection, or one that was closed.
+pub opaque type Connection(owner: Int, slot: Int, serial: Int, here: Address, there: Address)
+  derive Eq, Ord, Show
+
+## A listener, or one that was stopped.
+pub opaque type Listener(owner: Int, slot: Int, serial: Int, bound: Address)
+  derive Eq, Ord, Show
+
+## The name could not be resolved.
+pub error HostNotFound(host: String) derive Show
+## Nothing accepts connections at the address.
+pub error ConnectionRefused(host: String, port: Int) derive Show
+## There is no route to the address, or nothing answered in time.
+pub error Unreachable(host: String, port: Int) derive Show
+## The host to listen on is not a numeric address or `localhost`, or the port is out of range.
+pub error InvalidAddress(host: String, port: Int) derive Show
+## Another listener has the address.
+pub error AddressInUse(host: String, port: Int) derive Show
+## This machine does not have the address.
+pub error AddressUnavailable(host: String, port: Int) derive Show
+## The system does not allow it: a port below 1024, or a firewall.
+pub error PermissionDenied(host: String, port: Int) derive Show
+## The connection is over: closed by `close`, reset by the peer, or ended by the peer in the middle
+## of what a read waited for.
+pub error ConnectionClosed(peer: Address) derive Show
+## The delimiter did not come within `max` bytes.
+pub error LineTooLong(max: Int) derive Show
+## The line is not UTF-8.
+pub error InvalidText derive Show
+## Any other failure, including an out-of-range destination port. Host errors include the operation.
+pub error TcpFailure(message: String) derive Show
+
+## Opens connections: what a client needs besides TcpStream.
+pub effect TcpConnect {
+  ## Resolves `host` (a name or an address), and connects to the first of its addresses that
+  ## answers.
+  suspend fn connect(host: String, port: Int, options: Options) -> Connection
+    fails HostNotFound | ConnectionRefused | Unreachable | PermissionDenied | TcpFailure
+}
+
+## Waits for connections: what a server needs besides TcpStream.
+pub effect TcpListen {
+  ## Listens on `host` and `port`. Port 0 lets the system choose one, which `Tcp.address` tells.
+  ## `::` accepts IPv4 too.
+  suspend fn listen(host: String, port: Int, options: Options) -> Listener
+    fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | TcpFailure
+  ## The next connection, or `None` once the listener is stopped. It has no errors: a client that
+  ## gives up before it is accepted is passed over, and when the process has no descriptor left,
+  ## waiting clients are turned away.
+  suspend fn accept(listener: Listener) -> Option[Connection]
+  ## Stops listening. A waiting `accept` returns `None`; accepted connections stay open. Stopping
+  ## again does nothing.
+  suspend fn stop(listener: Listener) -> ()
+}
+
+## Reads and writes a connection, whoever opened it.
+pub effect TcpStream {
+  ## Waits until at least `min` bytes have arrived and takes them, and up to `max` if there are
+  ## more. `None` when the peer has finished and nothing is left. If it finishes with fewer than
+  ## `min` left, ConnectionClosed, and they stay for a later read. Two reads at once are a defect.
+  suspend fn read(conn: Connection, min: Int, max: Int) -> Option[Bytes]
+    fails ConnectionClosed | TcpFailure
+  ## Waits for `delimiter`, and takes what is before it and the delimiter; gives the former. `None`
+  ## when the peer has finished and nothing is left. LineTooLong as soon as the delimiter cannot
+  ## start within `max` bytes, even if it has not arrived yet. Nothing is taken then.
+  suspend fn read_until(conn: Connection, delimiter: Bytes, max: Int) -> Option[Bytes]
+    fails LineTooLong | ConnectionClosed | TcpFailure
+  ## Returns after all of `data` has been handed to the system, and waits while the peer does not
+  ## read. Writes from several fibers go out one after another, never mixed. If it is interrupted,
+  ## either nothing of `data` is sent, or all of it, in the background.
+  suspend fn write(conn: Connection, data: Bytes) -> () fails ConnectionClosed | TcpFailure
+  ## Says that nothing more will be written: the peer's reads end after what was written. Reading
+  ## goes on.
+  suspend fn finish(conn: Connection) -> () fails ConnectionClosed | TcpFailure
+  ## Closes the connection at once, in both directions. Waiting reads and writes fail with
+  ## ConnectionClosed. Closing it again does nothing. What was written still arrives, unless the
+  ## peer goes on sending: then the system may reset the connection. Where that matters, `finish`
+  ## and read until `None` first.
+  suspend fn close(conn: Connection) -> ()
+}
+
+# ---- Options ----
+
+## What `connect` and `listen` set up beyond the address. Start from `options()` and add with the
+## `with_` functions.
+pub opaque type Options(backlog: Int, keep_alive: Int) derive Eq, Show
+
+## By default ask the host for a backlog of 511 and keep-alive probes after 60 idle seconds.
+## The host can limit the backlog and adjust the timing of probes.
+pub fn options() -> Options { Options(backlog: 511, keep_alive: 60) }
+
+## How many connections may wait to be accepted. The system may allow fewer.
+pub fn with_backlog(options: Options, connections: Int) -> Options {
+  if connections < 1 { panic("Tcp.with_backlog was given #{connections}, which is less than 1") }
+  Options(backlog: connections, ..options)
+}
+
+## Probes a connection that has been silent for `seconds`. 0 turns the probes off.
+pub fn with_keep_alive(options: Options, seconds: Int) -> Options {
+  if seconds < 0 { panic("Tcp.with_keep_alive was given #{seconds}, which is negative") }
+  Options(keep_alive: seconds, ..options)
+}
+
+# ---- Functions on handles ----
+
+## The address that the listener has, with the port that the system chose for port 0.
+pub fn address(listener: Listener) -> Address { listener.bound }
+
+## The address of the other end.
+pub fn peer(conn: Connection) -> Address { conn.there }
+
+## The address of this end.
+pub fn local(conn: Connection) -> Address { conn.here }
+
+## The address as text, for people to read: `127.0.0.1:7000` or `[::1]:7000`.
+pub fn to_string(address: Address) -> String {
+  if String.contains(address.host, ":") {
+    "[#{address.host}]:#{address.port}"
+  } else {
+    "#{address.host}:#{address.port}"
+  }
+}
+
+## Connects with the default options.
+pub fn connect(host: String, port: Int) -> Connection
+  fails HostNotFound | ConnectionRefused | Unreachable | PermissionDenied | TcpFailure
+  uses { TcpConnect } {
+  tcp <- TcpConnect
+  tcp.connect(host, port, options())
+}
+
+## Listens with the default options.
+pub fn listen(host: String, port: Int) -> Listener
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | TcpFailure
+  uses { TcpListen } {
+  tcp <- TcpListen
+  tcp.listen(host, port, options())
+}
+
+## `TcpListen.accept`.
+pub fn accept(listener: Listener) -> Option[Connection] uses { TcpListen } {
+  tcp <- TcpListen
+  tcp.accept(listener)
+}
+
+## `TcpListen.stop`.
+pub fn stop(listener: Listener) -> () uses { TcpListen } {
+  tcp <- TcpListen
+  tcp.stop(listener)
+}
+
+## At least 1 and at most `max` bytes, as many as have arrived, or `None` when the peer has
+## finished.
+pub fn read(conn: Connection, max: Int) -> Option[Bytes]
+  fails ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.read(conn, 1, max)
+}
+
+## Exactly `n` bytes, or `None` when the peer has finished and nothing is left. `n` is at least 1.
+pub fn read_exact(conn: Connection, n: Int) -> Option[Bytes]
+  fails ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.read(conn, n, n)
+}
+
+## `TcpStream.read_until`.
+pub fn read_until(conn: Connection, delimiter: Bytes, max: Int) -> Option[Bytes]
+  fails LineTooLong | ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.read_until(conn, delimiter, max)
+}
+
+## The next line without its end (`\n` or `\r\n`), or `None` when the peer has finished. A last line
+## without an end is ConnectionClosed: it may have been cut. The limit counts every byte before
+## the newline, including a carriage return if present.
+pub fn read_line(conn: Connection, max: Int) -> Option[String]
+  fails LineTooLong | InvalidText | ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  read_until(conn, Bytes.encode_utf8("\n"), max).map(|line| {
+    size = Bytes.size(line)
+    text = if size > 0 && line.get(size - 1) == Some(13) { line.slice(0, size - 1) } else { line }
+    Bytes.decode_utf8(text) |> Option.or_fail(InvalidText)
+  })
+}
+
+## `TcpStream.write`.
+pub fn write(conn: Connection, data: Bytes) -> ()
+  fails ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.write(conn, data)
+}
+
+## `TcpStream.finish`.
+pub fn finish(conn: Connection) -> () fails ConnectionClosed | TcpFailure uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.finish(conn)
+}
+
+## `TcpStream.close`.
+pub fn close(conn: Connection) -> () uses { TcpStream } {
+  tcp <- TcpStream
+  tcp.close(conn)
+}
+
+# ---- Scopes ----
+
+# The scope of an open connection or listener: its release closes it.
+effect Held { fn held() -> () }
+
+handler Closing(conn: Connection): Held {
+  init(conn: Connection) { Self(conn:) }
+
+  release {
+    tcp <- TcpStream
+    tcp.close(self.conn)
+  }
+
+  fn held() { () }
+}
+
+handler Stopping(listener: Listener): Held {
+  init(listener: Listener) { Self(listener:) }
+
+  release {
+    tcp <- TcpListen
+    tcp.stop(self.listener)
+  }
+
+  fn held() { () }
+}
+
+## Runs `body` with `conn`, and closes it however `body` ends. Call it where the connection was
+## accepted, before anything else: a fiber that is interrupted in between leaves the connection
+## open until the `with` of the handler ends.
+pub fn closing[A, E, R](conn: Connection, body: fn(Connection) -> A fails E uses { R }) -> A
+  fails E
+  uses { TcpStream, R } {
+  with _open = Closing(conn:) { body(conn) }
+}
+
+## Connects, runs `body` with the connection, and closes it however `body` ends.
+pub fn with_connection[A, E, R](
+  host: String,
+  port: Int,
+  options: Options,
+  body: fn(Connection) -> A fails E uses { R },
+) -> A
+  fails HostNotFound | ConnectionRefused | Unreachable | PermissionDenied | TcpFailure | E
+  uses { TcpConnect, TcpStream, R } {
+  tcp <- TcpConnect
+  # The scope begins here and not in `closing`: a call is where a fiber may be interrupted.
+  conn = tcp.connect(host, port, options)
+  with _open = Closing(conn:) { body(conn) }
+}
+
+## Listens, runs `body` with the listener, and stops it however `body` ends.
+pub fn with_listener[A, E, R](
+  host: String,
+  port: Int,
+  options: Options,
+  body: fn(Listener) -> A fails E uses { R },
+) -> A
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | TcpFailure | E
+  uses { TcpListen, R } {
+  tcp <- TcpListen
+  listener = tcp.listen(host, port, options)
+  with _open = Stopping(listener:) { body(listener) }
+}
+
+## Accepts connections and runs `handle` with each in a fiber of its own, at most `limit` at once.
+## Further clients wait until one ends. A connection is closed when its `handle` ends. If it ends
+## with an error or a defect, `on_failure` is called with the cause, and the others go on.
+## A defect in `accept` itself is raised in the caller of `serve`.
+##
+## Returns when the listener has been stopped and the connections still open have ended, which is a
+## graceful stop. To set a deadline to it, interrupt `serve`: that closes them.
+pub fn serve[E, R](
+  listener: Listener,
+  limit: Int,
+  handle: fn(Connection) -> () fails E uses { R },
+  on_failure: fn(Connection, Cause[E]) -> () uses { R },
+) -> () uses { TcpListen, TcpStream, Async, R } {
+  if limit < 1 { panic("Tcp.serve was given limit #{limit}, which is less than 1") }
+  # Each fiber accepts one connection and handles it. So an accepted connection is never handed from
+  # one fiber to another, where an interruption could leave it open. The next fiber is started when
+  # the last one has its connection, and accepts once it has a permit.
+  with permits = Semaphore(permits: limit), accepted = Queue(capacity: 1) {
+    with fibers = Task.Background(on_failure: |_| ()) {
+      loop next() {
+        fibers.start(
+          || Semaphore.with_permit(permits, || {
+            tcp <- TcpListen
+            # No connection exists yet on failure, so only the caller can handle this cause.
+            Exit.attempt(|| tcp.accept(listener)) match {
+              Failure(cause) -> {
+                _ = accepted.try_offer(Failure(cause))
+              }
+              Success(None) -> {
+                _ = accepted.try_offer(Success(False))
+              }
+              Success(Some(conn)) -> with _open = Closing(conn:) {
+                _ = accepted.try_offer(Success(True))
+                Exit.attempt(|| handle(conn)) match {
+                  Success(_)     -> ()
+                  Failure(cause) -> on_failure(conn, cause)
+                }
+              }
+            }
+          }),
+        )
+        if goes_on(accepted) { next() }
+      }
+    }
+  }
+}
+
+## Waits until the last fiber started has a connection. False when the listener was stopped.
+fn goes_on[E](accepted: use Queue[Exit[Bool, E]]) -> Bool fails E uses { Async } {
+  result = accepted.take() escape {
+    QueueClosed -> Success(False)
+  }
+  result match {
+    Success(more)  -> more
+    Failure(cause) -> Cause.raise(cause)
+  }
+}
+
+# ---- SystemTcp ----
+
+## The connections and listeners that one SystemTcp opened, and what the last host function took.
+@external
+type Registry
+
+@external(js, "./tcp.mjs", "openRegistry")
+@external(c, "./tcp.c", "emela_x_tcp_open_registry")
+fn host_open_registry() -> Registry uses { ProcessHost }
+
+## A number that no other registry of the process has.
+@external(js, "./tcp.mjs", "registryId")
+@external(c, "./tcp.c", "emela_x_tcp_registry_id")
+fn host_registry_id(registry: Registry) -> Int uses { ProcessHost }
+
+## Closes everything that is still open.
+@external(js, "./tcp.mjs", "releaseRegistry")
+@external(c, "./tcp.c", "emela_x_tcp_release_registry")
+fn host_release_registry(registry: Registry) -> () uses { ProcessHost }
+
+## Starts to connect and gives the slot. How it went is told by `host_opened`.
+@external(js, "./tcp.mjs", "startConnect")
+@external(c, "./tcp.c", "emela_x_tcp_start_connect")
+fn host_start_connect(registry: Registry, host: String, port: Int, keep_alive: Int) -> Int
+  uses { ProcessHost }
+
+## Starts to listen and gives the slot. How it went is told by `host_opened`.
+@external(js, "./tcp.mjs", "startListen")
+@external(c, "./tcp.c", "emela_x_tcp_start_listen")
+fn host_start_listen(
+  registry: Registry,
+  host: String,
+  port: Int,
+  backlog: Int,
+  keep_alive: Int,
+) -> Int uses { ProcessHost }
+
+## Completes once what was started is open or has failed.
+@external(js, "./tcp.mjs", "waitOpen")
+@external(c, "./tcp.c", "emela_x_tcp_wait_open")
+suspend fn host_wait_open(registry: Registry, slot: Int) -> () uses { ProcessHost }
+
+## 0 when the slot is open: its addresses can be read then.
+@external(js, "./tcp.mjs", "opened")
+@external(c, "./tcp.c", "emela_x_tcp_opened")
+fn host_opened(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+
+## Marks the slot as handed to the program: `host_abandon` leaves it open from now on. Gives its
+## serial number.
+@external(js, "./tcp.mjs", "claim")
+@external(c, "./tcp.c", "emela_x_tcp_claim")
+fn host_claim(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+
+## Closes the slot if it has not been claimed.
+@external(js, "./tcp.mjs", "abandon")
+@external(c, "./tcp.c", "emela_x_tcp_abandon")
+fn host_abandon(registry: Registry, slot: Int) -> () uses { ProcessHost }
+
+## The address of this end (`far` is False) or of the other end.
+@external(js, "./tcp.mjs", "hostOf")
+@external(c, "./tcp.c", "emela_x_tcp_host_of")
+fn host_host_of(registry: Registry, slot: Int, far: Bool) -> String uses { ProcessHost }
+
+@external(js, "./tcp.mjs", "portOf")
+@external(c, "./tcp.c", "emela_x_tcp_port_of")
+fn host_port_of(registry: Registry, slot: Int, far: Bool) -> Int uses { ProcessHost }
+
+## The slot of the next connection of a listener, -1 when there is none yet, or -2 when the
+## listener is stopped.
+@external(js, "./tcp.mjs", "takeConnection")
+@external(c, "./tcp.c", "emela_x_tcp_take_connection")
+fn host_take_connection(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+
+## Completes once `host_take_connection` may have something, or the listener is stopped.
+@external(js, "./tcp.mjs", "waitConnection")
+@external(c, "./tcp.c", "emela_x_tcp_wait_connection")
+suspend fn host_wait_connection(registry: Registry, slot: Int, serial: Int) -> ()
+  uses { ProcessHost }
+
+## Takes bytes for `read`: 0 and they are in `host_taken`, or 1 when there are not enough yet.
+@external(js, "./tcp.mjs", "take")
+@external(c, "./tcp.c", "emela_x_tcp_take")
+fn host_take(registry: Registry, slot: Int, serial: Int, min: Int, max: Int) -> Int
+  uses { ProcessHost }
+
+@external(js, "./tcp.mjs", "startRead")
+@external(c, "./tcp.c", "emela_x_tcp_start_read")
+fn host_start_read(registry: Registry, slot: Int, serial: Int) -> Bool uses { ProcessHost }
+
+@external(js, "./tcp.mjs", "endRead")
+@external(c, "./tcp.c", "emela_x_tcp_end_read")
+fn host_end_read(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+
+## Takes bytes for `read_until`, as `host_take` does.
+@external(js, "./tcp.mjs", "takeUntil")
+@external(c, "./tcp.c", "emela_x_tcp_take_until")
+fn host_take_until(registry: Registry, slot: Int, serial: Int, delimiter: Bytes, max: Int) -> Int
+  uses { ProcessHost }
+
+@external(js, "./tcp.mjs", "taken")
+@external(c, "./tcp.c", "emela_x_tcp_taken")
+fn host_taken(registry: Registry) -> Bytes uses { ProcessHost }
+
+## Completes once more bytes have arrived, or the connection has ended.
+@external(js, "./tcp.mjs", "waitBytes")
+@external(c, "./tcp.c", "emela_x_tcp_wait_bytes")
+suspend fn host_wait_bytes(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+
+## Writes all of `data`. If its fiber is interrupted, none of it is sent, or all of it.
+@external(js, "./tcp.mjs", "write")
+@external(c, "./tcp.c", "emela_x_tcp_write")
+suspend fn host_write(registry: Registry, slot: Int, serial: Int, data: Bytes) -> Int
+  uses { ProcessHost }
+
+@external(js, "./tcp.mjs", "finish")
+@external(c, "./tcp.c", "emela_x_tcp_finish")
+suspend fn host_finish(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+
+## Closes a connection or stops a listener.
+@external(js, "./tcp.mjs", "close")
+@external(c, "./tcp.c", "emela_x_tcp_close")
+fn host_close(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+
+## The name of the system's error in a number of 1000 or more.
+@external(js, "./tcp.mjs", "describe")
+@external(c, "./tcp.c", "emela_x_tcp_describe")
+fn host_describe(code: Int) -> String uses { ProcessHost }
+
+## Fails with the error of `listen` that a host function named by a number.
+fn raise_listen(code: Int, host: String, port: Int) -> ()
+  fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | TcpFailure
+  uses { External, ProcessHost } {
+  code match {
+    0 -> ()
+    3 -> fail AddressInUse(host:, port:)
+    4 -> fail AddressUnavailable(host:, port:)
+    5 -> fail PermissionDenied(host:, port:)
+    8 -> fail InvalidAddress(host:, port:)
+    _ -> fail TcpFailure(message: "listen failed: #{host_describe(code)}")
+  }
+}
+
+## Fails with the error of `connect` that a host function named by a number.
+fn raise_connect(code: Int, host: String, port: Int) -> ()
+  fails HostNotFound | ConnectionRefused | Unreachable | PermissionDenied | TcpFailure
+  uses { External, ProcessHost } {
+  code match {
+    0 -> ()
+    5 -> fail PermissionDenied(host:, port:)
+    6 -> fail HostNotFound(host:)
+    7 -> fail Unreachable(host:, port:)
+    9 -> fail ConnectionRefused(host:, port:)
+    _ -> fail TcpFailure(message: "connect failed: #{host_describe(code)}")
+  }
+}
+
+## Fails with the error of a read or a write that a host function named by a number.
+fn raise_stream(code: Int, doing: String, conn: Connection) -> ()
+  fails ConnectionClosed | TcpFailure
+  uses { External, ProcessHost } {
+  code match {
+    0 -> ()
+    2 -> fail ConnectionClosed(peer: conn.there)
+    _ -> fail TcpFailure(message: "#{doing} failed: #{host_describe(code)}")
+  }
+}
+
+# A connection or a listener being opened: its release closes it unless `host_claim` was reached, so
+# an interrupted `connect` or `listen` leaves nothing open.
+effect Opening { fn slot() -> Int }
+
+handler Pending(registry: Registry, slot: Int): Opening {
+  init(registry: Registry, slot: Int) { Self(registry:, slot:) }
+  release { host_abandon(self.registry, self.slot) }
+  fn slot() { self.slot }
+}
+
+fn address_of(registry: Registry, slot: Int, far: Bool) -> Address uses { External, ProcessHost } {
+  Address(host: host_host_of(registry, slot, far), port: host_port_of(registry, slot, far))
+}
+
+## The handle of an open connection, which the program has from now on.
+fn adopt(registry: Registry, owner: Int, slot: Int) -> Connection uses { External, ProcessHost } {
+  here = address_of(registry, slot, False)
+  there = address_of(registry, slot, True)
+  Connection(owner:, slot:, serial: host_claim(registry, slot), here:, there:)
+}
+
+fn next_connection(registry: Registry, owner: Int, listener: Listener) -> Option[Connection]
+  uses { Async, External, ProcessHost } {
+  slot = host_take_connection(registry, listener.slot, listener.serial)
+  if slot >= 0 {
+    Some(adopt(registry, owner, slot))
+  } else if slot == -1 {
+    host_wait_connection(registry, listener.slot, listener.serial)
+    next_connection(registry, owner, listener)
+  } else {
+    None
+  }
+}
+
+fn next_bytes(registry: Registry, conn: Connection, min: Int, max: Int) -> Option[Bytes]
+  fails ConnectionClosed | TcpFailure
+  uses { Async, External, ProcessHost } {
+  host_take(registry, conn.slot, conn.serial, min, max) match {
+    0  -> Some(host_taken(registry))
+    1 -> {
+      host_wait_bytes(registry, conn.slot, conn.serial)
+      next_bytes(registry, conn, min, max)
+    }
+    10 -> None
+    code -> {
+      raise_stream(code, "read", conn)
+      None
+    }
+  }
+}
+
+fn next_until(registry: Registry, conn: Connection, delimiter: Bytes, max: Int) -> Option[Bytes]
+  fails LineTooLong | ConnectionClosed | TcpFailure
+  uses { Async, External, ProcessHost } {
+  host_take_until(registry, conn.slot, conn.serial, delimiter, max) match {
+    0  -> Some(host_taken(registry))
+    1 -> {
+      host_wait_bytes(registry, conn.slot, conn.serial)
+      next_until(registry, conn, delimiter, max)
+    }
+    10 -> None
+    11 -> fail LineTooLong(max:)
+    code -> {
+      raise_stream(code, "read", conn)
+      None
+    }
+  }
+}
+
+fn check_owner(owner: Int, id: Int, what: String) -> () {
+  if owner != id {
+    panic("a TCP #{what} was used outside the with of the handler that opened it")
+  }
+}
+
+# Keep the reader across every wake-up. Another fiber can run before the first one retries.
+handler Reader(registry: Registry, conn: Connection): Held {
+  init(registry: Registry, conn: Connection) {
+    if !host_start_read(registry, conn.slot, conn.serial) {
+      panic("two reads of a TCP connection ran at once")
+    }
+    Self(registry:, conn:)
+  }
+
+  release { host_end_read(self.registry, self.conn.slot, self.conn.serial) }
+
+  fn held() { () }
+}
+
+# The C boundary uses a NUL terminator. Reject a truncated name before reaching either host.
+fn invalid_host(host: String) -> Bool {
+  host == "" || String.contains(host, "\u{0}")
+}
+
+fn check_destination(host: String, port: Int) -> () fails TcpFailure | HostNotFound {
+  if port < 1 || port > 65535 {
+    fail TcpFailure(message: "port #{port} is outside 1 to 65535")
+  }
+  if (
+    invalid_host(host)
+      || String.code_points(host).any(|p| p <= 32 || p == 127)
+      || String.contains(host, "[")
+      || String.contains(host, "]")
+      || (looks_numeric(host) && numeric_address(host).is_none())
+  ) {
+    fail HostNotFound(host:)
+  }
+}
+
+fn listen_host(host: String, port: Int) -> String fails InvalidAddress {
+  if invalid_host(host) || port < 0 || port > 65535 { fail InvalidAddress(host:, port:) }
+  if host.to_ascii_lowercase() == "localhost" {
+    "127.0.0.1"
+  } else {
+    numeric_address(host) |> Option.or_fail(InvalidAddress(host:, port:))
+  }
+}
+
+## The TCP of the operating system. Its release closes the connections and listeners that are still
+## open.
+pub handler SystemTcp(registry: Registry, id: Int): TcpConnect + TcpListen + TcpStream {
+  init {
+    registry = host_open_registry()
+    Self(registry:, id: host_registry_id(registry))
+  }
+
+  release { host_release_registry(self.registry) }
+
+  suspend fn connect(host, port, options, resume) {
+    check_destination(host, port)
+    registry = self.registry
+    name = if host.to_ascii_lowercase() == "localhost" { "localhost" } else { host }
+    slot = host_start_connect(registry, name, port, options.keep_alive)
+    conn = with _pending = Pending(registry:, slot:) {
+      host_wait_open(registry, slot)
+      raise_connect(host_opened(registry, slot), host, port)
+      adopt(registry, self.id, slot)
+    }
+    resume(conn)
+  }
+
+  suspend fn listen(host, port, options, resume) {
+    registry = self.registry
+    numeric = listen_host(host, port)
+    slot = host_start_listen(registry, numeric, port, options.backlog, options.keep_alive)
+    listener = with _pending = Pending(registry:, slot:) {
+      host_wait_open(registry, slot)
+      raise_listen(host_opened(registry, slot), host, port)
+      bound = address_of(registry, slot, False)
+      Listener(owner: self.id, slot:, serial: host_claim(registry, slot), bound:)
+    }
+    resume(listener)
+  }
+
+  suspend fn accept(listener, resume) {
+    check_owner(listener.owner, self.id, "listener")
+    resume(next_connection(self.registry, self.id, listener))
+  }
+
+  suspend fn stop(listener, resume) {
+    check_owner(listener.owner, self.id, "listener")
+    host_close(self.registry, listener.slot, listener.serial)
+    resume(())
+  }
+
+  suspend fn read(conn, min, max, resume) {
+    check_owner(conn.owner, self.id, "connection")
+    if min < 1 || max < min { panic("Tcp.read was given min #{min} and max #{max}") }
+    taken = with _reader = Reader(registry: self.registry, conn:) {
+      next_bytes(self.registry, conn, min, max)
+    }
+    resume(taken)
+  }
+
+  suspend fn read_until(conn, delimiter, max, resume) {
+    check_owner(conn.owner, self.id, "connection")
+    if Bytes.is_empty(delimiter) { panic("Tcp.read_until was given an empty delimiter") }
+    if max < 0 { panic("Tcp.read_until was given max #{max}, which is negative") }
+    taken = with _reader = Reader(registry: self.registry, conn:) {
+      next_until(self.registry, conn, delimiter, max)
+    }
+    resume(taken)
+  }
+
+  suspend fn write(conn, data, resume) {
+    check_owner(conn.owner, self.id, "connection")
+    code = host_write(self.registry, conn.slot, conn.serial, data)
+    if code != 0 { raise_stream(code, "write", conn) }
+    resume(())
+  }
+
+  suspend fn finish(conn, resume) {
+    check_owner(conn.owner, self.id, "connection")
+    code = host_finish(self.registry, conn.slot, conn.serial)
+    if code != 0 { raise_stream(code, "finish", conn) }
+    resume(())
+  }
+
+  suspend fn close(conn, resume) {
+    check_owner(conn.owner, self.id, "connection")
+    host_close(self.registry, conn.slot, conn.serial)
+    resume(())
+  }
+}
+
+# ---- A network for tests ----
+
+## What a test does to the network under a connection. Only `with_test_network` provides it.
+pub effect TestNetwork {
+  ## Breaks the connection, as when a peer crashes: both ends read what had arrived, and then fail
+  ## with ConnectionClosed.
+  fn reset(conn: Connection) -> ()
+  ## Lets nothing through any more and tells neither end, as when a cable is pulled.
+  fn cut(conn: Connection) -> ()
+}
+
+## Breaks the connection, as when a peer crashes.
+pub fn reset(conn: Connection) -> () uses { TestNetwork } {
+  network <- TestNetwork
+  network.reset(conn)
+}
+
+## Lets nothing through any more and tells neither end, as when a cable is pulled.
+pub fn cut(conn: Connection) -> () uses { TestNetwork } {
+  network <- TestNetwork
+  network.cut(conn)
+}
+
+## One end of a connection of a test network. `other` is the serial number of the other end, and
+## `void` counts the bytes written after the connection was cut.
+type Side(
+  conn: Connection,
+  other: Int,
+  arrived: Bytes,
+  ended: Bool,
+  broken: Bool,
+  finished: Bool,
+  cut: Bool,
+  void: Int,
+  # A read waiting for a whole message must be able to grow past the normal window.
+  demand: Int,
+  writes: List[Int],
+  next_write: Int,
+)
+
+type Door(listener: Listener, backlog: Int, ready: List[Connection])
+
+type Wires(sides: Map[Int, Side], doors: Map[Int, Door], opened: Int, waiting: Int)
+
+## A write waits while the other end has this many bytes to read.
+const TEST_WINDOW: Int = 65_536
+
+## Runs `body` with a network in memory in place of SystemTcp, for tests: a server and its clients
+## can run in one program. A read gives at most `segment` bytes at once beyond what it must wait
+## for, so that a program that takes a read for a message is found out. Listeners match by address
+## and port. Names stand for `127.0.0.1`, except that `localhost` also tries `::1` and names ending
+## in `.invalid` are not found. Waiting works with TestClock. Keep handles inside one test network:
+## two separate test networks can assign identical handles.
+##
+## ```emela
+## Tcp.with_test_network(3, || {
+##   Tcp.with_listener("127.0.0.1", 7000, Tcp.options(), |listener| ...)
+## })
+## ```
+pub fn with_test_network[A, E, R](
+  segment: Int,
+  body: fn() -> A fails E uses { TcpConnect, TcpListen, TcpStream, TestNetwork, R },
+) -> A
+  fails E
+  uses { Async, R } {
+  if segment < 1 { panic("Tcp.with_test_network was given segment #{segment}, less than 1") }
+  empty = Wires(sides: Map.empty(), doors: Map.empty(), opened: 0, waiting: 0)
+  (value, _) = State.run(empty, || {
+    with changes = Queue(capacity: 1_000_000) {
+      with TestTcp(changes:, segment:) { body() }
+    }
+  })
+  value
+}
+
+# A fiber that waits for the network to change: its release counts it out again.
+effect Waits { fn waits() -> () }
+
+handler Waiting: Waits {
+  init {
+    wires <- State[Wires]
+    wires.update(|w| Wires(waiting: w.waiting + 1, ..w))
+    Self
+  }
+
+  release {
+    wires <- State[Wires]
+    wires.update(|w| Wires(waiting: w.waiting - 1, ..w))
+  }
+
+  fn waits() { () }
+}
+
+## Waits until the network has changed. Each waiting fiber takes one value, and `changed` puts one
+## for each, so all of them look again.
+fn wait_change(changes: use Queue[()]) -> () uses { State[Wires], Async } {
+  with _waiting = Waiting {
+    changes.take() escape {
+      QueueClosed -> ()
+    }
+  }
+}
+
+fn changed(changes: use Queue[()]) -> () uses { State[Wires] } {
+  wires <- State[Wires]
+  loop wake(left: wires.get().waiting - changes.size()) {
+    if left > 0 {
+      _ = changes.try_offer(())
+      wake(left - 1)
+    }
+  }
+}
+
+fn side_of(serial: Int) -> Option[Side] uses { State[Wires] } {
+  wires <- State[Wires]
+  wires.get().sides.get(serial)
+}
+
+fn put_side(side: Side) -> () uses { State[Wires] } {
+  wires <- State[Wires]
+  wires.update(|w| Wires(sides: w.sides.insert(side.conn.serial, side), ..w))
+}
+
+## Changes the side with the number `serial`, if it is still there.
+fn change_side(serial: Int, f: fn(Side) -> Side fails {} uses {}) -> () uses { State[Wires] } {
+  side_of(serial) match {
+    Some(side) -> put_side(f(side))
+    None       -> ()
+  }
+}
+
+fn put_door(door: Door) -> () uses { State[Wires] } {
+  wires <- State[Wires]
+  wires.update(|w| Wires(doors: w.doors.insert(door.listener.serial, door), ..w))
+}
+
+fn covers(bound: String, host: String) -> Bool {
+  bound == host || bound == "::" || (bound == "0.0.0.0" && !host.contains(":"))
+}
+
+fn looks_numeric(host: String) -> Bool {
+  (
+    host.contains(":")
+      || host.contains("%")
+      || host.code_points().all(|p| p == 46 || (48 <= p && p <= 57))
+  )
+}
+
+error BadIp
+
+fn octets(host: String) -> List[Int] fails BadIp {
+  parts = host.split(".")
+  if List.length(parts) != 4 { fail BadIp }
+  parts.map(|part| {
+    n = Int.parse(part) escape {
+      ParseError(..) -> fail BadIp
+    }
+    if n < 0 || n > 255 || n.to_string() != part { fail BadIp }
+    n
+  })
+}
+
+# An embedded IPv4 address takes the last two words. A double colon may only omit whole words.
+fn ip_words(side: String, last: Bool) -> List[Int] fails BadIp {
+  if side == "" {
+    []
+  } else {
+    parts = side.split(":")
+    parts.enumerate().flat_map(|(i, part)| {
+      if last && i + 1 == List.length(parts) && part.contains(".") {
+        octets(part) match {
+          [a, b, c, d] -> [256 * a + b, 256 * c + d]
+          _            -> fail BadIp
+        }
+      } else {
+        if part == "" || part.byte_size() > 4 { fail BadIp }
+        word = part.to_ascii_lowercase().code_points().fold(from: 0, f: |value, p| {
+          if 48 <= p && p <= 57 {
+            value * 16 + p - 48
+          } else if 97 <= p && p <= 102 {
+            value * 16 + p - 87
+          } else {
+            fail BadIp
+          }
+        })
+        [word]
+      }
+    })
+  }
+}
+
+fn hex_word(n: Int) -> String {
+  digit = String.from_code_point(if n % 16 < 10 { 48 + n % 16 } else { 87 + n % 16 }).or("")
+  if n < 16 { digit } else { "#{hex_word(n / 16)}#{digit}" }
+}
+
+# Use the first longest run of zeros, so two spellings of one address name the same listener.
+fn ipv6(host: String) -> String fails BadIp {
+  words = host.split("::") match {
+    [all] -> ip_words(all, True)
+    [left, right] -> {
+      head = ip_words(left, False)
+      tail = ip_words(right, True)
+      zeros = 8 - List.length(head) - List.length(tail)
+      if zeros < 1 { fail BadIp }
+      head.append(List.range(0, zeros).map(|_| 0)).append(tail)
+    }
+    _     -> fail BadIp
+  }
+  if List.length(words) != 8 { fail BadIp }
+  words match {
+    [0, 0, 0, 0, 0, 65535, a, b] -> "#{a / 256}.#{a % 256}.#{b / 256}.#{b % 256}"
+    _ -> {
+      (start, count, _) = words.enumerate().fold(from: (0, 1, 0), f: |(at, best, run), (i, n)| {
+        length = if n == 0 { run + 1 } else { 0 }
+        if length > best { (i + 1 - length, length, length) } else { (at, best, length) }
+      })
+      parts = words.map(hex_word)
+      if count == 1 {
+        parts.join(":")
+      } else {
+        "#{parts.take(start).join(":")}::#{parts.drop(start + count).join(":")}"
+      }
+    }
+  }
+}
+
+fn numeric_address(host: String) -> Option[String] {
+  {
+    if host == "127.0.0.1" || host == "::1" {
+      Some(host)
+    } else if !host.contains(":") {
+      _ = octets(host)
+      Some(host)
+    } else {
+      host.split("%") match {
+        [ip] -> Some(ipv6(ip))
+        [ip, zone] where zone != "" -> {
+          name = ipv6(ip)
+          if !name.contains(":") || zone.code_points().any(|p| p <= 32 || p == 127) { fail BadIp }
+          Some("#{name}%#{zone}")
+        }
+        _    -> None
+      }
+    }
+  } escape {
+    BadIp -> None
+  }
+}
+
+## The end of a read that finds fewer than `min` bytes: `None` to wait, or how the read ends.
+fn read_ends(side: Side) -> Option[Option[Bytes]] fails ConnectionClosed {
+  if side.broken || (side.ended && !Bytes.is_empty(side.arrived)) {
+    fail ConnectionClosed(peer: side.conn.there)
+  } else if side.ended {
+    Some(None)
+  } else {
+    None
+  }
+}
+
+# The first complete delimiter or suffix that can still become one. A suffix of length
+# zero is always possible. Compare in place so even a large delimiter needs no extra buffer.
+fn delimiter_start(data: Bytes, delimiter: Bytes) -> Int {
+  size = Bytes.size(data)
+  first = delimiter.get(0)
+  loop look(at: 0) {
+    if at == size {
+      size
+    } else if data.get(at) == first && prefix_matches(data, at, delimiter) {
+      at
+    } else {
+      look(at + 1)
+    }
+  }
+}
+
+fn prefix_matches(data: Bytes, at: Int, delimiter: Bytes) -> Bool {
+  count = Int.min(Bytes.size(data) - at, Bytes.size(delimiter))
+  loop compare(i: 1) {
+    if i == count {
+      True
+    } else if data.get(at + i) != delimiter.get(i) {
+      False
+    } else {
+      compare(i + 1)
+    }
+  }
+}
+
+fn test_read(changes: use Queue[()], conn: Connection, min: Int, most: Int) -> Option[Bytes]
+  fails ConnectionClosed
+  uses { State[Wires], Async } {
+  side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
+  size = Bytes.size(side.arrived)
+  if size >= min {
+    n = Int.min(size, most)
+    put_side(Side(arrived: side.arrived.slice(n, size), ..side))
+    changed(changes)
+    Some(side.arrived.slice(0, n))
+  } else {
+    read_ends(side) match {
+      Some(end) -> end
+      None -> {
+        wait_change(changes)
+        test_read(changes, conn, min, most)
+      }
+    }
+  }
+}
+
+fn test_read_until(
+  changes: use Queue[()],
+  conn: Connection,
+  delimiter: Bytes,
+  max: Int,
+) -> Option[Bytes]
+  fails LineTooLong | ConnectionClosed
+  uses { State[Wires], Async } {
+  side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
+  size = Bytes.size(side.arrived)
+  at = delimiter_start(side.arrived, delimiter)
+  if at > max { fail LineTooLong(max:) }
+  if size - at >= Bytes.size(delimiter) {
+    put_side(Side(arrived: side.arrived.slice(at + Bytes.size(delimiter), size), ..side))
+    changed(changes)
+    Some(side.arrived.slice(0, at))
+  } else {
+    read_ends(side) match {
+      Some(end) -> end
+      None -> {
+        wait_change(changes)
+        test_read_until(changes, conn, delimiter, max)
+      }
+    }
+  }
+}
+
+## Waits while the other end has too much to read. Fails when nothing can be written any more.
+fn wait_room(changes: use Queue[()], conn: Connection) -> Side
+  fails ConnectionClosed
+  uses { State[Wires], Async } {
+  side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
+  other = side_of(side.other)
+  if side.finished || side.broken || (other.is_none() && !side.cut) {
+    fail ConnectionClosed(peer: conn.there)
+  }
+  waiting = if side.cut { side.void } else { other.map(|o| Bytes.size(o.arrived)) |> Option.or(0) }
+  demand = if side.cut { 0 } else { other.map(|o| o.demand).or(0) }
+  if waiting < Int.max(TEST_WINDOW, demand) {
+    side
+  } else {
+    wait_change(changes)
+    wait_room(changes, conn)
+  }
+}
+
+fn bound_at(doors: List[Door], host: String, port: Int) -> Bool {
+  doors.any(|door| {
+    other = door.listener.bound
+    other.port == port && (covers(other.host, host) || covers(host, other.host))
+  })
+}
+
+# Search the dynamic range from the current cursor. A fixed listener or an earlier connection
+# must not collide with the next port assigned by the test network.
+fn free_port(w: Wires, host: String) -> Int fails TcpFailure {
+  doors = w.doors.values()
+  sides = w.sides.values()
+  loop try_port(offset: 0) {
+    if offset == 16_384 { fail TcpFailure(message: "no free local TCP port") }
+    port = 49_152 + (w.opened % 16_384 + offset) % 16_384
+    if bound_at(doors, host, port) || sides.any(|s| s.conn.here.port == port) {
+      try_port(offset + 1)
+    } else {
+      port
+    }
+  }
+}
+
+## The listener for `at`, once its line has room for one more connection.
+fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[Wires], Async } {
+  wires <- State[Wires]
+  doors = wires.get().doors.values()
+  door = doors.find(|d| {
+    bound = d.listener.bound
+    bound.port == at.port && covers(bound.host, at.host)
+  })
+  door match {
+    Some(d) where List.length(d.ready) >= d.backlog -> {
+      wait_change(changes)
+      wait_door(changes, at)
+    }
+    _ -> door
+  }
+}
+
+fn next_ready(changes: use Queue[()], listener: Listener) -> Option[Connection]
+  uses { State[Wires], Async } {
+  wires <- State[Wires]
+  wires.get().doors.get(listener.serial) match {
+    None -> None
+    Some(door) -> door.ready match {
+      [first, ..ready] -> {
+        put_door(Door(ready:, ..door))
+        changed(changes)
+        Some(first)
+      }
+      [] -> {
+        wait_change(changes)
+        next_ready(changes, listener)
+      }
+    }
+  }
+}
+
+## Removes one end. The other one reads what had arrived, and then the end.
+fn leave(serial: Int) -> () uses { State[Wires] } {
+  wires <- State[Wires]
+  side_of(serial) match {
+    None -> ()
+    Some(side) -> {
+      wires.update(|w| Wires(sides: w.sides.remove(serial), ..w))
+      if !side.cut { change_side(side.other, |other| Side(ended: True, ..other)) }
+    }
+  }
+}
+
+# A read that runs: a second one on the same connection is a defect until its release.
+effect Reads { fn reads() -> () }
+
+handler Reading(serial: Int): Reads {
+  init(serial: Int, demand: Int, changes: use Queue[()]) {
+    if side_of(serial).map(|side| side.demand > 0) == Some(True) {
+      panic("two reads of a TCP connection ran at once")
+    }
+    change_side(serial, |side| Side(demand:, ..side))
+    if demand > TEST_WINDOW { changed(changes) }
+    Self(serial:)
+  }
+
+  release { change_side(self.serial, |side| Side(demand: 0, ..side)) }
+
+  fn reads() { () }
+}
+
+# A finish must not overtake a writer waiting for room. Release also removes a cancelled writer.
+effect InLine { fn ticket() -> Int }
+
+handler Sending(serial: Int, number: Int, changes: use Queue[()]): InLine {
+  init(serial: Int, changes: use Queue[()]) {
+    number = side_of(serial).map(|s| s.next_write).or(0)
+    change_side(serial, |s| Side(writes: s.writes.append([number]), next_write: number + 1, ..s))
+    Self(serial:, number:, changes:)
+  }
+
+  release {
+    number = self.number
+    change_side(self.serial, |s| Side(writes: s.writes.filter(|w| w != number), ..s))
+    changed(self.changes)
+  }
+
+  fn ticket() { self.number }
+}
+
+fn wait_turn(changes: use Queue[()], conn: Connection, number: Int) -> Side
+  fails ConnectionClosed
+  uses { State[Wires], Async } {
+  side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
+  if side.broken { fail ConnectionClosed(peer: conn.there) }
+  if side.writes.head() == Some(number) {
+    side
+  } else {
+    wait_change(changes)
+    wait_turn(changes, conn, number)
+  }
+}
+
+handler TestTcp(
+  changes: use Queue[()],
+  segment: Int,
+): TcpConnect + TcpListen + TcpStream + TestNetwork {
+  init(changes: use Queue[()], segment: Int) { Self(changes:, segment:) }
+
+  suspend fn connect(host, port, options, resume) {
+    check_destination(host, port)
+    name = host.to_ascii_lowercase()
+    if name.ends_with(".invalid") { fail HostNotFound(host:) }
+    first = Address(host: numeric_address(host).or("127.0.0.1"), port:)
+    (door, there) = wait_door(self.changes, first) match {
+      Some(found) -> (found, first)
+      None where name == "localhost" -> {
+        six = Address(host: "::1", port:)
+        found = wait_door(self.changes, six) |> Option.or_fail(ConnectionRefused(host:, port:))
+        (found, six)
+      }
+      None        -> fail ConnectionRefused(host:, port:)
+    }
+    wires <- State[Wires]
+    n = wires.get().opened
+    local_host = if there.host.contains(":") { "::1" } else { "127.0.0.1" }
+    here = Address(host: local_host, port: free_port(wires.get(), local_host))
+    client = Connection(owner: 0, slot: n, serial: n, here:, there:)
+    server = Connection(owner: 0, slot: n + 1, serial: n + 1, here: there, there: here)
+    wires.update(|w| Wires(opened: n + 2, ..w))
+    fresh = Side(
+      conn: client,
+      other: n + 1,
+      arrived: Bytes.empty(),
+      ended: False,
+      broken: False,
+      finished: False,
+      cut: False,
+      void: 0,
+      demand: 0,
+      writes: [],
+      next_write: 0,
+    )
+    put_side(fresh)
+    put_side(Side(conn: server, other: n, ..fresh))
+    put_door(Door(ready: door.ready.append([server]), ..door))
+    changed(self.changes)
+    resume(client)
+  }
+
+  suspend fn listen(host, port, options, resume) {
+    wires <- State[Wires]
+    w = wires.get()
+    numeric = listen_host(host, port)
+    bound = Address(host: numeric, port: if port == 0 { free_port(w, numeric) } else { port })
+    if bound_at(w.doors.values(), numeric, bound.port) { fail AddressInUse(host:, port:) }
+    listener = Listener(owner: 0, slot: w.opened, serial: w.opened, bound:)
+    wires.set(Wires(opened: w.opened + 1, ..w))
+    put_door(Door(listener:, backlog: options.backlog, ready: []))
+    resume(listener)
+  }
+
+  suspend fn accept(listener, resume) {
+    check_owner(listener.owner, 0, "listener")
+    resume(next_ready(self.changes, listener))
+  }
+
+  suspend fn stop(listener, resume) {
+    check_owner(listener.owner, 0, "listener")
+    wires <- State[Wires]
+    wires.get().doors.get(listener.serial) match {
+      None -> ()
+      Some(door) -> {
+        wires.update(|w| Wires(doors: w.doors.remove(listener.serial), ..w))
+        door.ready.each(|conn| {
+          side_of(conn.serial) match {
+            Some(side) -> change_side(side.other, |other| Side(broken: True, ..other))
+            None       -> ()
+          }
+          leave(conn.serial)
+        })
+      }
+    }
+    changed(self.changes)
+    resume(())
+  }
+
+  suspend fn read(conn, min, max, resume) {
+    check_owner(conn.owner, 0, "connection")
+    if min < 1 || max < min { panic("Tcp.read was given min #{min} and max #{max}") }
+    most = Int.max(min, Int.min(max, self.segment))
+    taken = with _reading = Reading(serial: conn.serial, demand: min, changes: self.changes) {
+      test_read(self.changes, conn, min, most)
+    }
+    resume(taken)
+  }
+
+  suspend fn read_until(conn, delimiter, max, resume) {
+    check_owner(conn.owner, 0, "connection")
+    if Bytes.is_empty(delimiter) { panic("Tcp.read_until was given an empty delimiter") }
+    if max < 0 { panic("Tcp.read_until was given max #{max}, which is negative") }
+    demand = max.checked_add(Bytes.size(delimiter)).or(2_147_483_647)
+    taken = with _reading = Reading(serial: conn.serial, demand:, changes: self.changes) {
+      test_read_until(self.changes, conn, delimiter, max)
+    }
+    resume(taken)
+  }
+
+  suspend fn write(conn, data, resume) {
+    check_owner(conn.owner, 0, "connection")
+    with line = Sending(serial: conn.serial, changes: self.changes) {
+      _ = wait_turn(self.changes, conn, line.ticket())
+      side = wait_room(self.changes, conn)
+      if side.cut {
+        put_side(Side(void: side.void.checked_add(Bytes.size(data)).or(TEST_WINDOW), ..side))
+      } else {
+        change_side(side.other, |o| Side(arrived: Bytes.append(o.arrived, data), ..o))
+      }
+      changed(self.changes)
+      # As with a system, a write that does not fit returns when the rest does.
+      if Bytes.size(data) > 0 { _ = wait_room(self.changes, conn) }
+    }
+    resume(())
+  }
+
+  suspend fn finish(conn, resume) {
+    check_owner(conn.owner, 0, "connection")
+    with line = Sending(serial: conn.serial, changes: self.changes) {
+      side = wait_turn(self.changes, conn, line.ticket())
+      put_side(Side(finished: True, ..side))
+      if !side.cut { change_side(side.other, |other| Side(ended: True, ..other)) }
+      changed(self.changes)
+    }
+    resume(())
+  }
+
+  suspend fn close(conn, resume) {
+    check_owner(conn.owner, 0, "connection")
+    leave(conn.serial)
+    changed(self.changes)
+    resume(())
+  }
+
+  fn reset(conn) {
+    check_owner(conn.owner, 0, "connection")
+    side_of(conn.serial) match {
+      Some(side) -> {
+        put_side(Side(broken: True, ..side))
+        change_side(side.other, |other| Side(broken: True, ..other))
+        changed(self.changes)
+      }
+      None -> ()
+    }
+  }
+
+  fn cut(conn) {
+    check_owner(conn.owner, 0, "connection")
+    side_of(conn.serial) match {
+      Some(side) -> {
+        put_side(Side(cut: True, ..side))
+        change_side(side.other, |other| Side(cut: True, ..other))
+      }
+      None -> ()
+    }
+  }
+}

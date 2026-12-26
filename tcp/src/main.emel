@@ -1,0 +1,38 @@
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Console.{Console}
+import Std.Process.{Process}
+import Std.Task.{Task}
+import Lib
+import Lib.{SystemTcp}
+
+fn main() {
+  with Process, SystemTcp {
+    console <- Console
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      _ = Task.both(
+        || listener.serve(
+          4,
+          |conn| {
+            conn.read_line(32) match {
+              Some(line) -> conn.write(Bytes.encode_utf8("echo: #{line}\n"))
+              None       -> ()
+            }
+          },
+          |_, cause| console.print_error_line(Cause.to_string(cause)),
+        ),
+        || {
+          Lib.with_connection(at.host, at.port, Lib.options(), |client| {
+            client.write(Bytes.encode_utf8("hello\n"))
+            client.finish()
+            reply = client.read_line(32)
+            assert reply == Some("echo: hello")
+            console.print_line(reply.or(""))
+          })
+          listener.stop()
+        },
+      )
+    })
+  }
+}
