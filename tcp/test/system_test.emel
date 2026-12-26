@@ -1,0 +1,151 @@
+# What only the sockets of the operating system show. Everything stays on this machine.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, SystemClock}
+import Std.Task.{Task}
+import Lib
+import Lib.{
+  Address,
+  AddressInUse,
+  AddressUnavailable,
+  Connection,
+  ConnectionClosed,
+  Listener,
+  SystemTcp,
+  TcpConnect,
+  TcpListen,
+  TcpStream,
+}
+
+error NobodyCame derive Show
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn accepted(listener: Listener) -> Connection fails NobodyCame uses { TcpListen } {
+  listener.accept() |> Option.or_fail(NobodyCame)
+}
+
+fn on_system[E](
+  body: fn() -> () fails E uses { Clock, TcpConnect, TcpListen, TcpStream, Async, ProcessHost },
+) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  with SystemClock, SystemTcp { body() }
+}
+
+@test
+fn a_listener_for_ipv6_accepts_ipv4_too() {
+  on_system(|| {
+    Lib.with_listener("::", 0, Lib.options(), |listener| {
+      port = listener.address().port
+      ["127.0.0.1", "::1", "localhost"].each(|host| {
+        Lib.with_connection(host, port, Lib.options(), |client| {
+          server = accepted(listener)
+          assert server.peer() == client.local()
+          assert server.local() == client.peer()
+          assert host == "localhost" || client.peer().host == host
+          server.close()
+        })
+      })
+    })
+  })
+}
+
+@test
+fn a_name_with_several_addresses_finds_the_one_that_answers() {
+  on_system(|| {
+    ["127.0.0.1", "::1"].each(|host| {
+      Lib.with_listener(host, 0, Lib.options(), |listener| {
+        # `localhost` is 127.0.0.1 and ::1 on most machines. Only one of them listens.
+        Lib.with_connection("localhost", listener.address().port, Lib.options(), |client| {
+          assert client.peer() == listener.address()
+        })
+      })
+    })
+  })
+}
+
+@test
+fn a_peer_that_closes_without_reading_ends_the_writer() {
+  on_system(|| {
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      client = Lib.connect(at.host, at.port)
+      server = accepted(listener)
+      large = Bytes.concat(
+        List.range(0, 1000).map(|_| {
+          Bytes.concat(List.range(0, 100).map(|_| text("0123456789")))
+        }),
+      )
+      (ended, _) = Task.both(|| write_all(server, large, 100), || {
+        assert client.read_exact(1000).is_some()
+        client.close()
+      })
+      assert ended == "closed by #{Lib.to_string(client.local())}"
+      server.close()
+    })
+  })
+}
+
+fn write_all(conn: Connection, data: Bytes, times: Int) -> String
+  fails Lib.TcpFailure
+  uses { TcpStream } {
+  {
+    List.range(0, times).each(|_| conn.write(data))
+    "all written"
+  } escape {
+    ConnectionClosed(peer:) -> "closed by #{Lib.to_string(peer)}"
+  }
+}
+
+@test
+fn a_port_can_be_listened_on_again_at_once() {
+  on_system(|| {
+    first = Lib.listen("127.0.0.1", 0)
+    at = first.address()
+    taken = Lib.with_listener(at.host, at.port, Lib.options(), |_| "bound") escape {
+      AddressInUse(port:, ..) -> "in use: #{port}"
+    }
+    assert taken == "in use: #{at.port}"
+    client = Lib.connect(at.host, at.port)
+    accepted(first).close()
+    assert client.read(1) == None
+    client.close()
+    first.stop()
+    Lib.with_listener(at.host, at.port, Lib.options(), |again| {
+      assert again.address() == at
+    })
+  })
+}
+
+@test
+fn an_address_of_another_machine_cannot_be_listened_on() {
+  on_system(|| {
+    host = Lib.with_listener("192.0.2.1", 0, Lib.options(), |_| "bound") escape {
+      AddressUnavailable(host:, ..) -> host
+    }
+    assert host == "192.0.2.1"
+  })
+}
+
+@test
+fn clients_that_are_gone_before_accept_are_no_error() {
+  on_system(|| {
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      List.range(0, 5).each(|_| Lib.connect(at.host, at.port).close())
+      last = Lib.connect(at.host, at.port)
+      last.write(text("here"))
+      word = loop next(left: 10) {
+        first = accepted(listener).closing(|conn| {
+          conn.read(10) escape {
+            ConnectionClosed(..) -> None
+          }
+        })
+        if first.is_some() || left == 0 { first } else { next(left - 1) }
+      }
+      assert word == Some(text("here"))
+      last.close()
+    })
+  })
+}

@@ -1,0 +1,203 @@
+# The accept loop: the limit, a connection that fails, a graceful stop, and its deadline.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Clock.{Clock, SystemClock}
+import Std.State.{State}
+import Std.Task.{Task}
+import Lib
+import Lib.{
+  Connection,
+  ConnectionClosed,
+  Listener,
+  SystemTcp,
+  TcpConnect,
+  TcpFailure,
+  TcpListen,
+  TcpStream,
+}
+
+type Seen(open: Int, most: Int, served: Int, failures: List[String])
+
+error Rejected(word: String) derive Show
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn on_both[E](
+  body: fn() -> () fails E uses {
+    Clock,
+    State[Seen],
+    TcpConnect,
+    TcpListen,
+    TcpStream,
+    Async,
+    ProcessHost,
+  },
+) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  none = Seen(open: 0, most: 0, served: 0, failures: [])
+  with SystemClock {
+    with SystemTcp { State.run(none, body) }
+    State.run(none, || Lib.with_test_network(5, body))
+  }
+  ()
+}
+
+## Answers each line with the line. `bad` fails, and `panic` is a defect.
+fn echo(conn: Connection) -> ()
+  fails Rejected | Lib.LineTooLong | Lib.InvalidText | ConnectionClosed | TcpFailure
+  uses { TcpStream, State[Seen] } {
+  conn.read_line(100) match {
+    None          -> ()
+    Some("bad")   -> fail Rejected(word: "bad")
+    Some("panic") -> panic("told to")
+    Some(line) -> {
+      conn.write(text("#{line}\n"))
+      echo(conn)
+    }
+  }
+}
+
+fn count(conn: Connection) -> ()
+  fails Rejected | Lib.LineTooLong | Lib.InvalidText | ConnectionClosed | TcpFailure
+  uses { TcpStream, State[Seen] } {
+  seen <- State[Seen]
+  seen.update(|s| Seen(open: s.open + 1, most: Int.max(s.most, s.open + 1), ..s))
+  echo(conn) escape {
+    Rejected(word:) -> {
+      seen.update(|s| Seen(open: s.open - 1, ..s))
+      fail Rejected(word:)
+    }
+  }
+  seen.update(|s| Seen(open: s.open - 1, served: s.served + 1, ..s))
+}
+
+fn report[E](conn: Connection, cause: Cause[E]) -> () uses { State[Seen] } {
+  seen <- State[Seen]
+  assert conn.peer().host == "127.0.0.1"
+  seen.update(|s| Seen(failures: [Cause.to_string(cause), ..s.failures], ..s))
+}
+
+@test
+fn a_server_serves_many_clients_within_its_limit() {
+  on_both(|| {
+    seen <- State[Seen]
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      Task.both(|| listener.serve(4, count, report), || {
+        four = List.range(0, 4).map(|_| Lib.connect(at.host, at.port))
+        four.each(|conn| {
+          conn.write(text("hello\n"))
+          assert conn.read_line(100) == Some("hello")
+        })
+        # The fifth waits until one of the four ends.
+        fifth = Lib.connect(at.host, at.port)
+        fifth.write(text("me too\n"))
+        assert Task.timeout(50, || fifth.read_line(100)) == None
+        assert seen.get().open == 4
+        four.each(|conn| conn.close())
+        assert fifth.read_line(100) == Some("me too")
+        fifth.close()
+        Task.map(List.range(0, 40), |n| {
+          answer = Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
+            conn.write(text("client #{n}\n"))
+            conn.read_line(100)
+          })
+          assert answer == Some("client #{n}")
+        })
+        listener.stop()
+      })
+      s = seen.get()
+      assert s.served == 45
+      assert s.most == 4
+      assert s.failures == []
+    })
+  })
+}
+
+@test
+fn a_connection_that_fails_does_not_end_the_others() {
+  on_both(|| {
+    seen <- State[Seen]
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      Task.both(|| listener.serve(10, count, report), || {
+        Lib.with_connection(at.host, at.port, Lib.options(), |steady| {
+          steady.write(text("one\n"))
+          assert steady.read_line(100) == Some("one")
+          ["bad", "panic"].each(|word| {
+            ended = Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
+              conn.write(text("#{word}\n"))
+              conn.read_line(100)
+            })
+            assert ended == None
+          })
+          steady.write(text("two\n"))
+          assert steady.read_line(100) == Some("two")
+        })
+        listener.stop()
+      })
+      s = seen.get()
+      assert s.served == 1
+      assert List.length(s.failures) == 2
+      assert s.failures.any(|f| String.contains(f, "Rejected(word: \"bad\")"))
+      assert s.failures.any(|f| String.contains(f, "told to"))
+    })
+  })
+}
+
+@test
+fn a_graceful_stop_waits_for_the_open_connections() {
+  on_both(|| {
+    clock <- Clock
+    seen <- State[Seen]
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      Task.both(
+        || {
+          listener.serve(10, count, report)
+          assert seen.get().served == 1
+        },
+        || {
+          Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
+            conn.write(text("one\n"))
+            assert conn.read_line(100) == Some("one")
+            listener.stop()
+            clock.sleep(30)
+            refused = Lib.with_connection(at.host, at.port, Lib.options(), |_| False) escape {
+              Lib.ConnectionRefused(..) -> True
+            }
+            assert refused
+            assert seen.get().served == 0
+            # The connection that was open is still served.
+            conn.write(text("two\n"))
+            assert conn.read_line(100) == Some("two")
+          })
+        },
+      )
+    })
+    ()
+  })
+}
+
+@test
+fn a_deadline_closes_what_is_still_open() {
+  on_both(|| {
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
+        with tasks = Task.Group {
+          server = tasks.start(|| listener.serve(10, count, report))
+          conn.write(text("one\n"))
+          assert conn.read_line(100) == Some("one")
+          listener.stop()
+          assert Task.timeout(30, || server.join()) == None
+        }
+        # The end of the group interrupted the server, which closed the connection.
+        assert conn.read_line(100) == None
+      })
+    })
+    ()
+  })
+}

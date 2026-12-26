@@ -1,0 +1,162 @@
+# An accept failure must reach serve's caller, even before the first connection.
+# For a delimiter, only a still possible prefix justifies waiting past the limit.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Clock.{SystemClock}
+import Std.Exit.{Failure, Success}
+import Std.Task.{Task}
+import Lib
+import Lib.{Connection, ConnectionClosed, LineTooLong, Listener, SystemTcp}
+
+error NoPeer
+
+fn reject_foreign(listener: Listener) {
+  result = Exit.attempt(|| Task.timeout(500, || listener.serve(1, |_| (), |_, _| ())))
+  result match {
+    Success(None)    -> panic("a failed accept left serve waiting")
+    Success(Some(_)) -> panic("a foreign listener was treated as stopped")
+    Failure(cause)   -> assert Cause.to_string(cause).contains("outside the with of the handler")
+  }
+}
+
+@test
+fn serve_rejects_an_expired_listener() {
+  stale = with SystemTcp { Lib.listen("127.0.0.1", 0) }
+  with SystemClock, SystemTcp { reject_foreign(stale) }
+}
+
+@test
+fn serve_rejects_a_system_listener_on_a_test_network() {
+  with SystemClock, SystemTcp {
+    listener = Lib.listen("127.0.0.1", 0)
+    Lib.with_test_network(1, || reject_foreign(listener))
+  }
+}
+
+@test
+fn serve_rejects_a_test_listener_on_the_system() {
+  listener = Lib.with_test_network(1, || Lib.listen("127.0.0.1", 0))
+  with SystemClock, SystemTcp { reject_foreign(listener) }
+}
+
+fn stopped() {
+  listener = Lib.listen("127.0.0.1", 0)
+  listener.stop()
+  assert Task.timeout(500, || listener.serve(1, |_| (), |_, _| ())) == Some(())
+}
+
+@test
+fn serve_returns_normally_on_its_own_stopped_listener() {
+  with SystemClock {
+    with SystemTcp { stopped() }
+    Lib.with_test_network(1, stopped)
+  }
+}
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn connected() {
+  listener = Lib.listen("127.0.0.1", 0)
+  sender = Lib.connect("127.0.0.1", listener.address().port)
+  reader = listener.accept() |> Option.or_fail(NoPeer)
+  (sender, reader)
+}
+
+fn expect_overflow(reader: Connection, delimiter: String, limit: Int) {
+  result = Task.timeout(500, || {
+    {
+      _ = reader.read_until(text(delimiter), limit)
+      "accepted"
+    } escape {
+      LineTooLong(max:)    -> "overflow at #{max}"
+      ConnectionClosed(..) -> "closed"
+    }
+  })
+  assert result == Some("overflow at #{limit}")
+}
+
+fn overflow(eof: Bool) {
+  (sender, reader) = connected()
+  sender.write(text("abc"))
+  if eof { sender.finish() }
+  expect_overflow(reader, "END", 2)
+  assert reader.read_exact(3) == Some(text("abc"))
+  if eof { assert reader.read(1) == None }
+}
+
+@test
+fn overflow_before_eof_on_the_system() {
+  with SystemClock, SystemTcp { overflow(False) }
+}
+
+@test
+fn overflow_before_eof_on_a_test_network() {
+  with SystemClock { Lib.with_test_network(1, || overflow(False)) }
+}
+
+@test
+fn overflow_at_eof_on_the_system() {
+  with SystemClock, SystemTcp { overflow(True) }
+}
+
+@test
+fn overflow_at_eof_on_a_test_network() {
+  with SystemClock { Lib.with_test_network(1, || overflow(True)) }
+}
+
+fn split_delimiter() {
+  (sender, reader) = connected()
+  end = text("END")
+  sender.write(text("abE"))
+  assert Task.timeout(30, || reader.read_until(end, 2)) == None
+  sender.write(text("N"))
+  assert Task.timeout(30, || reader.read_until(end, 2)) == None
+  sender.write(text("DabcEND"))
+  assert reader.read_until(end, 2) == Some(text("ab"))
+  expect_overflow(reader, "END", 2)
+  assert reader.read_until(end, 3) == Some(text("abc"))
+  sender.write(text("abEN"))
+  sender.finish()
+  closed = reader.read_until(end, 2) escape {
+    ConnectionClosed(..) -> Some(text("closed"))
+  }
+  assert closed == Some(text("closed"))
+  assert reader.read_exact(4) == Some(text("abEN"))
+}
+
+@test
+fn a_possible_prefix_waits_and_an_incomplete_prefix_at_eof_is_preserved() {
+  with SystemClock {
+    with SystemTcp { split_delimiter() }
+    Lib.with_test_network(1, split_delimiter)
+  }
+}
+
+fn overlap() {
+  (sender, reader) = connected()
+  # The possible start moves from byte 1 to byte 2 when the third A arrives.
+  sender.write(text("xAAA"))
+  assert Task.timeout(30, || reader.read_until(text("AAB"), 2)) == None
+  sender.write(text("B"))
+  assert reader.read_until(text("AAB"), 2) == Some(text("xA"))
+  sender.write(text("abEX"))
+  expect_overflow(reader, "END", 2)
+  assert reader.read_exact(4) == Some(text("abEX"))
+  # A possible start before the limit must be considered even when the last byte is not E.
+  sender.write(text("aEN"))
+  assert Task.timeout(30, || reader.read_until(text("END"), 2)) == None
+  sender.write(text("D"))
+  assert reader.read_until(text("END"), 2) == Some(text("a"))
+  sender.write(text("x"))
+  expect_overflow(reader, "END", 0)
+  assert reader.read_exact(1) == Some(text("x"))
+}
+
+@test
+fn overlapping_delimiter_prefixes_can_start_before_or_at_the_limit() {
+  with SystemClock {
+    with SystemTcp { overlap() }
+    Lib.with_test_network(1, overlap)
+  }
+}

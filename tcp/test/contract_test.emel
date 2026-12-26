@@ -1,0 +1,647 @@
+# What holds on the TCP of the operating system and on a test network alike.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Clock.{Clock, SystemClock}
+import Std.Deferred.{Deferred}
+import Std.Exit.{Failure, Success}
+import Std.Task.{Task}
+import Lib
+import Lib.{
+  Address,
+  AddressInUse,
+  Connection,
+  ConnectionClosed,
+  ConnectionRefused,
+  InvalidAddress,
+  LineTooLong,
+  Listener,
+  SystemTcp,
+  TcpConnect,
+  TcpFailure,
+  TcpListen,
+  TcpStream,
+}
+
+error NotAccepted
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+fn repeat(s: String, n: Int) -> Bytes {
+  part = text(s)
+  block = Bytes.concat(List.range(0, 1000).map(|_| part))
+  Bytes.append(
+    Bytes.concat(List.range(0, n / 1000).map(|_| block)),
+    Bytes.concat(List.range(0, n % 1000).map(|_| part)),
+  )
+}
+
+fn on_both[E](
+  body: fn() -> () fails E uses { Clock, TcpConnect, TcpListen, TcpStream, Async, ProcessHost },
+) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  with SystemClock {
+    with SystemTcp { body() }
+    Lib.with_test_network(5, body)
+    Lib.with_test_network(100_000, body)
+  }
+}
+
+## As `on_both`, for a body that transfers much: with segments that are not tiny.
+fn on_both_large[E](
+  body: fn() -> () fails E uses { Clock, TcpConnect, TcpListen, TcpStream, Async, ProcessHost },
+) -> ()
+  fails E
+  uses { Async, ProcessHost } {
+  with SystemClock {
+    with SystemTcp { body() }
+    Lib.with_test_network(10_000, body)
+  }
+}
+
+## Runs `server` with one accepted connection and `client` with the other end of it.
+fn pair[A, B, E, R](
+  server: fn(Connection) -> A fails E uses { R },
+  client: fn(Connection) -> B fails E uses { R },
+) -> (A, B)
+  fails E | NotAccepted | InvalidAddress | AddressInUse | Lib.AddressUnavailable | Lib.PermissionDenied | Lib.HostNotFound | ConnectionRefused | Lib.Unreachable | TcpFailure
+  uses { TcpConnect, TcpListen, TcpStream, Async, R } {
+  Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+    at = listener.address()
+    Task.both(
+      || (listener.accept() |> Option.or_fail(NotAccepted)).closing(server),
+      || Lib.with_connection(at.host, at.port, Lib.options(), client),
+    )
+  })
+}
+
+@test
+fn a_line_goes_there_and_back() {
+  on_both(|| {
+    (served, answer) = pair(
+      |conn| {
+        line = conn.read_line(100)
+        conn.write(text("you said #{line |> Option.or("nothing")}\r\n"))
+        line
+      },
+      |conn| {
+        conn.write(text("hello\n"))
+        first = conn.read_line(100)
+        assert conn.read_line(100) == None
+        first
+      },
+    )
+    assert served == Some("hello")
+    assert answer == Some("you said hello")
+  })
+}
+
+@test
+fn addresses_of_both_ends_agree() {
+  on_both(|| {
+    ((here, there), (client_here, client_there)) = pair(
+      |conn| (conn.local(), conn.peer()),
+      |conn| (conn.local(), conn.peer()),
+    )
+    assert here == client_there
+    assert there == client_here
+    assert here.host == "127.0.0.1"
+  })
+}
+
+@test
+fn reads_of_every_kind_share_one_buffer() {
+  on_both(|| {
+    (_, got) = pair(|conn| conn.write(text("line one\r\n0005helloline two\nrest")), |conn| {
+      first = conn.read_line(80)
+      length = conn.read_exact(4)
+      body = conn.read_exact(5)
+      second = conn.read_line(80)
+      rest = conn.read_exact(4)
+      assert conn.read(10) == None
+      assert conn.read_exact(10) == None
+      assert conn.read_line(10) == None
+      (first, length, body, second, rest)
+    })
+    expected = (
+      Some("line one"),
+      Some(text("0005")),
+      Some(text("hello")),
+      Some("line two"),
+      Some(text("rest")),
+    )
+    assert got == expected
+  })
+}
+
+@test
+fn an_end_in_the_middle_is_not_an_end() {
+  on_both(|| {
+    pair(|conn| conn.write(text("no end")), |conn| {
+      cut_line = conn.read_line(80) escape {
+        ConnectionClosed(peer:) -> Some("closed by #{peer.host}")
+      }
+      assert cut_line == Some("closed by 127.0.0.1")
+      cut_bytes = conn.read_exact(7) escape {
+        ConnectionClosed(..) -> None
+      }
+      assert cut_bytes == None
+      # What came is still there.
+      assert conn.read_exact(6) == Some(text("no end"))
+      assert conn.read(1) == None
+    })
+    ()
+  })
+}
+
+@test
+fn a_line_has_a_limit() {
+  on_both(|| {
+    pair(|conn| conn.write(text("12345\n123456\n")), |conn| {
+      assert conn.read_line(5) == Some("12345")
+      long = conn.read_line(5) escape {
+        LineTooLong(max:) -> Some("over #{max}")
+      }
+      assert long == Some("over 5")
+      assert conn.read_line(6) == Some("123456")
+    })
+    ()
+  })
+}
+
+@test
+fn finishing_ends_one_direction_only() {
+  on_both(|| {
+    (request, answer) = pair(
+      |conn| {
+        request = read_all(conn, [])
+        conn.write(text("#{Bytes.size(request)} bytes"))
+        request
+      },
+      |conn| {
+        conn.write(text("question"))
+        conn.finish()
+        refused = {
+          conn.write(text("more"))
+          False
+        } escape {
+          ConnectionClosed(..) -> True
+        }
+        assert refused
+        read_all(conn, [])
+      },
+    )
+    assert request == text("question")
+    assert answer == text("8 bytes")
+  })
+}
+
+fn read_all(conn: Connection, parts: List[Bytes]) -> Bytes
+  fails ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  conn.read(65_536) match {
+    Some(part) -> read_all(conn, [part, ..parts])
+    None       -> Bytes.concat(parts.reverse())
+  }
+}
+
+@test
+fn a_large_transfer_arrives_whole() {
+  on_both_large(|| {
+    data = repeat("0123456789abcdef", 50_000)
+    (_, got) = pair(|conn| conn.write(data), |conn| read_all(conn, []))
+    assert got == data
+  })
+}
+
+@test
+fn a_port_without_a_listener_refuses() {
+  on_both(|| {
+    port = Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      port = listener.address().port
+      taken = Lib.with_listener("127.0.0.1", port, Lib.options(), |_| 0) escape {
+        AddressInUse(port:, ..) -> port
+      }
+      assert taken == port
+      port
+    })
+    refused = Lib.with_connection("127.0.0.1", port, Lib.options(), |_| 0) escape {
+      ConnectionRefused(host:, port:) -> if host == "127.0.0.1" { port } else { -1 }
+    }
+    assert refused == port
+    named = Lib.with_listener("example.com", 80, Lib.options(), |_| "") escape {
+      InvalidAddress(host:, port:) -> "#{host} #{port}"
+    }
+    assert named == "example.com 80"
+  })
+}
+
+@test
+fn stopping_ends_a_waiting_accept() {
+  on_both(|| {
+    clock <- Clock
+    listener = Lib.listen("127.0.0.1", 0)
+    (accepted, _) = Task.both(|| listener.accept(), || {
+      clock.sleep(20)
+      listener.stop()
+    })
+    assert accepted == None
+    assert listener.accept() == None
+    listener.stop()
+  })
+}
+
+@test
+fn closing_ends_a_waiting_read() {
+  on_both(|| {
+    clock <- Clock
+    pair(
+      |conn| {
+        (ended, _) = Task.both(
+          || conn.read(10) escape {
+            ConnectionClosed(..) -> Some(text("closed"))
+          },
+          || {
+            clock.sleep(20)
+            conn.close()
+          },
+        )
+        assert ended == Some(text("closed"))
+        conn.close()
+      },
+      |conn| {
+        _ = conn.read(10) escape {
+          ConnectionClosed(..) -> None
+        }
+      },
+    )
+    ()
+  })
+}
+
+@test
+fn a_timeout_of_a_read_loses_nothing() {
+  on_both(|| {
+    clock <- Clock
+    total = 200
+    (_, got) = pair(
+      |conn| List.range(0, total).each(|n| {
+        conn.write(text("#{n}"))
+        if n % 3 == 0 { clock.sleep(1) }
+        conn.write(text("\n"))
+      }),
+      |conn| loop next(lines: []) {
+        if List.length(lines) == total {
+          lines.reverse()
+        } else {
+          Task.timeout(1, || conn.read_line(10)) match {
+            Some(Some(line)) -> next([line, ..lines])
+            Some(None)       -> lines.reverse()
+            None             -> next(lines)
+          }
+        }
+      },
+    )
+    assert got == List.range(0, total).map(|n| "#{n}")
+  })
+}
+
+@test
+fn a_write_waits_for_a_peer_that_does_not_read() {
+  on_both_large(|| {
+    clock <- Clock
+    # More than the buffers of both ends hold.
+    large = repeat("0123456789abcdef", 1_000_000)
+    with given_up = Deferred {
+      pair(
+        |conn| {
+          assert Task.timeout(50, || conn.write(large)) == None
+          # The interrupted write goes on in the background, whole. The next one has not begun, and
+          # leaves the line.
+          assert Task.timeout(50, || conn.write(text("never"))) == None
+          with group = Task.Group {
+            last = group.start(|| conn.write(text("end")))
+            clock.sleep(5)
+            ending = group.start(|| conn.finish())
+            clock.sleep(5)
+            too_late = group.start(|| {
+              {
+                conn.write(text("too late"))
+                False
+              } escape {
+                ConnectionClosed(..) -> True
+              }
+            })
+            again = group.start(|| conn.finish())
+            clock.sleep(5)
+            given_up.complete(())
+            last.join()
+            ending.join()
+            assert too_late.join()
+            again.join()
+          }
+        },
+        |conn| {
+          given_up.await()
+          assert conn.read_exact(16_000_000) == Some(large)
+          assert conn.read_exact(3) == Some(text("end"))
+          assert conn.read(1) == None
+        },
+      )
+    }
+    ()
+  })
+}
+
+@test
+fn writes_from_several_fibers_do_not_mix() {
+  on_both_large(|| {
+    letters = ["a", "b", "c", "d"]
+    (_, lines) = pair(
+      |conn| {
+        Task.map(letters, |letter| {
+          List.range(0, 20).each(|_| {
+            conn.write(Bytes.append(repeat(letter, 30_000), text("\n")))
+          })
+        })
+        ()
+      },
+      |conn| loop next(lines: []) {
+        conn.read_line(100_000) match {
+          Some(line) -> next([line, ..lines])
+          None       -> lines
+        }
+      },
+    )
+    assert List.length(lines) == 80
+    assert lines.all(|line| letters.any(|letter| Bytes.encode_utf8(line) == repeat(letter, 30_000)))
+  })
+}
+
+@test
+fn two_reads_at_once_are_a_defect() {
+  on_both(|| {
+    clock <- Clock
+    pair(
+      |conn| {
+        clock.sleep(100)
+        conn.write(text("x"))
+      },
+      |conn| {
+        (first, second) = Task.both(|| conn.read(1), || {
+          clock.sleep(20)
+          Exit.attempt(|| conn.read(1)) match {
+            Success(_)     -> "read"
+            Failure(cause) -> Cause.to_string(cause)
+          }
+        })
+        assert first == Some(text("x"))
+        assert String.contains(second, "two reads of a TCP connection ran at once")
+      },
+    )
+    ()
+  })
+}
+
+@test
+fn a_connection_of_another_handler_is_a_defect() {
+  with SystemTcp {
+    stale = with SystemTcp { Lib.listen("127.0.0.1", 0) }
+    Exit.attempt(|| stale.accept()) match {
+      Success(_) -> panic("accepted from a stale listener")
+      Failure(cause) -> {
+        assert String.contains(Cause.to_string(cause), "outside the with of the handler")
+      }
+    }
+  }
+}
+
+@test
+fn host_validation_precedes_name_lookup() {
+  on_both(|| {
+    invalid = [
+      "",
+      "127.0.0.1\u{0}example",
+      "127.0.0.01",
+      "1.2.3",
+      "256.1.2.3",
+      " ::1",
+      "[::1]",
+      ":1",
+      ":::",
+      "1:2:3:4:5:6:7:8:9",
+      "::g",
+      "::1%",
+      "::1%x%y",
+      "127.0.0.1%lo",
+    ]
+    invalid.each(|host| {
+      refused = Lib.with_listener(host, 0, Lib.options(), |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert refused
+      missing = Lib.with_connection(host, 1, Lib.options(), |_| False) escape {
+        Lib.HostNotFound(..) -> True
+      }
+      assert missing
+    })
+    [-1, 65_536].each(|port| {
+      invalid_port = Lib.with_listener("localhost", port, Lib.options(), |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert invalid_port
+    })
+    [0, -1, 65_536].each(|port| {
+      invalid_port = Lib.with_connection("localhost", port, Lib.options(), |_| False) escape {
+        TcpFailure(message:) -> message == "port #{port} is outside 1 to 65535"
+      }
+      assert invalid_port
+    })
+  })
+}
+
+@test
+fn localhost_tries_both_families_in_order() {
+  on_both(|| {
+    Lib.with_listener("0:0:0:0:0:0:0:1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      assert at.host == "::1"
+      assert Lib.to_string(at) == "[::1]:#{at.port}"
+      Lib.with_connection("localhost", at.port, Lib.options(), |client| {
+        assert client.peer() == at
+        assert client.local().host == "::1"
+        server = listener.accept() |> Option.or_fail(NotAccepted)
+        assert server.local() == at
+        assert server.peer() == client.local()
+        server.close()
+      })
+    })
+    Lib.with_listener("::", 0, Lib.options(), |listener| {
+      Lib.with_connection("localhost", listener.address().port, Lib.options(), |client| {
+        assert client.peer().host == "127.0.0.1"
+      })
+    })
+  })
+}
+
+@test
+fn delimiters_cross_writes_and_overflow_takes_nothing() {
+  on_both(|| {
+    delimiter = text("END")
+    with seen = Deferred {
+      pair(
+        |sender| {
+          sender.write(text("abcEN"))
+          seen.await()
+          sender.write(text("DENDlongEND"))
+          sender.write(Bytes.hex("ff0a0a"))
+        },
+        |reader| {
+          assert Task.timeout(15, || reader.read_until(delimiter, 2_147_483_647)) == None
+          seen.complete(())
+          assert reader.read_until(delimiter, 3) == Some(text("abc"))
+          assert reader.read_until(delimiter, 0) == Some(Bytes.empty())
+          long = reader.read_until(delimiter, 3) escape {
+            LineTooLong(max:) -> Some(text("over #{max}"))
+          }
+          assert long == Some(text("over 3"))
+          assert reader.read_until(delimiter, 4) == Some(text("long"))
+          invalid = reader.read_line(1) escape {
+            Lib.InvalidText -> Some("invalid")
+          }
+          assert invalid == Some("invalid")
+          assert reader.read_line(0) == Some("")
+          assert reader.read_until(delimiter, 2_147_483_647) == None
+        },
+      )
+    }
+    ()
+  })
+}
+
+@test
+fn a_complete_read_can_span_multiple_windows() {
+  on_both_large(|| {
+    chunk = repeat("abcd", 16_384)
+    all = Bytes.append(chunk, chunk)
+    result = Task.timeout(5_000, || {
+      pair(
+        |sender| {
+          List.range(0, 4).each(|_| sender.write(chunk))
+          sender.write(text("\r\n"))
+          sender.finish()
+        },
+        |reader| {
+          assert reader.read_exact(131_072) == Some(all)
+          assert reader.read_until(text("\r\n"), 131_072) == Some(all)
+          assert reader.read(10) == None
+        },
+      )
+      ()
+    })
+    assert result.is_some()
+  })
+}
+
+@test
+fn a_cancelled_accept_and_a_closed_handle_leave_the_next_connection_alone() {
+  on_both(|| {
+    first = Lib.listen("127.0.0.1", 0)
+    assert Task.timeout(10, || first.accept()) == None
+    at = first.address()
+    old_client = Lib.connect(at.host, at.port)
+    old_server = first.accept() |> Option.or_fail(NotAccepted)
+    old_client.close()
+    old_server.close()
+    first.stop()
+    second = Lib.listen("127.0.0.1", 0)
+    first.stop()
+    assert first.accept() == None
+    client = Lib.connect(second.address().host, second.address().port)
+    server = second.accept() |> Option.or_fail(NotAccepted)
+    old_client.close()
+    old_server.close()
+    rejected = {
+      old_client.write(text("wrong"))
+      False
+    } escape {
+      ConnectionClosed(..) -> True
+    }
+    assert rejected
+    client.write(text("x"))
+    assert server.read_exact(1) == Some(text("x"))
+    client.close()
+    server.close()
+    second.stop()
+  })
+}
+
+@test
+fn a_system_handle_cannot_act_on_a_test_network_or_the_other_way_round() {
+  with SystemTcp {
+    real = Lib.listen("127.0.0.1", 0)
+    client = Lib.connect(real.address().host, real.address().port)
+    (fake, test_client) = Lib.with_test_network(1, || {
+      listener = Lib.listen("127.0.0.1", 0)
+      test_client = Lib.connect("127.0.0.1", listener.address().port)
+      Exit.attempt(|| real.stop()) match {
+        Success(_)     -> panic("stopped the test listener with a system handle")
+        Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+      }
+      Exit.attempt(|| client.close()) match {
+        Success(_)     -> panic("closed the test connection with a system handle")
+        Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+      }
+      peer = listener.accept() |> Option.or_fail(NotAccepted)
+      test_client.write(text("x"))
+      assert peer.read_exact(1) == Some(text("x"))
+      (listener, test_client)
+    })
+    Exit.attempt(|| fake.stop()) match {
+      Success(_)     -> panic("stopped the system listener with a test handle")
+      Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+    }
+    Exit.attempt(|| test_client.close()) match {
+      Success(_)     -> panic("closed the system connection with a test handle")
+      Failure(cause) -> assert String.contains(Cause.to_string(cause), "outside the with")
+    }
+    peer = real.accept() |> Option.or_fail(NotAccepted)
+    client.write(text("y"))
+    assert peer.read_exact(1) == Some(text("y"))
+  }
+}
+
+fn relay(source: Connection, destination: Connection) -> ()
+  fails ConnectionClosed | TcpFailure
+  uses { TcpStream } {
+  source.read(23) match {
+    None -> destination.finish()
+    Some(data) -> {
+      destination.write(data)
+      relay(source, destination)
+    }
+  }
+}
+
+@test
+fn a_proxy_can_copy_both_directions_and_forward_half_closes() {
+  on_both(|| {
+    front = Lib.listen("127.0.0.1", 0)
+    back = Lib.listen("127.0.0.1", 0)
+    user = Lib.connect("127.0.0.1", front.address().port)
+    left = front.accept() |> Option.or_fail(NotAccepted)
+    right = Lib.connect("127.0.0.1", back.address().port)
+    service = back.accept() |> Option.or_fail(NotAccepted)
+    _ = Task.both(|| Task.both(|| relay(left, right), || relay(right, left)), || {
+      user.write(text("ping"))
+      user.finish()
+      assert service.read_exact(4) == Some(text("ping"))
+      assert service.read(1) == None
+      service.write(text("pong"))
+      service.finish()
+      assert user.read_exact(4) == Some(text("pong"))
+      assert user.read(1) == None
+    })
+  })
+}

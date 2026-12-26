@@ -1,0 +1,204 @@
+# The runtime switches between fibers after a certain number of calls that may suspend, also between
+# two host functions of one operation. These tests make so many calls that the switch happens at
+# every one of them, and look for bytes that are lost, mixed or not noticed.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, SystemClock}
+import Std.Deferred.{Deferred}
+import Std.Task.{Task}
+import Lib
+import Lib.{Connection, ConnectionClosed, SystemTcp, TcpFailure, TcpStream}
+
+error NobodyCame derive Show
+
+fn pair[A, E, R](body: fn(Connection, Connection) -> A fails E uses { Clock, TcpStream, R }) -> A
+  fails NobodyCame | Lib.HostNotFound | Lib.ConnectionRefused | Lib.Unreachable | Lib.PermissionDenied | Lib.InvalidAddress | Lib.AddressInUse | Lib.AddressUnavailable | TcpFailure | E
+  uses { Async, ProcessHost, R } {
+  with SystemClock, SystemTcp {
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      Lib.with_connection(at.host, at.port, Lib.options(), |client| {
+        server = listener.accept() |> Option.or_fail(NobodyCame)
+        body(client, server)
+      })
+    })
+  }
+}
+
+# An operation that never waits, but counts as a call that may suspend.
+effect Step {
+  suspend fn step() -> ()
+}
+
+handler Steps: Step {
+  suspend fn step(resume) { resume(()) }
+}
+
+## Makes about `n` calls that may suspend.
+fn spend(n: Int) -> () uses { Step } {
+  step <- Step
+  loop next(left: n) {
+    if left > 0 {
+      step.step()
+      next(left - 1)
+    }
+  }
+}
+
+## Runs `body` in a fiber of its own after `n` calls. The runtimes of today switch after every 1000
+## calls of a fiber, so with `n` a little below a multiple of that, the switch comes in `body`.
+fn after[A, E, R](n: Int, body: fn() -> A fails E uses { R }) -> A
+  fails E
+  uses { Step, Async, R } {
+  with tasks = Task.Group {
+    tasks.start(|| {
+      spend(n)
+      body()
+    }).join()
+  }
+}
+
+@test
+fn a_read_notices_what_arrives_while_other_fibers_run() {
+  pair(|client, server| {
+    byte = Bytes.encode_utf8("x")
+    # Every 16th yield in the run goes through the host. Extra full cycles of 16,000
+    # steps before the write leave both the budget and the host phase unchanged.
+    done = with Steps {
+      Task.timeout(
+        30_000,
+        || List.range(0, 500).each(|n| {
+          got = after(970 + n % 31, || {
+            client.write(byte)
+            server.read_exact(1)
+          })
+          assert got == Some(byte)
+        }),
+      )
+    }
+    assert done == Some(())
+  })
+}
+
+fn letters(letter: String, n: Int) -> Bytes {
+  thousand = Bytes.concat(List.range(0, 1000).map(|_| Bytes.encode_utf8(letter)))
+  Bytes.concat(List.range(0, n / 1000).map(|_| thousand))
+}
+
+@test
+fn writes_do_not_mix_while_other_fibers_run() {
+  pair(|client, server| {
+    # More than the buffers of both ends can grow to, so it is sent in parts.
+    large = letters("a", 16_000_000)
+    small = letters("b", 1000)
+    first = large.slice(0, 1000)
+    block = large.slice(0, 64_000)
+    rounds = 32
+    with Steps {
+      Task.both(
+        || {
+          List.range(0, rounds).each(
+            |n| after(970 + n, || {
+              # The other writer is the next to run, wherever the switch comes.
+              with tasks = Task.Group {
+                other = tasks.start(|| client.write(small))
+                client.write(large)
+                other.join()
+              }
+            }),
+          )
+          client.finish()
+        },
+        || loop next(a: 0, b: 0) {
+          server.read_exact(1000) match {
+            None -> {
+              assert (a, b) == (rounds, rounds)
+            }
+            Some(head) -> if head == small {
+              next(a, b + 1)
+            } else {
+              assert head == first
+              # Check every byte without another 16 MB allocation on each of the 32 rounds.
+              loop rest(left: 16_000_000 - 1000) {
+                if left > 0 {
+                  n = Int.min(64_000, left)
+                  expected = if n == 64_000 { block } else { block.slice(0, n) }
+                  whole = server.read_exact(n) == Some(expected)
+                  assert whole
+                  rest(left - n)
+                }
+              }
+              next(a + 1, b)
+            }
+          }
+        },
+      )
+    }
+    ()
+  })
+}
+
+## Runs `body` in a fiber that is interrupted at the first switch after `n` calls.
+fn interrupted_after[E, R](n: Int, body: fn() -> () fails E uses { R }) -> ()
+  fails E
+  uses { Step, Async, R } {
+  with begun = Deferred, tasks = Task.Group {
+    tasks.start(|| {
+      spend(n)
+      begun.complete(())
+      body()
+    })
+    begun.await()
+  }
+}
+
+@test
+fn an_interruption_at_any_call_leaves_no_connection_open() {
+  with SystemClock {
+    Lib.with_test_network(
+      100,
+      || with Steps {
+        clock <- Clock
+        Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+          states = List.range(960, 1010).map(|n| {
+            interrupted_after(
+              n,
+              || Lib.with_connection("127.0.0.1", 7000, Lib.options(), |_| {
+                clock.sleep(60_000)
+              }),
+            )
+            Task.timeout(5, || listener.accept()) match {
+              Some(Some(conn)) -> conn.closing(|conn| {
+                if Task.timeout(50, || conn.read(1)) == Some(None) { "closed" } else { "open" }
+              })
+              _ -> "not connected"
+            }
+          })
+          assert states.filter(|s| s == "open") == []
+          # Both kinds were met: interrupted before the connection was made, and after.
+          assert states.any(|s| s == "closed")
+          assert states.any(|s| s == "not connected")
+        })
+      },
+    )
+  }
+}
+
+@test
+fn an_interruption_at_any_call_leaves_no_listener() {
+  Lib.with_test_network(
+    100,
+    || with SystemClock, Steps {
+      clock <- Clock
+      # A listener that is left would keep the port, and the next round would fail.
+      List.range(960, 1010).each(|n| {
+        interrupted_after(
+          n,
+          || Lib.with_listener("127.0.0.1", 7000, Lib.options(), |_| {
+            clock.sleep(60_000)
+          }),
+        )
+      })
+    },
+  )
+}

@@ -1,0 +1,113 @@
+# What only a test network can do: break connections, and let time pass at once.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{Clock, TestClock}
+import Std.Instant.{Instant}
+import Std.State.{State}
+import Std.Task.{Task}
+import Lib
+import Lib.{Connection, ConnectionClosed, HostNotFound, TcpFailure, TcpStream}
+
+error Silent(peer: String) derive Show
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+## One line within 30 seconds.
+fn ask(conn: Connection) -> Option[String]
+  fails Silent | Lib.LineTooLong | Lib.InvalidText | ConnectionClosed | TcpFailure
+  uses { TcpStream, Clock, Async } {
+  Task.timeout(30_000, || conn.read_line(100))
+    |> Option.or_fail(Silent(peer: Lib.to_string(conn.peer())))
+}
+
+fn at_zero[A, E, R](body: fn() -> A fails E uses { Clock, R }) -> (A, Instant)
+  fails E
+  uses { Async, R } {
+  State.run(Instant.from_unix_milliseconds(Int64.from_int(0)), || with TestClock { body() })
+}
+
+@test
+fn a_peer_that_vanishes_is_given_up_after_the_timeout() {
+  (_, end) = at_zero(|| {
+    Lib.with_test_network(3, || {
+      Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+        client = Lib.connect("lidar.example", 7000)
+        server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        client.write(text("hello\n"))
+        assert ask(server) == Some("hello")
+        client.cut()
+        client.write(text("never arrives\n"))
+        gave_up = ask(server) escape {
+          Silent(peer:) -> Some(peer)
+        }
+        assert gave_up == Some("127.0.0.1:49153")
+      })
+    })
+  })
+  assert end.to_unix_milliseconds() == Int64.from_int(30_000)
+}
+
+@test
+fn a_reset_gives_what_had_arrived_and_then_fails() {
+  Lib.with_test_network(100, || {
+    Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+      client = Lib.connect("127.0.0.1", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      client.write(text("abc"))
+      client.reset()
+      assert server.read(10) == Some(text("abc"))
+      after = server.read(10) escape {
+        ConnectionClosed(peer:) -> Some(text("closed #{peer.port}"))
+      }
+      assert after == Some(text("closed #{client.local().port}"))
+    })
+  })
+}
+
+@test
+fn a_read_gives_no_more_than_a_segment() {
+  Lib.with_test_network(2, || {
+    Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+      client = Lib.connect("127.0.0.1", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      client.write(text("abcde"))
+      assert server.read(10) == Some(text("ab"))
+      assert server.read_exact(3) == Some(text("cde"))
+    })
+  })
+}
+
+@test
+fn names_that_end_in_invalid_are_not_found() {
+  Lib.with_test_network(2, || {
+    missing = Lib.with_connection("no.invalid", 7000, Lib.options(), |_| "") escape {
+      HostNotFound(host:) -> host
+    }
+    assert missing == "no.invalid"
+  })
+}
+
+@test
+fn a_test_listener_avoids_fixed_ports_and_matches_the_right_ip_family() {
+  Lib.with_test_network(20, || {
+    fixed = Lib.listen("0.0.0.0", 49_153)
+    dynamic = Lib.listen("127.0.0.1", 0)
+    assert dynamic.address().port != fixed.address().port
+    refused = Lib.with_connection("::1", 49_153, Lib.options(), |_| False) escape {
+      Lib.ConnectionRefused(..) -> True
+    }
+    assert refused
+    six = Lib.listen("::1", 49_153)
+    client = Lib.connect("::1", six.address().port)
+    peer = six.accept() |> Option.or_fail(Silent(peer: "nobody"))
+    assert peer.peer().host == "::1"
+    assert peer.peer() == client.local()
+    ipv4 = Lib.connect("localhost", 49_153)
+    assert ipv4.peer().host == "127.0.0.1"
+    fixed.stop()
+    refused_again = Lib.with_connection("127.0.0.1", 49_153, Lib.options(), |_| False) escape {
+      Lib.ConnectionRefused(..) -> True
+    }
+    assert refused_again
+  })
+}
