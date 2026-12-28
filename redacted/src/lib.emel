@@ -17,6 +17,9 @@ import Std.Dynamic.{
   Items,
   Fields,
   Binary,
+  Segment,
+  Key,
+  Index,
 }
 import Std.Dynamic.Number
 import Std.Shape.{Shaped}
@@ -30,14 +33,15 @@ impl Redacted[A]: Show {
   fn show(self) { "<redacted>" }
 }
 
-## Reads as `A` does. A failure keeps the kind of the value it found, but not the value.
+## Reads as `A` does. A failure keeps the kind of the value it found, but not the value, nor the
+## names in the path inside it: they may be the keys of a Map.
 impl Redacted[A: Decode]: Decode {
   fn from_dynamic(d) {
     make(Decode.from_dynamic(d)) escape {
       DecodeError(expected:, actual:, path:) -> fail DecodeError(
         expected:,
         actual: hide(actual),
-        path:,
+        path: path.map(hide_name),
       )
     }
   }
@@ -46,7 +50,7 @@ impl Redacted[A: Decode]: Decode {
     make(Decode.from_dynamic_all(d)) escape {
       DecodeErrors(errors:) -> fail DecodeErrors(
         errors: errors.map(|e| {
-          DecodeError(expected: e.expected, actual: hide(e.actual), path: e.path)
+          DecodeError(expected: e.expected, actual: hide(e.actual), path: e.path.map(hide_name))
         }),
       )
     }
@@ -72,5 +76,12 @@ fn hide(d: Dynamic) -> Dynamic {
     Items(_)  -> Items([])
     Fields(_) -> Fields(Map.empty())
     Binary(_) -> Binary(Bytes.empty())
+  }
+}
+
+fn hide_name(segment: Segment) -> Segment {
+  segment match {
+    Key(_)   -> Key("<redacted>")
+    Index(i) -> Index(i)
   }
 }

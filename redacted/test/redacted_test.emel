@@ -1,5 +1,6 @@
 import Std.Dynamic
-import Std.Dynamic.{Decode, DecodeError, DecodeErrors, Text, Bool}
+import Std.Dynamic.{Decode, DecodeError, DecodeErrors, Text, Bool, Segment, Key, Index}
+import Std.Map.{Map}
 import Std.Shape.{Shape, Shaped, Annotated}
 import Lib.{Redacted}
 
@@ -38,6 +39,27 @@ fn every_failure_of_from_dynamic_all_is_hidden() {
     DecodeErrors(errors:) -> errors
   }
   assert found.map(|e| e.actual) == [Text("<redacted>"), Text("<redacted>")]
+}
+
+@test
+fn a_failure_does_not_hold_the_keys_of_the_value() {
+  d = Dynamic.object([("hunter2", Dynamic.Items([Dynamic.Null, Text("a")]))])
+  first: List[Segment] = {
+    m: Redacted[Map[String, List[Option[Int]]]] = Decode.from_dynamic(d)
+    _ = m
+    []
+  } escape {
+    DecodeError(path:, ..) -> path
+  }
+  assert first == [Key("<redacted>"), Index(1)]
+  every: List[DecodeError] = {
+    m: Redacted[Map[String, List[Option[Int]]]] = Decode.from_dynamic_all(d)
+    _ = m
+    []
+  } escape {
+    DecodeErrors(errors:) -> errors
+  }
+  assert every.map(|e| e.path) == [[Key("<redacted>"), Index(1)]]
 }
 
 @test
