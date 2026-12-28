@@ -2,6 +2,7 @@
 #
 # ```emela
 # import Std.Process.{Process}
+# import Config
 # import Config.DotEnv.{DotEnv}
 #
 # with Process {

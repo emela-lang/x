@@ -1,6 +1,8 @@
 # UUIDs (RFC 9562): making version 4 and version 7, and reading and writing the text form.
 #
 # ```emela
+# import Std.Clock.{Clock}
+# import Std.Random.{Random}
 # import Uuid.{Uuid}
 #
 # fn new_id() -> String uses { Clock, Random } {
