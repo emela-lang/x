@@ -20,6 +20,8 @@ const linux = globalThis.process?.platform === "linux";
 const OK = 0;
 const WAIT = 1;
 const CLOSED = 2;
+const UNAVAILABLE = 4;
+const UNREACHABLE = 7;
 const INVALID = 8;
 /** This and more is any other error, whose name `describe` tells. */
 const FAILED = 1000;
@@ -81,17 +83,26 @@ const lookup = (host, options, done) => {
   callback(null, host, host.includes(":") ? 6 : 4);
 };
 
-// A misspelled interface can otherwise silently select the default route.
-function knownZone(host) {
+/** What `named` gives for the number of an interface that does not exist. */
+const NO_SUCH_INDEX = Symbol();
+
+/** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number.
+ * Gives `host` with the name, NO_SUCH_INDEX, or undefined when there is no such name. */
+function named(host) {
   const at = host.indexOf("%");
-  if (at === -1) return true;
+  if (at === -1 || process.platform === "win32") return host;
   const zone = host.slice(at + 1);
-  if (/^[0-9]+$/.test(zone)) return true;
+  let all = {};
   try {
-    return Object.hasOwn(os.networkInterfaces(), zone);
+    all = os.networkInterfaces();
   } catch {
-    return false;
+    // Not allowed here: no zone is known then.
   }
+  if (Object.hasOwn(all, zone)) return host;
+  const index = /^[0-9]+$/.test(zone) ? Number(zone) : 0;
+  if (index === 0 || index > 0xffffffff) return undefined;
+  const found = Object.keys(all).find((name) => all[name].some((a) => a.scopeid === index));
+  return found === undefined ? NO_SUCH_INDEX : host.slice(0, at + 1) + found;
 }
 
 const find = (registry, slot, serial) => {
@@ -122,9 +133,11 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
     opening: undefined,
   };
   registry.slots[slot] = s;
-  if (!net.isIP(host) || !knownZone(host) || !knownZone(from)) {
+  const at = named(host);
+  const through = named(from);
+  if (!net.isIP(host) || typeof at !== "string" || typeof through !== "string") {
     s.settled = true;
-    s.result = INVALID;
+    s.result = net.isIP(host) && (at === NO_SUCH_INDEX || through === NO_SUCH_INDEX) ? UNAVAILABLE : INVALID;
     return slot;
   }
   s.socket = dgram.createSocket({ type: s.six ? "udp6" : "udp4", reuseAddr: shared, lookup });
@@ -154,7 +167,7 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
       s.limit = resize(s.socket, receiveBuffer);
       if (s.socket.getSendBufferSize() < SEND_BUFFER) s.socket.setSendBufferSize(SEND_BUFFER);
       if (broadcast) s.socket.setBroadcast(true);
-      if (from !== "") s.socket.setMulticastInterface(from);
+      if (from !== "") s.socket.setMulticastInterface(through);
       s.socket.setMulticastTTL(hops);
       s.socket.setMulticastLoopback(loopback);
       s.settle(OK);
@@ -174,7 +187,7 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
     wake(s);
   });
   try {
-    s.socket.bind({ address: host, port, exclusive: true });
+    s.socket.bind({ address: at, port, exclusive: true });
   } catch (e) {
     s.settle(code(e));
   }
@@ -231,10 +244,11 @@ export function join(registry, slot, group, through) {
   const s = registry.slots[slot];
   const [address, zone, more] = group.split("%");
   if (more !== undefined || (zone !== undefined && (!s.six || !zone))) return INVALID;
-  if (!net.isIP(address) || !knownZone(group)) return INVALID;
-  if (net.isIPv6(address) !== s.six) return INVALID;
+  const at = named(group);
+  if (!net.isIP(address) || at === undefined || net.isIPv6(address) !== s.six) return INVALID;
+  if (at === NO_SUCH_INDEX) return UNAVAILABLE;
   try {
-    if (s.six) s.socket.addMembership(address, zone === undefined ? undefined : `::%${zone}`);
+    if (s.six) s.socket.addMembership(address, zone === undefined ? undefined : `::${at.slice(at.indexOf("%"))}`);
     else s.socket.addMembership(address, through === "" ? undefined : through);
     return OK;
   } catch (e) {
@@ -256,8 +270,17 @@ export function abandon(registry, slot) {
 
 // ---- Receiving ----
 
-/** An IPv4 address that arrived on an IPv6 socket, as IPv4. */
-const plain = (address) => (address.startsWith("::ffff:") && address.includes(".") ? address.slice(7) : address);
+/** An address as `resolve` and the test network write it: IPv4 on an IPv6 socket as IPv4, and no
+ * IPv4 notation in any other IPv6 address (`::0.1.0.2` is `::1:2`). */
+function plain(address) {
+  // The whole address must match: the name of an interface after `%` may have dots too.
+  const parts = /^::(ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
+  if (parts === null) return address;
+  if (parts[1] !== undefined) return address.slice(7);
+  const [a, b, c, d] = parts.slice(2).map(Number);
+  const high = a * 256 + b;
+  return `::${high === 0 ? "" : `${high.toString(16)}:`}${(c * 256 + d).toString(16)}`;
+}
 
 function wake(s) {
   if (s.waiting.size === 0) return;
@@ -327,10 +350,12 @@ export function sendLater(registry, slot, serial, data, host, port) {
   const s = find(registry, slot, serial);
   if (s === undefined) return CLOSED;
   const family = net.isIP(host);
-  if (family === 0 || (family === 6 && (!s.six || !knownZone(host)))) return INVALID;
+  const at = named(host);
+  if (family === 0 || (family === 6 && (!s.six || at === undefined))) return INVALID;
+  if (at === NO_SUCH_INDEX) return UNREACHABLE;
   return new Promise((resolve) => {
     try {
-      const to = s.six && family === 4 ? `::ffff:${host}` : host;
+      const to = s.six && family === 4 ? `::ffff:${host}` : at;
       s.socket.send(data, port, to, (e) => resolve(e ? code(e) : OK));
     } catch (e) {
       resolve(code(e));
@@ -342,12 +367,13 @@ export function resolve(registry, slot, serial, host) {
   const s = find(registry, slot, serial);
   if (s === undefined) return "closed|";
   const family = net.isIP(host);
-  if (family === 4 || (family === 6 && s.six && knownZone(host))) return `found|${host}`;
+  if (family === 4 || (family === 6 && s.six && named(host) !== undefined)) return `found|${host}`;
   if (host.includes(":") || host.includes("%")) return "missing|";
   return new Promise((done) => {
     dns.lookup(host, { family: s.six ? 0 : 4 }, (e, address) => {
       if (!e) done(`found|${plain(address)}`);
-      else if (e.code === "ENOTFOUND" || e.code === "EAI_NONAME" || e.code === "EAI_NODATA") done("missing|");
+      // EINVAL: too long for a name, or not one that can be written as such.
+      else if (["ENOTFOUND", "EAI_NONAME", "EAI_NODATA", "EINVAL"].includes(e.code)) done("missing|");
       else done(`failed|${e.code}`);
     });
   });

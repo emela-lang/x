@@ -606,6 +606,8 @@ type Network(
   sent: Int,
   opened: Int,
   waiting: Int,
+  # Changes with everything that a fiber may wait for.
+  version: Int,
 )
 
 ## The receive buffer of a socket of a test network if its options do not ask for one.
@@ -633,7 +635,7 @@ pub fn with_test_network[A, E, R](
 ) -> A
   fails E
   uses { Async, R } {
-  empty = Network(places: Map.empty(), held: [], sent: 0, opened: 0, waiting: 0)
+  empty = Network(places: Map.empty(), held: [], sent: 0, opened: 0, waiting: 0, version: 0)
   (value, _) = State.run(empty, || {
     with changes = Queue(capacity: 1_000_000) {
       with TestUdp(changes:, fate:) { body() }
@@ -660,19 +662,30 @@ handler Waiting: Waits {
   fn waits() { () }
 }
 
-## Waits until the network has changed. Each waiting fiber takes one value, and `changed` puts one
-## for each, so all of them look again.
-fn wait_change(changes: use Queue[()]) -> () uses { State[Network], Async } {
+fn version() -> Int uses { State[Network] } {
+  network <- State[Network]
+  network.get().version
+}
+
+## Waits until the network is no longer at the version `seen`, which the caller read together with
+## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
+## all of them look again.
+fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Network], Async } {
   with _waiting = Waiting {
-    changes.take() escape {
-      QueueClosed -> ()
+    # The call of this function may switch to another fiber, whose change found nobody waiting.
+    if version() == seen {
+      changes.take() escape {
+        QueueClosed -> ()
+      }
     }
   }
 }
 
 fn changed(changes: use Queue[()]) -> () uses { State[Network] } {
   network <- State[Network]
-  loop wake(left: network.get().waiting) {
+  network.update(|n| Network(version: Int.checked_add(n.version, 1).or(0), ..n))
+  # A fiber that was woken and has not run yet still counts as waiting: do not pile up values.
+  loop wake(left: network.get().waiting - changes.size()) {
     if left > 0 {
       _ = changes.try_offer(())
       wake(left - 1)
@@ -903,6 +916,7 @@ fn pass(n: Network, to: Address, datagram: Datagram, fate: Fate) -> Network {
 fn next_arrived(changes: use Queue[()], socket: Socket) -> Datagram
   fails SocketClosed
   uses { State[Network], Async } {
+  seen = version()
   place_of(socket) match {
     None -> fail SocketClosed
     Some(place) -> place.ready match {
@@ -912,7 +926,7 @@ fn next_arrived(changes: use Queue[()], socket: Socket) -> Datagram
       }
       [] -> {
         if place.arrived.is_empty() {
-          wait_change(changes)
+          wait_change(changes, seen)
         } else {
           put(Place(ready: place.arrived.reverse(), arrived: [], ..place))
         }

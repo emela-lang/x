@@ -1,6 +1,7 @@
 # The runtime switches between fibers after a certain number of calls that may suspend. This test
 # makes so many that the switch, and an interruption with it, comes at every call of `with_socket`.
 
+import Std.Bytes.{Bytes}
 import Std.Clock.{Clock, SystemClock}
 import Std.Deferred.{Deferred}
 import Std.Task.{Task}
@@ -55,6 +56,46 @@ fn an_interruption_at_any_call_leaves_no_socket() {
             clock.sleep(60_000)
           }),
         )
+      })
+    },
+  )
+}
+
+## What `wait` gives if `change` comes at the first switch after `n` calls of its fiber, or `None` if
+## it does not notice the change.
+fn noticed[A, E, R](
+  n: Int,
+  wait: fn() -> A fails E uses { R },
+  change: fn() -> () fails E uses { R },
+) -> Option[A]
+  fails E
+  uses { Clock, Step, Async, R } {
+  with begun = Deferred, tasks = Task.Group {
+    waiting = tasks.start(|| {
+      Task.timeout(300, || {
+        spend(n)
+        begun.complete(())
+        wait()
+      })
+    })
+    begun.await()
+    change()
+    waiting.join()
+  }
+}
+
+@test
+fn a_test_network_wakes_a_receive_wherever_the_switch_comes() {
+  byte = Bytes.encode_utf8("x")
+  Lib.with_test_network(
+    |_| Arrives,
+    || with SystemClock, Steps {
+      Lib.with_socket("127.0.0.1", 9000, Lib.options(), |sock| {
+        unread = List.range(960, 1010).filter(|n| {
+          got = noticed(n, || sock.receive().data, || sock.send(byte, sock.address()))
+          got != Some(byte)
+        })
+        assert unread == []
       })
     },
   )

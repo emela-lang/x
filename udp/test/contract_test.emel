@@ -172,6 +172,40 @@ fn an_unknown_name_is_an_error() {
 }
 
 @test
+fn a_name_that_is_too_long_is_not_found() {
+  with SystemUdp {
+    long = List.range(0, 300).map(|_| "a").join("")
+    missing = Lib.with_socket(
+      "127.0.0.1",
+      0,
+      Lib.options(),
+      |sock| sock.resolve(long, 9).host,
+    ) escape {
+      HostNotFound(host:) -> host
+    }
+    assert missing == long
+  }
+}
+
+@test
+fn the_number_of_a_missing_interface_is_an_unavailable_address() {
+  with SystemUdp {
+    missing = "fe80::1%4000000000"
+    here = Lib.with_socket(missing, 0, Lib.options(), |_| "") escape {
+      Lib.AddressUnavailable(host:, ..) -> host
+    }
+    assert here == missing
+    there = Lib.with_socket("::", 0, Lib.options(), |sock| {
+      sock.send(text("x"), Address(host: missing, port: 9))
+      ""
+    }) escape {
+      Lib.Unreachable(host:, ..) -> host
+    }
+    assert there == missing
+  }
+}
+
+@test
 fn closing_ends_a_waiting_receive() {
   on_both(|| {
     clock <- Clock

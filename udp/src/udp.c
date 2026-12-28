@@ -224,6 +224,13 @@ static int32_t emela_x_udp_format(const struct sockaddr_storage *from, char *out
     return ntohs(a->sin6_port);
   }
   if (inet_ntop(AF_INET6, &a->sin6_addr, out, INET6_ADDRSTRLEN) == NULL) out[0] = '\0';
+  if (strchr(out, '.') != NULL) {
+    /* The system writes `::1:2` as `::0.1.0.2`; `resolve` and the test network do not. */
+    const uint8_t *b = &a->sin6_addr.s6_addr[12];
+    unsigned high = b[0] * 256u + b[1];
+    unsigned low = b[2] * 256u + b[3];
+    snprintf(out, HOST_SIZE, high == 0 ? "::%.0x%x" : "::%x:%x", high, low);
+  }
   if (a->sin6_scope_id != 0) {
     char name[IF_NAMESIZE];
     size_t used = strlen(out);
@@ -328,6 +335,14 @@ static int32_t emela_x_udp_resize(int fd, int32_t wanted) {
   return size;
 }
 
+/* Whether `e` is what macOS says when `at` has the number of an interface that is not there. */
+static bool emela_x_udp_no_interface(const struct sockaddr_storage *at, int e) {
+  char name[IF_NAMESIZE];
+  if (e != EINVAL || at->ss_family != AF_INET6) return false;
+  uint32_t index = ((const struct sockaddr_in6 *)at)->sin6_scope_id;
+  return index != 0 && if_indextoname(index, name) == NULL;
+}
+
 static int emela_x_udp_open(udp_socket *s, const char *host, int32_t port,
                     int32_t receive_buffer, bool shared, bool broadcast,
                     const char *from, int32_t hops, bool loopback) {
@@ -404,7 +419,10 @@ static int emela_x_udp_open(udp_socket *s, const char *host, int32_t port,
       }
     }
   }
-  if (bind(s->fd, (struct sockaddr *)&at, size) != 0) return emela_x_udp_code(errno);
+  if (bind(s->fd, (struct sockaddr *)&at, size) != 0) {
+    int e = errno;
+    return emela_x_udp_no_interface(&at, e) ? UNAVAILABLE : emela_x_udp_code(e);
+  }
   return OK;
 }
 
@@ -461,7 +479,9 @@ int32_t emela_x_udp_join(void *registry, int32_t slot, const char *group, const 
     failed = setsockopt(s->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
   }
   if (failed == 0) return OK;
-  return errno == EINVAL ? INVALID : emela_x_udp_code(errno);
+  int e = errno;
+  if (emela_x_udp_no_interface(&at, e)) return UNAVAILABLE;
+  return e == EINVAL ? INVALID : emela_x_udp_code(e);
 }
 
 int32_t emela_x_udp_receive_buffer(void *registry, int32_t slot) {
@@ -580,7 +600,8 @@ int32_t emela_x_udp_send_now(void *registry, int32_t slot, int32_t serial, const
     }
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) return WAIT;
-    return emela_x_udp_code(errno);
+    int e = errno;
+    return emela_x_udp_no_interface(&s->to, e) ? UNREACHABLE : emela_x_udp_code(e);
   }
 }
 
