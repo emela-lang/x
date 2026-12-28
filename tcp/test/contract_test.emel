@@ -253,6 +253,26 @@ fn stopping_ends_a_waiting_accept() {
 }
 
 @test
+fn stopping_resets_the_clients_that_were_not_accepted() {
+  on_both(|| {
+    clock <- Clock
+    listener = Lib.listen("127.0.0.1", 0)
+    at = listener.address()
+    Lib.with_connection(at.host, at.port, Lib.options(), |client| {
+      clock.sleep(50)
+      listener.stop()
+      ended = {
+        _ = client.read(1)
+        "a clean end"
+      } escape {
+        ConnectionClosed(peer:) -> "closed by #{Lib.to_string(peer)}"
+      }
+      assert ended == "closed by #{Lib.to_string(at)}"
+    })
+  })
+}
+
+@test
 fn closing_ends_a_waiting_read() {
   on_both(|| {
     clock <- Clock
@@ -459,6 +479,32 @@ fn host_validation_precedes_name_lookup() {
       assert invalid_port
     })
   })
+}
+
+@test
+fn a_name_that_is_too_long_is_not_found() {
+  with SystemTcp {
+    long = List.range(0, 300).map(|_| "a").join("")
+    missing = Lib.with_connection(long, 9, Lib.options(), |_| "") escape {
+      Lib.HostNotFound(host:) -> host
+    }
+    assert missing == long
+  }
+}
+
+@test
+fn the_number_of_a_missing_interface_is_an_unavailable_address() {
+  with SystemTcp {
+    missing = "fe80::1%4000000000"
+    here = Lib.with_listener(missing, 0, Lib.options(), |_| "") escape {
+      Lib.AddressUnavailable(host:, ..) -> host
+    }
+    assert here == missing
+    there = Lib.with_connection(missing, 9, Lib.options(), |_| "") escape {
+      Lib.Unreachable(host:, ..) -> host
+    }
+    assert there == missing
+  }
 }
 
 @test

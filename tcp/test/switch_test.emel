@@ -202,3 +202,64 @@ fn an_interruption_at_any_call_leaves_no_listener() {
     },
   )
 }
+
+## What `wait` gives if `change` comes at the first switch after `n` calls of its fiber, or `None` if
+## it does not notice the change.
+fn noticed[A, E, R](
+  n: Int,
+  wait: fn() -> A fails E uses { R },
+  change: fn() -> () fails E uses { R },
+) -> Option[A]
+  fails E
+  uses { Clock, Step, Async, R } {
+  with begun = Deferred, tasks = Task.Group {
+    waiting = tasks.start(|| {
+      Task.timeout(300, || {
+        spend(n)
+        begun.complete(())
+        wait()
+      })
+    })
+    begun.await()
+    change()
+    waiting.join()
+  }
+}
+
+@test
+fn a_test_network_wakes_a_wait_wherever_the_switch_comes() {
+  byte = Bytes.encode_utf8("x")
+  full = letters("a", 66_000)
+  with SystemClock {
+    Lib.with_test_network(
+      50_000,
+      || with Steps {
+        Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+          unseen = List.range(960, 1010).filter(|n| {
+            accepted = noticed(n, || listener.accept(), || {
+              _ = Lib.connect("127.0.0.1", 7000)
+              ()
+            })
+            accepted.is_none()
+          })
+          assert unseen == []
+          Lib.with_connection("127.0.0.1", 7000, Lib.options(), |client| {
+            server = listener.accept() |> Option.or_fail(NobodyCame)
+            unread = List.range(960, 1010).filter(|n| {
+              noticed(n, || server.read(1), || client.write(byte)) != Some(Some(byte))
+            })
+            assert unread == []
+            unwritten = List.range(960, 1010).filter(|n| {
+              written = noticed(n, || client.write(full), || {
+                _ = server.read_exact(66_000)
+                ()
+              })
+              written.is_none()
+            })
+            assert unwritten == []
+          })
+        })
+      },
+    )
+  }
+}

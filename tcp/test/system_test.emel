@@ -149,3 +149,32 @@ fn clients_that_are_gone_before_accept_are_no_error() {
     })
   })
 }
+
+@test
+fn what_was_written_arrives_although_the_closing_end_has_not_read_everything() {
+  on_system(|| {
+    clock <- Clock
+    thousand = Bytes.concat(List.range(0, 100).map(|_| text("0123456789")))
+    # More than the system of the client takes, so a part has not left when the server closes.
+    answer = Bytes.concat(List.range(0, 400).map(|_| thousand))
+    Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
+      at = listener.address()
+      # A read before the close may have moved a part out of the system.
+      [True, False].each(|reads| {
+        Lib.with_connection(at.host, at.port, Lib.options(), |client| {
+          server = accepted(listener)
+          client.write(text("hello\n"))
+          client.write(Bytes.concat(List.range(0, 100).map(|_| thousand)))
+          clock.sleep(100)
+          if reads { assert server.read_line(10) == Some("hello") }
+          server.write(answer)
+          server.close()
+          clock.sleep(100)
+          whole = client.read_exact(400_000) == Some(answer)
+          assert whole
+          assert client.read(1) == None
+        })
+      })
+    })
+  })
+}

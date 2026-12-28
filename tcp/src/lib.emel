@@ -117,9 +117,9 @@ pub effect TcpStream {
   ## goes on.
   suspend fn finish(conn: Connection) -> () fails ConnectionClosed | TcpFailure
   ## Closes the connection at once, in both directions. Waiting reads and writes fail with
-  ## ConnectionClosed. Closing it again does nothing. What was written still arrives, unless the
-  ## peer goes on sending: then the system may reset the connection. Where that matters, `finish`
-  ## and read until `None` first.
+  ## ConnectionClosed. Closing it again does nothing. What was written still arrives, unless more
+  ## of the peer is on its way or it goes on sending: then the system may reset the connection.
+  ## Where that matters, `finish` and read until `None` first.
   suspend fn close(conn: Connection) -> ()
 }
 
@@ -788,7 +788,8 @@ type Side(
 
 type Door(listener: Listener, backlog: Int, ready: List[Connection])
 
-type Wires(sides: Map[Int, Side], doors: Map[Int, Door], opened: Int, waiting: Int)
+## `version` changes with everything that a fiber may wait for.
+type Wires(sides: Map[Int, Side], doors: Map[Int, Door], opened: Int, waiting: Int, version: Int)
 
 ## A write waits while the other end has this many bytes to read.
 const TEST_WINDOW: Int = 65_536
@@ -812,7 +813,7 @@ pub fn with_test_network[A, E, R](
   fails E
   uses { Async, R } {
   if segment < 1 { panic("Tcp.with_test_network was given segment #{segment}, less than 1") }
-  empty = Wires(sides: Map.empty(), doors: Map.empty(), opened: 0, waiting: 0)
+  empty = Wires(sides: Map.empty(), doors: Map.empty(), opened: 0, waiting: 0, version: 0)
   (value, _) = State.run(empty, || {
     with changes = Queue(capacity: 1_000_000) {
       with TestTcp(changes:, segment:) { body() }
@@ -839,18 +840,28 @@ handler Waiting: Waits {
   fn waits() { () }
 }
 
-## Waits until the network has changed. Each waiting fiber takes one value, and `changed` puts one
-## for each, so all of them look again.
-fn wait_change(changes: use Queue[()]) -> () uses { State[Wires], Async } {
+fn version() -> Int uses { State[Wires] } {
+  wires <- State[Wires]
+  wires.get().version
+}
+
+## Waits until the network is no longer at the version `seen`, which the caller read together with
+## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
+## all of them look again.
+fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Wires], Async } {
   with _waiting = Waiting {
-    changes.take() escape {
-      QueueClosed -> ()
+    # The call of this function may switch to another fiber, whose change found nobody waiting.
+    if version() == seen {
+      changes.take() escape {
+        QueueClosed -> ()
+      }
     }
   }
 }
 
 fn changed(changes: use Queue[()]) -> () uses { State[Wires] } {
   wires <- State[Wires]
+  wires.update(|w| Wires(version: w.version.checked_add(1).or(0), ..w))
   loop wake(left: wires.get().waiting - changes.size()) {
     if left > 0 {
       _ = changes.try_offer(())
@@ -1039,6 +1050,7 @@ fn prefix_matches(data: Bytes, at: Int, delimiter: Bytes) -> Bool {
 fn test_read(changes: use Queue[()], conn: Connection, min: Int, most: Int) -> Option[Bytes]
   fails ConnectionClosed
   uses { State[Wires], Async } {
+  seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   size = Bytes.size(side.arrived)
   if size >= min {
@@ -1050,7 +1062,7 @@ fn test_read(changes: use Queue[()], conn: Connection, min: Int, most: Int) -> O
     read_ends(side) match {
       Some(end) -> end
       None -> {
-        wait_change(changes)
+        wait_change(changes, seen)
         test_read(changes, conn, min, most)
       }
     }
@@ -1065,6 +1077,7 @@ fn test_read_until(
 ) -> Option[Bytes]
   fails LineTooLong | ConnectionClosed
   uses { State[Wires], Async } {
+  seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   size = Bytes.size(side.arrived)
   at = delimiter_start(side.arrived, delimiter)
@@ -1077,7 +1090,7 @@ fn test_read_until(
     read_ends(side) match {
       Some(end) -> end
       None -> {
-        wait_change(changes)
+        wait_change(changes, seen)
         test_read_until(changes, conn, delimiter, max)
       }
     }
@@ -1088,6 +1101,7 @@ fn test_read_until(
 fn wait_room(changes: use Queue[()], conn: Connection) -> Side
   fails ConnectionClosed
   uses { State[Wires], Async } {
+  seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   other = side_of(side.other)
   if side.finished || side.broken || (other.is_none() && !side.cut) {
@@ -1098,7 +1112,7 @@ fn wait_room(changes: use Queue[()], conn: Connection) -> Side
   if waiting < Int.max(TEST_WINDOW, demand) {
     side
   } else {
-    wait_change(changes)
+    wait_change(changes, seen)
     wait_room(changes, conn)
   }
 }
@@ -1129,6 +1143,7 @@ fn free_port(w: Wires, host: String) -> Int fails TcpFailure {
 ## The listener for `at`, once its line has room for one more connection.
 fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[Wires], Async } {
   wires <- State[Wires]
+  seen = version()
   doors = wires.get().doors.values()
   door = doors.find(|d| {
     bound = d.listener.bound
@@ -1136,7 +1151,7 @@ fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[W
   })
   door match {
     Some(d) where List.length(d.ready) >= d.backlog -> {
-      wait_change(changes)
+      wait_change(changes, seen)
       wait_door(changes, at)
     }
     _ -> door
@@ -1146,6 +1161,7 @@ fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[W
 fn next_ready(changes: use Queue[()], listener: Listener) -> Option[Connection]
   uses { State[Wires], Async } {
   wires <- State[Wires]
+  seen = version()
   wires.get().doors.get(listener.serial) match {
     None -> None
     Some(door) -> door.ready match {
@@ -1155,7 +1171,7 @@ fn next_ready(changes: use Queue[()], listener: Listener) -> Option[Connection]
         Some(first)
       }
       [] -> {
-        wait_change(changes)
+        wait_change(changes, seen)
         next_ready(changes, listener)
       }
     }
@@ -1214,12 +1230,13 @@ handler Sending(serial: Int, number: Int, changes: use Queue[()]): InLine {
 fn wait_turn(changes: use Queue[()], conn: Connection, number: Int) -> Side
   fails ConnectionClosed
   uses { State[Wires], Async } {
+  seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   if side.broken { fail ConnectionClosed(peer: conn.there) }
   if side.writes.head() == Some(number) {
     side
   } else {
-    wait_change(changes)
+    wait_change(changes, seen)
     wait_turn(changes, conn, number)
   }
 }

@@ -16,10 +16,12 @@
 // `raise_stream`.
 
 const net = globalThis.process?.getBuiltinModule?.("node:net");
+const os = globalThis.process?.getBuiltinModule?.("node:os");
 
 const OK = 0;
 const WAIT = 1;
 const CLOSED = 2;
+const UNAVAILABLE = 4;
 const DENIED = 5;
 const NOT_FOUND = 6;
 const UNREACHABLE = 7;
@@ -31,7 +33,7 @@ const FAILED = 1000;
 
 const CODES = {
   EADDRINUSE: 3,
-  EADDRNOTAVAIL: 4,
+  EADDRNOTAVAIL: UNAVAILABLE,
   EACCES: DENIED,
   EPERM: DENIED,
   ENOTFOUND: NOT_FOUND,
@@ -66,7 +68,8 @@ let serials = 0;
 /** The names of the errors that have no number of their own, by number less FAILED. */
 const names = [];
 
-export const describe = (code) => names[code - FAILED] ?? `error ${code}`;
+export const describe = (code) =>
+  names[code - FAILED] ?? Object.keys(CODES).find((key) => CODES[key] === code) ?? `error ${code}`;
 
 const unknown = (e) => {
   const name = e?.code ?? e?.message ?? String(e);
@@ -75,6 +78,8 @@ const unknown = (e) => {
 };
 
 const openCode = (e) => {
+  // Too long for a name, or not one that can be written as such.
+  if (e?.syscall === "getaddrinfo" && e.code === "EINVAL") return NOT_FOUND;
   if (!Array.isArray(e?.errors)) return CODES[e?.code] ?? unknown(e);
   // One error for each address that was tried. What a person can act on goes first.
   const codes = e.errors.map(openCode);
@@ -123,8 +128,17 @@ function wake(s) {
   if (s.wakers.size > 0) for (const done of [...s.wakers]) done();
 }
 
-/** An IPv4 address that arrived on an IPv6 listener, as IPv4. */
-const plain = (address) => (address.startsWith("::ffff:") && address.includes(".") ? address.slice(7) : address);
+/** An address as the test network writes it: IPv4 on an IPv6 listener as IPv4, and no
+ * IPv4 notation in any other IPv6 address (`::0.1.0.2` is `::1:2`). */
+function plain(address) {
+  // The whole address must match: the name of an interface after `%` may have dots too.
+  const parts = /^::(ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
+  if (parts === null) return address;
+  if (parts[1] !== undefined) return address.slice(7);
+  const [a, b, c, d] = parts.slice(2).map(Number);
+  const high = a * 256 + b;
+  return `::${high === 0 ? "" : `${high.toString(16)}:`}${(c * 256 + d).toString(16)}`;
+}
 
 // ---- Opening ----
 
@@ -140,11 +154,34 @@ function loopback(_, options, callback) {
   else process.nextTick(callback, null, addresses[0].address, 4);
 }
 
-function validZone(host) {
-  if (!host.includes("%")) return true;
-  const zone = host.slice(host.indexOf("%") + 1);
-  if (/^[0-9]+$/.test(zone)) return Number(zone) > 0 && Number(zone) <= 0xffffffff;
-  return Object.hasOwn(process.getBuiltinModule("node:os").networkInterfaces(), zone);
+/** What `named` gives for the number of an interface that does not exist. */
+const NO_SUCH_INDEX = Symbol();
+
+/** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number.
+ * Gives `host` with the name, NO_SUCH_INDEX, or undefined when there is no such name. */
+function named(host) {
+  const at = host.indexOf("%");
+  if (at === -1 || process.platform === "win32") return host;
+  const zone = host.slice(at + 1);
+  let all = {};
+  try {
+    all = os.networkInterfaces();
+  } catch {
+    // Not allowed here: no zone is known then.
+  }
+  if (Object.hasOwn(all, zone)) return host;
+  const index = /^[0-9]+$/.test(zone) ? Number(zone) : 0;
+  if (index === 0 || index > 0xffffffff) return undefined;
+  const found = Object.keys(all).find((name) => all[name].some((a) => a.scopeid === index));
+  return found === undefined ? NO_SUCH_INDEX : host.slice(0, at + 1) + found;
+}
+
+/** Keeps the addresses of both ends: Node no longer tells them once the connection is over, which
+ * may be before the program asks. */
+function keepEnds(c) {
+  const { socket } = c;
+  c.here = { address: plain(socket.localAddress ?? ""), port: socket.localPort ?? 0 };
+  if (socket.remoteAddress !== undefined) c.there = { address: plain(socket.remoteAddress), port: socket.remotePort };
 }
 
 export function startConnect(registry, host, port, keepAlive) {
@@ -157,6 +194,10 @@ export function startConnect(registry, host, port, keepAlive) {
     c.result = openCode(e);
     wake(c);
   };
+  // The peer may be gone at once: then only the address that was tried is known.
+  socket.on("connectionAttempt", (address, port) => {
+    c.there = { address: plain(address), port };
+  });
   socket.once("error", failed);
   socket.once("connect", () => {
     if (c.closed) {
@@ -165,14 +206,16 @@ export function startConnect(registry, host, port, keepAlive) {
     }
     socket.removeListener("error", failed);
     c.result = OK;
+    keepEnds(c);
     watch(c);
     wake(c);
   });
   try {
-    if (!validZone(host)) {
-      c.result = NOT_FOUND;
+    const to = named(host);
+    if (typeof to !== "string") {
+      c.result = to === NO_SUCH_INDEX ? UNREACHABLE : NOT_FOUND;
     } else {
-      socket.connect({ host, port, autoSelectFamily: true, lookup: host === "localhost" ? loopback : undefined });
+      socket.connect({ host: to, port, autoSelectFamily: true, lookup: host === "localhost" ? loopback : undefined });
     }
   } catch (e) {
     failed(e);
@@ -215,13 +258,15 @@ export function startListen(registry, host, port, backlog, keepAlive) {
       l.server.close();
       return;
     }
-    l.here = l.server.address();
+    const { address, port } = l.server.address();
+    l.here = { address: plain(address), port };
     l.result = OK;
     wake(l);
   });
   try {
-    if (!validZone(host)) l.result = INVALID;
-    else l.server.listen({ host, port, backlog, ipv6Only: false, exclusive: true });
+    const at = named(host);
+    if (typeof at !== "string") l.result = at === NO_SUCH_INDEX ? UNAVAILABLE : INVALID;
+    else l.server.listen({ host: at, port, backlog, ipv6Only: false, exclusive: true });
   } catch (e) {
     l.result = openCode(e);
   }
@@ -245,17 +290,11 @@ export function abandon(registry, slot) {
   if (s !== undefined && !s.claimed) shut(registry, s);
 }
 
-export function hostOf(registry, slot, far) {
-  const s = registry.slots[slot];
-  if (s.server !== undefined) return s.here.address;
-  return plain((far ? s.socket.remoteAddress : s.socket.localAddress) ?? "");
-}
+const endOf = (s, far) => (far ? s.there : s.here);
 
-export function portOf(registry, slot, far) {
-  const s = registry.slots[slot];
-  if (s.server !== undefined) return s.here.port;
-  return (far ? s.socket.remotePort : s.socket.localPort) ?? 0;
-}
+export const hostOf = (registry, slot, far) => endOf(registry.slots[slot], far).address;
+
+export const portOf = (registry, slot, far) => endOf(registry.slots[slot], far).port;
 
 // ---- Accepting ----
 
@@ -271,6 +310,7 @@ export function takeConnection(registry, slot, serial) {
     }
     const c = connection(registry, socket);
     socket.removeAllListeners("error");
+    keepEnds(c);
     watch(c);
     return place(registry, c);
   }
@@ -289,6 +329,8 @@ function connection(registry, socket) {
     registry,
     socket,
     result: OK,
+    here: undefined,
+    there: { address: "", port: 0 },
     // The bytes that have arrived are `buffer` from `start` to `end`. `own` is whether the buffer
     // was made here, so that more can be written after `end`.
     buffer: undefined,
@@ -459,8 +501,8 @@ export function write(registry, slot, serial, data, signal) {
 export function finish(registry, slot, serial, signal) {
   const c = find(registry, slot, serial);
   if (c === undefined) return CLOSED;
-  if (c.finished) return OK;
   if (c.over !== undefined) return c.over;
+  if (c.finished) return OK;
   return enqueue(c, undefined, signal);
 }
 
@@ -522,17 +564,29 @@ export function close(registry, slot, serial) {
   if (s !== undefined) shut(registry, s);
 }
 
+/** Closes `socket` after taking what has arrived. A system resets a connection that is closed with
+ * bytes it received and nobody read, and the peer may then lose what was written last. Node reads
+ * in the next turn of its loop only, which the second `setImmediate` is after. */
+function discard(socket) {
+  socket.removeAllListeners("data");
+  socket.on("data", () => {});
+  socket.resume();
+  setImmediate(() => setImmediate(() => socket.destroy()));
+}
+
 function shut(registry, s) {
   s.closed = true;
   registry.slots[s.slot] = undefined;
   registry.free.push(s.slot);
   if (s.ready !== undefined) {
     s.server?.close();
-    for (const socket of s.ready.splice(0)) socket.destroy();
+    // A plain close would look to the client like a server that had nothing to say.
+    for (const socket of s.ready.splice(0)) socket.resetAndDestroy();
     wake(s);
   } else {
     s.socket.on("error", () => {});
-    s.socket.destroy();
+    if (s.result === OK && !s.ended && s.over === undefined) discard(s.socket);
+    else s.socket.destroy();
     over(s, CLOSED);
   }
 }

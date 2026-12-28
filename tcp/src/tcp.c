@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -183,6 +184,9 @@ static void *tcp_alloc(size_t size) {
 /* ---- Errors ---- */
 
 char *emela_x_tcp_describe(int32_t code) {
+  /* `connect` has no error of its own for these two. */
+  if (code == IN_USE) return strdup("EADDRINUSE");
+  if (code == UNAVAILABLE) return strdup("EADDRNOTAVAIL");
   const char *name = NULL;
   switch (code - FAILED) {
     case EINVAL: name = "EINVAL"; break;
@@ -193,6 +197,7 @@ char *emela_x_tcp_describe(int32_t code) {
     case EAFNOSUPPORT: name = "EAFNOSUPPORT"; break;
     case EPROTONOSUPPORT: name = "EPROTONOSUPPORT"; break;
     case EIO: name = "EIO"; break;
+    case ECONNRESET: name = "ECONNRESET"; break;
     case EAGAIN: name = "EAI_AGAIN"; break; /* only from a lookup */
     default: break;
   }
@@ -205,7 +210,8 @@ char *emela_x_tcp_describe(int32_t code) {
 static int tcp_open_code(int e) {
   switch (e) {
     case EADDRINUSE: return IN_USE;
-    case EADDRNOTAVAIL: return UNAVAILABLE;
+    case EADDRNOTAVAIL:
+    case ENODEV: return UNAVAILABLE;
     case EACCES:
     case EPERM: return DENIED;
     case ENETUNREACH:
@@ -216,6 +222,14 @@ static int tcp_open_code(int e) {
     case ECONNREFUSED: return REFUSED;
     default: return FAILED + e;
   }
+}
+
+/* Whether `e` is what macOS says when `at` has the number of an interface that is not there. */
+static bool tcp_no_interface(const struct sockaddr_storage *at, int e) {
+  char name[IF_NAMESIZE];
+  if (e != EINVAL || at->ss_family != AF_INET6) return false;
+  uint32_t index = ((const struct sockaddr_in6 *)at)->sin6_scope_id;
+  return index != 0 && if_indextoname(index, name) == NULL;
 }
 
 static int tcp_stream_code(int e) {
@@ -278,6 +292,13 @@ static void tcp_format(const struct sockaddr_storage *from, char *out) {
     return;
   }
   inet_ntop(AF_INET6, &six->sin6_addr, out, HOST_SIZE);
+  if (strchr(out, '.') != NULL) {
+    /* The system writes `::1:2` as `::0.1.0.2`; the test network does not. */
+    const uint8_t *b = &six->sin6_addr.s6_addr[12];
+    unsigned high = b[0] * 256u + b[1];
+    unsigned low = b[2] * 256u + b[3];
+    snprintf(out, HOST_SIZE, high == 0 ? "::%.0x%x" : "::%x:%x", high, low);
+  }
   if (six->sin6_scope_id != 0) {
     char name[IF_NAMESIZE];
     size_t used = strlen(out);
@@ -401,10 +422,15 @@ static void tcp_shut(tcp_end *e) {
   }
   if (e->fd >= 0) {
     /* A system resets a connection that is closed with bytes it received and nobody read, and the
-     * peer may then lose what was written last. */
-    if (!e->listening && e->result == OK && !e->ended && e->over == 0) {
-      ssize_t dropped = recv(e->fd, tcp_scratch(r), SCRATCH, 0);
-      (void)dropped;
+     * peer may then lose what was written last. Only what is here now is dropped: a peer that goes
+     * on sending must not hold the program. */
+    int left = 0;
+    if (!e->listening && e->result == OK && !e->ended && e->over == 0 && ioctl(e->fd, FIONREAD, &left) == 0) {
+      while (left > 0) {
+        ssize_t n = recv(e->fd, tcp_scratch(r), SCRATCH, 0);
+        if (n <= 0) break;
+        left -= (int)n;
+      }
     }
     close(e->fd);
   }
@@ -512,7 +538,7 @@ static void tcp_dial_settle(tcp_dial *d, int result) {
 
 /* Remembers why an address did not answer: what a person can act on goes first. */
 static void tcp_dial_note(tcp_dial *d, int e) {
-  int code = tcp_open_code(e);
+  int code = tcp_no_interface(&d->tries[d->current].to, e) ? UNREACHABLE : tcp_open_code(e);
   if (d->error == 0 || code == REFUSED || (code == UNREACHABLE && d->error != REFUSED)) {
     d->error = code;
   }
@@ -741,7 +767,10 @@ static int tcp_listen(tcp_end *e, const char *host, int32_t port, int32_t backlo
       setsockopt(e->fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off) != 0) {
     return tcp_open_code(errno);
   }
-  if (bind(e->fd, (struct sockaddr *)&at, size) != 0) return tcp_open_code(errno);
+  if (bind(e->fd, (struct sockaddr *)&at, size) != 0) {
+    int failed = errno;
+    return tcp_no_interface(&at, failed) ? UNAVAILABLE : tcp_open_code(failed);
+  }
   if (listen(e->fd, backlog) != 0) return tcp_open_code(errno);
   size = sizeof e->here;
   if (getsockname(e->fd, (struct sockaddr *)&e->here, &size) != 0) return tcp_open_code(errno);
