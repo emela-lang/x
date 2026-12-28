@@ -65,8 +65,11 @@ fn scalar(value: Dynamic) -> String {
 fn text(s: String, typed: Bool) -> String {
   chars = s.code_points().filter_map(String.from_code_point)
   safe = chars match {
-    [first, ..] -> is_safe_start(first) && chars.all(is_safe)
-    []          -> False
+    # At the start of a line, these end the document.
+    [".", ".", "."]          -> False
+    [".", ".", ".", " ", ..] -> False
+    [first, ..]              -> is_safe_start(first) && chars.all(is_safe)
+    []                       -> False
   }
   if safe && !s.ends_with(" ") && (!typed || Scalar.resolve(s) == Some(Text(s))) {
     s
@@ -90,8 +93,21 @@ fn is_word(c: String) -> Bool {
       || c >= "A" && c <= "Z"
       || c >= "0" && c <= "9"
       || c == "_"
-      || code_point(c) >= 0xA0 && code_point(c) != 0xFEFF && code_point(c) < 0xD800
-      || code_point(c) >= 0xE000 && code_point(c) != 0xFEFF
+      || code_point(c) >= 0xA0 && !is_escaped(code_point(c))
+  )
+}
+
+# Characters that are only written as an escape: those that YAML does not count as printable, the
+# line separators that other readers take for a line break, and the byte order mark.
+fn is_escaped(p: Int) -> Bool {
+  (
+    p < 32
+      || p >= 127 && p < 0xA0
+      || p == 0x2028
+      || p == 0x2029
+      || p == 0xFEFF
+      || p == 0xFFFE
+      || p == 0xFFFF
   )
 }
 
@@ -108,11 +124,7 @@ fn escaped(c: String) -> String {
     "\t" -> "\\t"
     _ -> {
       p = code_point(c)
-      if p < 32 || p == 127 || p == 0x85 || p == 0x2028 || p == 0x2029 || p == 0xFEFF {
-        "\\u#{hex4(p)}"
-      } else {
-        c
-      }
+      if is_escaped(p) { "\\u#{hex4(p)}" } else { c }
     }
   }
 }
