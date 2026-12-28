@@ -161,3 +161,11 @@ fn the_example_lists_every_variable() {
   assert Lib.example(Shaped.shape(p), "APP_")
     == "# Int: the port to listen on\nAPP_PORT=\n# Bool\nAPP_DEBUG=\n# String\nAPP_DATABASE_URL=\n# String (optional)\n# APP_LOG_LEVEL=\n# List[String]\nAPP_ORIGINS=\n"
 }
+
+@test
+fn the_example_comments_every_line_of_a_description() {
+  text: Option[String] = None
+  mode = Shaped.shape(text).description("one of:\nMODE=dev\nMODE=prod")
+  assert Lib.example(Record(name: "C", fields: [Field(name: "mode", shape: mode)]), "")
+    == "# String: one of:\n# MODE=dev\n# MODE=prod\nMODE=\n"
+}

@@ -66,7 +66,9 @@ fn line(raw: String) -> Option[(String, String)] fails Invalid {
   if trimmed == "" || trimmed.starts_with("#") {
     None
   } else {
-    chars = trimmed.chars()
+    # By code point: `String.chars` gives grapheme clusters, which join a combining character with
+    # the `=` or the quote before it.
+    chars = trimmed.code_points().filter_map(String.from_code_point)
     after_export = chars match {
       ["e", "x", "p", "o", "r", "t", " ", ..rest] -> rest
       _                                           -> chars
@@ -86,42 +88,32 @@ fn line(raw: String) -> Option[(String, String)] fails Invalid {
 
 # The characters before the first `sep`, and those after it if there is one.
 fn split_at(chars: List[String], sep: String) -> (List[String], Option[List[String]]) {
-  chars match {
-    []                      -> ([], None)
-    [c, ..rest] if c == sep -> ([], Some(rest))
-    [c, ..rest] -> {
-      (before, after) = split_at(rest, sep)
-      ([c, ..before], after)
-    }
+  chars.find_index(|c| c == sep) match {
+    Some(i) -> (chars.take(i), Some(chars.drop(i + 1)))
+    None    -> (chars, None)
   }
 }
 
 fn is_name(name: String) -> Bool {
-  name.chars() match {
-    [] -> False
-    [first, ..rest] -> !is_digit(first)
-      && [first, ..rest].all(|c| is_digit(c) || is_letter(c) || c == "_")
+  code_points = name.code_points()
+  code_points match {
+    []          -> False
+    [first, ..] -> !is_digit(first) && code_points.all(|n| is_digit(n) || is_letter(n) || n == 95)
   }
 }
 
-fn is_digit(c: String) -> Bool {
-  c.code_points() match {
-    [n] -> n >= 48 && n <= 57
-    _   -> False
-  }
+fn is_digit(n: Int) -> Bool {
+  n >= 48 && n <= 57
 }
 
-fn is_letter(c: String) -> Bool {
-  c.code_points() match {
-    [n] -> (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
-    _   -> False
-  }
+fn is_letter(n: Int) -> Bool {
+  (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
 }
 
 fn value(chars: List[String]) -> String fails Invalid {
   skip_spaces(chars) match {
     ["\"", ..rest] -> {
-      (text, after) = double_quoted(rest)
+      (text, after) = double_quoted(rest, [])
       trailing(after)
       text
     }
@@ -136,7 +128,7 @@ fn value(chars: List[String]) -> String fails Invalid {
       }
     }
     ["#", ..] -> ""
-    unquoted  -> before_comment(unquoted).join("").trim()
+    unquoted  -> before_comment(unquoted, []).join("").trim()
   }
 }
 
@@ -147,11 +139,13 @@ fn skip_spaces(chars: List[String]) -> List[String] {
   }
 }
 
-# The text up to the closing `"`, with escapes read, and the characters after it.
-fn double_quoted(chars: List[String]) -> (String, List[String]) fails Invalid {
+# The text up to the closing `"`, with escapes read, and the characters after it. `before` is what
+# is read already, the last first: a value has any length, so that the stack must not grow with it.
+fn double_quoted(chars: List[String], before: List[String]) -> (String, List[String])
+  fails Invalid {
   chars match {
     []             -> fail Invalid(reason: "the `\"` is not closed")
-    ["\"", ..rest] -> ("", rest)
+    ["\"", ..rest] -> (String.concat(before.reverse()), rest)
     ["\\", c, ..rest] -> {
       escaped = c match {
         "n"  -> "\n"
@@ -161,13 +155,9 @@ fn double_quoted(chars: List[String]) -> (String, List[String]) fails Invalid {
         "\\" -> "\\"
         _    -> "\\#{c}"
       }
-      (text, after) = double_quoted(rest)
-      ("#{escaped}#{text}", after)
+      double_quoted(rest, [escaped, ..before])
     }
-    [c, ..rest] -> {
-      (text, after) = double_quoted(rest)
-      ("#{c}#{text}", after)
-    }
+    [c, ..rest]    -> double_quoted(rest, [c, ..before])
   }
 }
 
@@ -180,11 +170,12 @@ fn trailing(chars: List[String]) -> () fails Invalid {
   }
 }
 
-# An unquoted value without its comment: a `#` after a space or a tab starts one.
-fn before_comment(chars: List[String]) -> List[String] {
+# An unquoted value without its comment: a `#` after a space or a tab starts one. `before` is as in
+# `double_quoted`.
+fn before_comment(chars: List[String], before: List[String]) -> List[String] {
   chars match {
-    []                                    -> []
-    [c, "#", ..] if c == " " || c == "\t" -> []
-    [c, ..rest]                           -> [c, ..before_comment(rest)]
+    []                                    -> before.reverse()
+    [c, "#", ..] if c == " " || c == "\t" -> before.reverse()
+    [c, ..rest]                           -> before_comment(rest, [c, ..before])
   }
 }
