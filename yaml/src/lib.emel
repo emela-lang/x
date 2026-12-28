@@ -24,14 +24,15 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
     if at_line_end(header) {
       document(next_content(header))
     } else {
-      node(header, -1, False)
+      (value, end) = node(header, -1, False)
+      (value, next_content(end))
     }
   } else if start.column == 0 && start.chars.head() == Some("%") {
     fail SyntaxError(message: "directives are not supported", offset: start.offset)
   } else {
     document(start)
   }
-  finish(next_content(after))
+  finish(after)
   value
 }
 
@@ -60,12 +61,15 @@ enum Scalar {
   Quoted(String)
 }
 
-# The node of a document at `start`, the first content of a line or the end of input.
+# The node of a document at `start`, the first content of a line or the end of input. Returns the
+# first content after the document or the end of input, which is `start` for a document without a
+# node.
 fn document(start: Rest) -> (Dynamic, Rest) fails SyntaxError {
   if start.chars == [] || is_marker(start, "-") || is_marker(start, ".") {
     (Null, start)
   } else {
-    node(start, -1, True)
+    (value, end) = node(start, -1, True)
+    (value, next_content(end))
   }
 }
 
@@ -243,7 +247,7 @@ fn value(scalar: Scalar, at: Rest) -> Dynamic fails SyntaxError {
 fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
   rest.chars match {
     ["\"", ..] -> {
-      (s, after) = double_quoted(advance(rest, 1), [])
+      (s, after) = double_quoted(advance(rest, 1), [], 0)
       (Quoted(s), after)
     }
     ["'", ..] -> {
@@ -313,27 +317,31 @@ fn single_quoted(rest: Rest, reversed: List[String]) -> (String, Rest) fails Syn
   }
 }
 
-# After the opening `"`.
-fn double_quoted(rest: Rest, reversed: List[String]) -> (String, Rest) fails SyntaxError {
+# After the opening `"`. `spaces` is how many characters at the head of `reversed` are spaces and
+# tabs written as they are. A line break drops them, but not the ones written as escapes.
+fn double_quoted(rest: Rest, reversed: List[String], spaces: Int) -> (String, Rest)
+  fails SyntaxError {
   rest.chars match {
     ["\"", ..] -> (reversed.reverse().join(""), advance(rest, 1))
     ["\\", ..more] -> {
       after_slash = advance(rest, 1)
       if at_line_end(after_slash) {
         # An escaped line break joins the lines without a space.
-        double_quoted(skip_spaces(past_line_end(after_slash)), reversed)
+        (count, next) = empty_lines(skip_spaces(past_line_end(after_slash)), 0)
+        double_quoted(next, breaks(count, reversed), 0)
       } else {
         (c, after) = escaped(after_slash)
-        double_quoted(after, [c, ..reversed])
+        double_quoted(after, [c, ..reversed], 0)
       }
     }
     []         -> fail SyntaxError(message: "unterminated string", offset: rest.offset)
     [c, ..] -> {
       if at_line_end(rest) {
-        (folded, after) = fold(rest, drop_spaces(reversed))
-        double_quoted(after, folded)
+        (folded, after) = fold(rest, reversed.drop(spaces))
+        double_quoted(after, folded, 0)
       } else {
-        double_quoted(advance(rest, 1), [c, ..reversed])
+        count = if c == " " || c == "\t" { spaces + 1 } else { 0 }
+        double_quoted(advance(rest, 1), [c, ..reversed], count)
       }
     }
   }

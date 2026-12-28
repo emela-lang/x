@@ -46,6 +46,20 @@ fn reads_quoted_scalars() {
 }
 
 @test
+fn keeps_escaped_whitespace_at_the_end_of_a_line() {
+  assert Lib.parse("\"a\\t\n  b\"") == Text("a\t b")
+  assert Lib.parse("\"a\\t  \n  b\"") == Text("a\t b")
+  assert Lib.parse("\"a\\ \n\n  b\"") == Text("a \nb")
+  assert Lib.parse("\"a \t\n  b\"") == Text("a b")
+}
+
+@test
+fn reads_empty_lines_after_an_escaped_line_break() {
+  assert Lib.parse("\"a \\\n\n  b\"") == Text("a \nb")
+  assert Lib.parse("\"a\\\n \n\n  b\"") == Text("a\n\nb")
+}
+
+@test
 fn reads_block_mappings() {
   assert Lib.parse("a: 1\nb: x\n") == object([("a", number(1)), ("b", Text("x"))])
   assert Lib.parse("a:\n  b:\n    c: 1\n  d: 2\ne:")
@@ -100,6 +114,9 @@ fn reads_document_markers() {
   assert Lib.parse("---\na: 1\n...\n") == object([("a", number(1))])
   assert Lib.parse("--- 1") == number(1)
   assert Lib.parse("---\n") == Null
+  assert Lib.parse("...\n") == Null
+  assert Lib.parse("# a\n...\n") == Null
+  assert Lib.parse("---\n...\n") == Null
   assert Lib.parse("a: 1\r\nb: 2\r\n") == object([("a", number(1)), ("b", number(2))])
 }
 
@@ -120,6 +137,7 @@ fn reports_where_it_fails() {
   assert failure("%YAML 1.2\n---\na") == ("directives are not supported", 0)
   assert failure("? a\n: b") == ("complex keys are not supported", 0)
   assert failure("a: 1\n---\nb: 2") == ("more than one document is not supported", 5)
+  assert failure("---\n---\n") == ("more than one document is not supported", 4)
   assert failure("a: 1\na: 2") == ("repeated key: a", 5)
   assert failure("{a: 1, a: 2}") == ("repeated key: a", 7)
   assert failure("a: 1\n  b: 2") == ("unexpected indentation", 7)
