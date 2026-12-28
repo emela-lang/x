@@ -13,7 +13,11 @@ fn from_minutes_takes_what_rfc_3339_can_write() {
   assert Offset.from_minutes(-1439) != None
   assert Offset.from_minutes(1440) == None
   assert Offset.from_hours(9) == Offset.from_minutes(540)
+  assert Offset.from_hours(-23) == Offset.from_minutes(-1380)
   assert Offset.from_hours(24) == None
+  assert Offset.from_hours(-24) == None
+  assert Offset.from_hours(71582788) == None
+  assert Offset.from_hours(1073741824) == None
   assert Offset.from_minutes(0) == Some(Offset.utc())
 }
 

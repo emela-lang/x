@@ -21,7 +21,8 @@ pub fn from_minutes(n: Int) -> Option[Offset] {
 
 ## `from_minutes(n * 60)`: `Offset.from_hours(9)` is `+09:00`.
 pub fn from_hours(n: Int) -> Option[Offset] {
-  from_minutes(n * 60)
+  # Checked first, as `n * 60` can go beyond an Int and come back into the range.
+  if n < -23 || n > 23 { None } else { from_minutes(n * 60) }
 }
 
 pub fn to_minutes(o: Offset) -> Int {

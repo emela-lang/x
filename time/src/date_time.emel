@@ -40,7 +40,8 @@ pub fn add_months(dt: DateTime, n: Int) -> DateTime {
 }
 
 ## The milliseconds from 1970-01-01T00:00:00.000 to `dt`, as if the clock were in UTC. With an
-## offset, this minus the offset is the Unix time (OffsetDateTime does it).
+## offset, this minus the offset is the Unix time (OffsetDateTime does it). Beyond about 292
+## million years from 1970 it does not fit in an Int64 and wraps around.
 pub fn to_local_milliseconds(dt: DateTime) -> Int64 {
   dt.date.to_unix_days() * Int64.from_int(DAY) + Int64.from_int(dt.time.to_milliseconds_of_day())
 }
@@ -48,7 +49,8 @@ pub fn to_local_milliseconds(dt: DateTime) -> Int64 {
 ## The inverse of `to_local_milliseconds`.
 pub fn from_local_milliseconds(ms: Int64) -> DateTime {
   day = Int64.from_int(DAY)
-  days = if ms >= 0 { ms / day } else { (ms - day + 1) / day }
+  # Rounded down; `ms - day` would go beyond an Int64 on the first day of Instant.
+  days = if ms >= 0 { ms / day } else { (ms + 1) / day - 1 }
   of_day = (ms - days * day).to_int()
   time = TimeOfDay.from_milliseconds_of_day(of_day).or(TimeOfDay.midnight())
   DateTime(date: Date.from_unix_days(days), time:)

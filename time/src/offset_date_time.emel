@@ -87,13 +87,24 @@ pub fn to_string(odt: OffsetDateTime) -> String {
 ## Reads RFC 3339: a DateTime as `DateTime.parse` reads it, then an offset as `Offset.parse` reads
 ## it. This takes a little more than RFC 3339 does (a time without seconds, years with a sign and
 ## six digits), and nothing without an offset. Fails with `ParseError` (whose `input` is all of
-## `s`) otherwise.
+## `s`) otherwise, or if no Instant is that point in time (about 292 million years from 1970).
 pub fn parse(s: String) -> OffsetDateTime fails ParseError {
   (local, offset) = split_offset(s).or_fail(ParseError(input: s))
   parsed = Some(OffsetDateTime(local: DateTime.parse(local), offset: Offset.parse(offset))) escape {
     ParseError(_) -> None
   }
-  parsed.or_fail(ParseError(input: s))
+  parsed match {
+    Some(odt) if is_instant(odt) -> odt
+    _                            -> fail ParseError(input: s)
+  }
+}
+
+# Whether an Int64 holds the Unix milliseconds of `odt`. If not, `to_instant` wraps around to a day
+# far from the date of `odt`; otherwise the two are at most a day apart, by the offset.
+fn is_instant(odt: OffsetDateTime) -> Bool {
+  utc = odt.with_offset(Offset.utc())
+  days = utc.date().to_unix_days() - odt.date().to_unix_days()
+  days >= -1 && days <= 1
 }
 
 impl OffsetDateTime: Ord {

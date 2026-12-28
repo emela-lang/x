@@ -52,11 +52,11 @@ pub fn days(n: Int64) -> Duration {
 pub fn duration_to_string(d: Duration) -> String {
   ms = d.to_milliseconds()
   sign = if ms < 0 { "-" } else { "" }
-  a = ms.abs()
-  h = a / 3600000
-  m = a / 60000 % 60
-  s = a / 1000 % 60
-  f = (a % 1000).to_int()
+  # Each part is made positive after the division, as `ms.abs()` of the least Int64 is negative.
+  h = (ms / 3600000).abs()
+  m = (ms / 60000 % 60).abs()
+  s = (ms / 1000 % 60).abs()
+  f = (ms % 1000).to_int().abs()
   hours = if h > 0 { "#{h.to_string()}H" } else { "" }
   minutes = if m > 0 { "#{m.to_string()}M" } else { "" }
   seconds = if s > 0 || f > 0 { "#{s.to_string()}#{fraction(f)}S" } else { "" }

@@ -109,6 +109,25 @@ fn parse_reads_rfc_3339() {
 }
 
 @test
+fn every_instant_goes_there_and_back() {
+  ends = [ms(-9223372036854775807 - 1), ms(9223372036854775807)]
+  assert ends.map(|t| OffsetDateTime.from_instant(t, Offset.utc()).to_string())
+    == ends.map(Instant.to_string)
+  assert ends.map(|t| parsed(t.to_string()).map(OffsetDateTime.to_instant)) == ends.map(Some)
+  assert parsed("+292278994-08-17T16:12:55.807+09:00").map(OffsetDateTime.to_instant)
+    == Some(ms(9223372036854775807))
+}
+
+@test
+fn parse_refuses_what_no_instant_is() {
+  assert parsed("-292275055-05-16T16:47:04.191Z") == None
+  assert parsed("+292278994-08-17T07:12:55.808Z") == None
+  assert parsed("+292278994-08-17T07:12:55.807-00:01") == None
+  assert parsed("+584556019-04-03T14:25:51.616Z") == None
+  assert parsed("-999999999-01-01T00:00:00Z") == None
+}
+
+@test
 fn parse_refuses_a_missing_offset_and_other_forms() {
   assert parsed("2026-10-29T09:00:00") == None
   assert parsed("2026-10-29") == None

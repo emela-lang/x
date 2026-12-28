@@ -78,6 +78,15 @@ fn add_months_keeps_the_day_or_takes_the_last() {
 }
 
 @test
+fn add_months_and_add_years_take_any_int() {
+  epoch = date(1970, 1, 1)
+  far = epoch.add_months(2147483647)
+  assert (far.year(), far.month(), far.day()) == (178958940, 8, 1)
+  assert epoch.add_years(357913942).year() == 357915912
+  assert epoch.add_years(-357913942).year() == -357911972
+}
+
+@test
 fn dates_compare_by_day() {
   assert date(2026, 10, 29) < date(2026, 10, 30)
   assert date(-1, 1, 1) < date(0, 1, 1)
@@ -113,6 +122,8 @@ fn parse_refuses_other_forms_and_days_that_do_not_exist() {
   assert parsed("20261029") == None
   assert parsed("2026-10-29T00:00") == None
   assert parsed("+2026-10-29") == None
+  assert parsed("+123456+7-01-01") == None
+  assert parsed("+010000+x-01-01") == None
   assert parsed("12026-10-29") == None
   assert parsed(" 2026-10-29") == None
   assert parsed("2026-10-+9") == None

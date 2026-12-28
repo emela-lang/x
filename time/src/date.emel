@@ -88,16 +88,21 @@ pub fn add_days(d: Date, n: Int) -> Date {
 ## The same day `n` months later; earlier if `n` is negative. When that month is shorter, the
 ## last day of it: `2026-01-31` plus one month is `2026-02-28`.
 pub fn add_months(d: Date, n: Int) -> Date {
-  c = civil(d.days)
-  total = c.year * 12 + (c.month - 1) + n
-  year = floor_div_int(total, 12)
-  month = total - year * 12 + 1
-  Date(days: days_from_civil(Int64.from_int(year), month, c.day.min(month_length(year, month))))
+  months_later(d, Int64.from_int(n))
 }
 
 ## `add_months(d, 12 * n)`: 29 February becomes 28 February in a year that is not a leap year.
 pub fn add_years(d: Date, n: Int) -> Date {
-  add_months(d, 12 * n)
+  months_later(d, 12 * Int64.from_int(n))
+}
+
+# Counted in Int64: twelve times the years of an Int is beyond an Int.
+fn months_later(d: Date, n: Int64) -> Date {
+  c = civil(d.days)
+  total = Int64.from_int(c.year) * 12 + Int64.from_int(c.month - 1) + n
+  year = floor_div(total, 12)
+  month = (total - year * 12).to_int() + 1
+  Date(days: days_from_civil(year, month, c.day.min(month_length(year.to_int(), month))))
 }
 
 ## The number of days from `earlier` to `d`; negative if `earlier` is later.
@@ -140,7 +145,14 @@ impl Date: Show {
 # Six or more digits after `sign` (which `s` starts with; empty for none). Up to nine, so that the
 # year fits in an Int.
 fn expanded_year(s: String, sign: String) -> Option[Int] {
-  rest = if sign == "" { s } else { s.split(sign).get(1).or("") }
+  rest = if sign == "" {
+    s
+  } else {
+    s.split(sign) match {
+      ["", rest] -> rest
+      _          -> ""
+    }
+  }
   n = rest.byte_size()
   if n < 6 || n > 9 { None } else { digits(rest, n) }
 }
@@ -190,10 +202,6 @@ fn floor_div(a: Int64, b: Int64) -> Int64 {
 
 fn floor_mod(a: Int64, b: Int64) -> Int64 {
   a - floor_div(a, b) * b
-}
-
-fn floor_div_int(a: Int, b: Int) -> Int {
-  if a >= 0 { a / b } else { (a - b + 1) / b }
 }
 
 fn year_to_string(year: Int) -> String {
