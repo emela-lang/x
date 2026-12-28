@@ -63,7 +63,8 @@ fn outcome_result(o: HostOutcome) -> String uses {}
 ##
 ## Values are as x/sql says for a database without boolean and JSON types: a BLOB is Binary, and
 ## a Binary parameter is bound as a BLOB. Integers come back with every digit; an integer
-## parameter beyond 2^53 loses digits on the way.
+## parameter beyond 2^53 loses digits on the way. An infinite real is a Number that reads as an
+## infinite Float. A statement given more or fewer parameters than it has `?` fails with SqlError.
 pub handler BunSqlite(db: Connection): Sql {
   init(path: String) {
     BunSqlite(db: sqlite_open(path))

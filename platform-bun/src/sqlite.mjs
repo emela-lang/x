@@ -20,6 +20,9 @@ export function close(db) {
 // A row as JSON, by hand: JSON.stringify cannot write a BigInt.
 function value(v) {
   if (v === null) return "null";
+  // JSON has no infinity: a number beyond the range of a Float is read as one.
+  if (v === Infinity) return "9e999";
+  if (v === -Infinity) return "-9e999";
   if (typeof v === "bigint" || typeof v === "number") return String(v);
   if (typeof v === "string") return JSON.stringify(v);
   if (v instanceof Uint8Array) return JSON.stringify({ blob: toHex(v) });
@@ -53,7 +56,16 @@ function outcome(run) {
   }
 }
 
-const prepare = (db, s) => [db.query(s.text), s.params.map(param)];
+// Called without arguments, bun:sqlite runs a statement with the values bound to it before, which
+// `db.query` keeps with the text; so the count is checked here, with the message bun:sqlite has for
+// a wrong count of one or more.
+function prepare(db, s) {
+  const statement = db.query(s.text);
+  if (statement.paramsCount !== s.params.length) {
+    throw new Error(`SQLite query expected ${statement.paramsCount} values, received ${s.params.length}`);
+  }
+  return [statement, s.params.map(param)];
+}
 const changes = (db, s) => {
   const [statement, params] = prepare(db, s);
   return Number(statement.run(...params).changes);

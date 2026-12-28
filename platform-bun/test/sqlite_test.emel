@@ -77,6 +77,35 @@ fn a_refused_statement_fails_with_sqlites_message() {
   assert message == "no such table: nowhere"
 }
 
+fn message_of(params: List[Dynamic]) -> String {
+  with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("insert into notes (body) values (?)", [Text("a")])
+    Sql.execute("insert into notes (body) values (?)", params)
+    "#{Sql.execute("delete from notes", [])} rows"
+  } escape {
+    SqlError(message:) -> message
+  }
+}
+
+@test
+fn a_statement_needs_as_many_parameters_as_it_has() {
+  assert message_of([Text("b")]) == "2 rows"
+  assert message_of([]) == "SQLite query expected 1 values, received 0"
+  assert message_of([Text("b"), Text("c")]) == "SQLite query expected 1 values, received 2"
+}
+
+type Real(x: Float) derive Eq, Decode
+
+@test
+fn an_infinite_real_is_read_as_a_float() {
+  found = with BunSqlite(path: ":memory:") {
+    reals: List[Real] = Sql.all("select 9e999 as x union all select -9e999 order by x", [])
+    reals
+  }
+  assert found == [Real(x: -1.0 / 0.0), Real(x: 1.0 / 0.0)]
+}
+
 @test
 fn a_batch_takes_effect_together_or_not_at_all() {
   after = with BunSqlite(path: ":memory:") {
