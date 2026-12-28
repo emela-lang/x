@@ -42,15 +42,19 @@ pub fn label(name: String) -> String {
 pub fn closest(names: List[String], word: String) -> Option[String] {
   typed = kebab(word)
   a = typed.code_points()
+  # A choice is written as the program likes, `GET` or `UTF-8`, so both sides are compared in kebab
+  # case.
+  written = names.map(|name| (name, kebab(name)))
   loop within(slips: 0) {
-    near = names.find(|name| {
+    near = written.find(|(_, name)| {
       b = name.code_points()
       slips <= b.length() / 3 && is_near(a, b, slips)
     })
     near match {
-      Some(name)           -> Some(name)
+      _ where typed == "" -> None
+      Some((name, _))     -> Some(name)
       None where slips < 3 -> within(slips + 1)
-      None                 -> names.find(|name| typed != "" && name.starts_with(typed))
+      None                -> written.find(|(_, name)| name.starts_with(typed)).map(|(name, _)| name)
     }
   }
 }

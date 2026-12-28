@@ -46,8 +46,8 @@ pub fn unbroken(text: String) -> String {
 
 # Characters that may not start a line, and those that may not end one, in text that is broken
 # between its characters.
-const CLOSING = "\u{3000}、。，．・：；？！ー々）］｝〕〉》」』】ぁぃぅぇぉっゃゅょァィゥェォッャュョ,.:;?!)]}"
-const OPENING = "（［｛〔〈《「『【([{"
+const CLOSING = "\u{3000}、。，．・：；？！ー々ゝゞヽヾ）］｝〕〉》」』】｠〙〗〛〟”’｡､｣ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ,.:;?!)]}"
+const OPENING = "（［｛〔〈《「『【｟〘〖〚〝“‘｢([{"
 
 ## `text` in lines of at most `limit` columns, broken at spaces and beside wide characters. The line
 ## breaks in `text` are kept. A no-break space (U+00A0) is written as a space, and a line ends there
@@ -112,7 +112,9 @@ fn cut(characters: List[Int], piece: Piece, done: List[Piece]) -> List[Piece] {
 
 fn may_break(before: Int, after: Int) -> Bool {
   wide = width_of(before) == 2 || width_of(after) == 2
-  wide && width_of(after) > 0 && !holds(OPENING, before) && !holds(CLOSING, after)
+  # The zero width joiner makes one emoji of those around it.
+  joined = before == 0x200D
+  wide && !joined && width_of(after) > 0 && !holds(OPENING, before) && !holds(CLOSING, after)
 }
 
 fn holds(set: String, c: Int) -> Bool {

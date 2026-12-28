@@ -56,6 +56,27 @@ fn punctuation_stays_with_its_text() {
 }
 
 @test
+fn every_kind_of_closing_mark_stays_with_its_text() {
+  closing = "｡､｣｠〙〗〛〟”’ゎヮヵヶゝゞヽヾ"
+  assert closing.code_points().filter_map(String.from_code_point).filter(|mark| {
+    Layout.wrap("強さ#{mark}", 4) != ["強", "さ#{mark}"]
+  })
+    == []
+  opening = "｢｟〘〖〚〝“‘"
+  assert opening.code_points().filter_map(String.from_code_point).filter(|mark| {
+    Layout.wrap("強#{mark}さ", 4) != ["強", "#{mark}さ"]
+  })
+    == []
+}
+
+@test
+fn an_emoji_of_several_characters_is_not_broken() {
+  # A family: three emoji joined by U+200D.
+  family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+  assert Layout.wrap("強さ#{family}弱さ", 4) == ["強さ", family, "弱さ"]
+}
+
+@test
 fn a_table_has_its_second_cells_in_one_column() {
   assert Layout.table([("-a", "first"), ("--long", "second"), ("-c", "")])
     == ["  -a      first", "  --long  second", "  -c"].join("\n")

@@ -155,6 +155,20 @@ fn choices_can_be_given_for_any_type() {
     ].join("; ")
 }
 
+type Fetch(method: String) derive Show, Shaped, Decode
+
+const FETCH: Command[Fetch] = Lib.command(
+  "fetch",
+  "",
+  [option("method", "").choices(["GET", "POST"])],
+)
+
+@test
+fn a_choice_in_capitals_is_suggested_for_small_letters() {
+  assert answer(FETCH, ["--method", "get"])
+    == "--method: expected GET or POST, got \"get\"; did you mean GET?"
+}
+
 @test
 fn an_option_may_not_repeat_unless_it_is_a_list() {
   assert answer(PACK, ["a", "-l", "3", "--level", "3"]) == "--level: given more than once"

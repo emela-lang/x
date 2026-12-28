@@ -60,6 +60,18 @@ fn the_nearest_name_wins() {
 }
 
 @test
+fn a_name_in_capitals_is_found_too() {
+  names = ["GET", "POST", "UTF-8"]
+  assert ["get", "PSOT", "Post", "utf8", "PUT"].map(|word| Names.closest(names, word))
+    == [Some("GET"), Some("POST"), Some("POST"), Some("UTF-8"), None]
+}
+
+@test
+fn a_name_without_letters_is_not_suggested() {
+  assert ["_", "--", ""].map(|word| Names.closest(["-", "a"], word)) == [None, None, None]
+}
+
+@test
 fn alternatives_are_joined_with_or() {
   assert Names.alternatives(["a"]) == "a"
   assert Names.alternatives(["a", "b"]) == "a or b"

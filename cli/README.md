@@ -323,7 +323,7 @@ emela test --target wasm
 emela test --target native
 ```
 
-- 上に書いた規則と，ヘルプ，誤り，panic の全文を比べる．142 件を JS，WASM，native で通している
+- 上に書いた規則と，ヘルプ，誤り，panic の全文を比べる．147 件を JS，WASM，native で通している
 - Python 3.13 の `argparse` と共通するオプションと位置引数の組を，乱数で 10 万件作った．native で，読み取った値と誤りになるかどうかが全件一致した．`argparse` では名前の省略を切り，1 回だけのオプションを重ねた場合は誤りとした．サブコマンド，`trailing`，ヘルプはこの比較に含めていない
 
 ## 必要な emela
