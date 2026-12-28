@@ -27,6 +27,7 @@ impl Quantity: Shaped {
 
 - 条件：`at_least`，`at_most`（Int），`min_length`，`max_length`（String，code point で数える．JSON Schema の数え方と同じ），`min_items`，`max_items`（List），`custom`
 - `custom(message, holds)` は自分の条件．注記は付かないので，外に伝えるなら `description` を書く．`holds` は純粋な関数に限る
+- 同じ種類の条件が 2 つあるときや，Shape に同じ注記がもうあるときは，厳しい方の注記が残る．値はどちらも守る必要があるため
 - `Rule` は opaque．条件と注記を別々に組み立てられないようにするため
 - 破ったときの扱いは呼ぶ側が選ぶ
 

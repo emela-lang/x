@@ -91,3 +91,22 @@ fn the_shape_carries_the_notes_of_the_rules() {
     == Annotated(shape: Int, notes: [("minimum", number(1)), ("maximum", number(99))])
   assert Lib.annotate(Int, [even()]) == Int
 }
+
+@test
+fn of_two_rules_of_a_kind_the_shape_carries_the_stricter() {
+  number = Int |> Shape.minimum(5) |> Shape.maximum(10)
+  assert Lib.annotate(Int, [Lib.at_least(5), Lib.at_least(1), Lib.at_most(10), Lib.at_most(99)])
+    == number
+  assert Lib.annotate(Int, [Lib.at_least(1), Lib.at_least(5), Lib.at_most(99), Lib.at_most(10)])
+    == number
+  assert Lib.annotate(number, [Lib.at_least(1), Lib.at_most(99)]) == number
+  lengths = [Lib.min_length(3), Lib.min_length(2), Lib.max_length(8), Lib.max_length(9)]
+  assert Lib.annotate(String, lengths) == (String |> Shape.min_length(3) |> Shape.max_length(8))
+  counts: List[Rule[List[Int]]] = [
+    Lib.min_items(1),
+    Lib.min_items(0),
+    Lib.max_items(2),
+    Lib.max_items(3),
+  ]
+  assert Lib.annotate(List(Int), counts) == (List(Int) |> Shape.min_items(1) |> Shape.max_items(2))
+}
