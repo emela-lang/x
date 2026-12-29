@@ -179,3 +179,58 @@ fn the_test_network_normalizes_ipv6_before_routing() {
     assert sock.receive().data == text("ok")
   })
 }
+
+@test
+fn a_specific_ipv6_source_cannot_send_to_ipv4() {
+  Lib.with_test_network(|_| Arrives, || {
+    four = Lib.bind("127.0.0.1", 0)
+    six = Lib.bind("::1", 0)
+    [four.address().host, "::ffff:127.0.0.1"].each(|host| {
+      refused = {
+        six.send(text("wrong"), Address(host:, port: four.address().port))
+        ""
+      } escape {
+        Lib.UdpFailure(message:) -> message
+      }
+      assert refused == "send failed: EADDRNOTAVAIL"
+    })
+    ["::", "::ffff:127.0.0.1"].each(|host| {
+      sender = Lib.bind(host, 0)
+      sender.send(text("ok"), four.address())
+      assert four.receive().from == Address(host: "127.0.0.1", port: sender.address().port)
+    })
+  })
+}
+
+@test
+fn ipv6_groups_ignore_zones() {
+  Lib.with_test_network(|_| Arrives, || {
+    member = Lib.options().with_group("ff02::1%en0", "")
+    Lib.with_socket("::", 0, member, |sock| {
+      Lib.with_socket("::", 0, Lib.options().with_multicast_from("::%en0"), |sender| {
+        ["ff02::2", "ff02::1", "ff02::1%en1", "ff02::1%en0"].each(|host| {
+          sender.send(text(host), Address(host:, port: sock.address().port))
+        })
+        assert sock.receive().data == text("ff02::1")
+        assert take_all(sock, 2) == ["ff02::1%en1", "ff02::1%en0"].map(text)
+      })
+    })
+  })
+}
+
+@test
+fn many_late_datagrams_due_together_keep_send_order() {
+  with SystemClock {
+    total = 10_000
+    Lib.with_test_network(|p| Late(count: total - p.index), || {
+      sock = Lib.bind("127.0.0.1", 0)
+      expected = List.range(0, total + 1).map(|n| text("#{n}"))
+      got = Task.timeout(1500, || {
+        expected.each(|data| sock.send(data, sock.address()))
+        take_all(sock, total + 1)
+      })
+      assert got.is_some()
+      assert got.or([]) == expected
+    })
+  }
+}

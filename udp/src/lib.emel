@@ -41,7 +41,7 @@ pub type Address(host: String, port: Int) derive Eq, Ord, Show
 pub type Datagram(data: Bytes, from: Address) derive Eq, Show
 
 ## An open socket, or one that was closed.
-pub opaque type Socket(owner: Int, slot: Int, serial: Int, bound: Address, granted: Int)
+pub opaque type Socket(owner: Int64, slot: Int, serial: Int64, bound: Address, granted: Int)
   derive Eq, Ord, Show
 
 ## How many drops were observed at this socket. `exact` is False where only part of the losses
@@ -259,7 +259,7 @@ fn host_open_registry() -> Registry uses { ProcessHost }
 ## A number that no other registry of the process has.
 @external(js, "./udp.mjs", "registryId")
 @external(c, "./udp.c", "emela_x_udp_registry_id")
-fn host_registry_id(registry: Registry) -> Int uses { ProcessHost }
+fn host_registry_id(registry: Registry) -> Int64 uses { ProcessHost }
 
 ## Closes the sockets that are still open.
 @external(js, "./udp.mjs", "releaseRegistry")
@@ -300,7 +300,7 @@ fn host_join(registry: Registry, slot: Int, group: String, through: String) -> I
 ## serial number.
 @external(js, "./udp.mjs", "claim")
 @external(c, "./udp.c", "emela_x_udp_claim")
-fn host_claim(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+fn host_claim(registry: Registry, slot: Int) -> Int64 uses { ProcessHost }
 
 ## Closes the socket if it has not been claimed.
 @external(js, "./udp.mjs", "abandon")
@@ -314,7 +314,7 @@ fn host_receive_buffer(registry: Registry, slot: Int) -> Int uses { ProcessHost 
 ## Takes the next datagram: 0, or 1 when there is none yet.
 @external(js, "./udp.mjs", "take")
 @external(c, "./udp.c", "emela_x_udp_take")
-fn host_take(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+fn host_take(registry: Registry, slot: Int, serial: Int64) -> Int uses { ProcessHost }
 
 @external(js, "./udp.mjs", "takenData")
 @external(c, "./udp.c", "emela_x_udp_taken_data")
@@ -331,7 +331,7 @@ fn host_taken_port(registry: Registry) -> Int uses { ProcessHost }
 ## Completes once `host_take` may have something, or the socket is closed.
 @external(js, "./udp.mjs", "waitDatagram")
 @external(c, "./udp.c", "emela_x_udp_wait_datagram")
-suspend fn host_wait_datagram(registry: Registry, slot: Int, serial: Int) -> ()
+suspend fn host_wait_datagram(registry: Registry, slot: Int, serial: Int64) -> ()
   uses { ProcessHost }
 
 ## Sends at once if that is possible, or gives 1: then `host_send_later` sends.
@@ -340,7 +340,7 @@ suspend fn host_wait_datagram(registry: Registry, slot: Int, serial: Int) -> ()
 fn host_send_now(
   registry: Registry,
   slot: Int,
-  serial: Int,
+  serial: Int64,
   data: Bytes,
   host: String,
   port: Int,
@@ -351,7 +351,7 @@ fn host_send_now(
 suspend fn host_send_later(
   registry: Registry,
   slot: Int,
-  serial: Int,
+  serial: Int64,
   data: Bytes,
   host: String,
   port: Int,
@@ -361,13 +361,13 @@ suspend fn host_send_later(
 ## such name, `closed` when the socket is closed, or `failed` and a message.
 @external(js, "./udp.mjs", "resolve")
 @external(c, "./udp.c", "emela_x_udp_resolve")
-suspend fn host_resolve(registry: Registry, slot: Int, serial: Int, host: String) -> String
+suspend fn host_resolve(registry: Registry, slot: Int, serial: Int64, host: String) -> String
   uses { ProcessHost }
 
 ## The datagrams dropped, -1 when closed, or -2 if the kernel counter is unavailable.
 @external(js, "./udp.mjs", "lost")
 @external(c, "./udp.c", "emela_x_udp_lost")
-fn host_lost(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+fn host_lost(registry: Registry, slot: Int, serial: Int64) -> Int uses { ProcessHost }
 
 ## Whether the system tells how many datagrams it dropped.
 @external(js, "./udp.mjs", "countsLosses")
@@ -376,7 +376,7 @@ fn host_counts_losses() -> Bool uses { ProcessHost }
 
 @external(js, "./udp.mjs", "close")
 @external(c, "./udp.c", "emela_x_udp_close")
-fn host_close(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+fn host_close(registry: Registry, slot: Int, serial: Int64) -> () uses { ProcessHost }
 
 ## The name of the system's error in a number of 1000 or more.
 @external(js, "./udp.mjs", "describe")
@@ -460,7 +460,7 @@ fn validate_send(data: Bytes, to: Address) -> () fails InvalidAddress | Datagram
   if Bytes.size(data) > MAX_SIZE { fail DatagramTooLarge(size: Bytes.size(data)) }
 }
 
-fn open(registry: Registry, owner: Int, host: String, port: Int, options: Options) -> Socket
+fn open(registry: Registry, owner: Int64, host: String, port: Int, options: Options) -> Socket
   fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
   uses { Async, External, ProcessHost } {
   validate_bind(host, port, options)
@@ -489,7 +489,7 @@ fn open(registry: Registry, owner: Int, host: String, port: Int, options: Option
   }
 }
 
-fn next_datagram(registry: Registry, slot: Int, serial: Int) -> Datagram
+fn next_datagram(registry: Registry, slot: Int, serial: Int64) -> Datagram
   fails SocketClosed | UdpFailure
   uses { Async, External, ProcessHost } {
   host_take(registry, slot, serial) match {
@@ -507,14 +507,14 @@ fn next_datagram(registry: Registry, slot: Int, serial: Int) -> Datagram
 }
 
 ## Stops with a defect if `socket` was opened by another handler.
-fn check_owner(socket: Socket, id: Int) -> () {
+fn check_owner(socket: Socket, id: Int64) -> () {
   if socket.owner != id {
     panic("a UDP socket was used outside the with of the handler that opened it")
   }
 }
 
 ## The sockets of the operating system. Its release closes the ones still open.
-pub handler SystemUdp(registry: Registry, id: Int): Udp {
+pub handler SystemUdp(registry: Registry, id: Int64): Udp {
   init {
     registry = host_open_registry()
     Self(registry:, id: host_registry_id(registry))
@@ -601,10 +601,11 @@ type Place(
 )
 
 type Network(
-  places: Map[Int, Place],
-  held: List[(Int, Address, Datagram)],
+  places: Map[Int64, Place],
+  # Newest first at each delivery index.
+  held: Map[Int64, List[(Address, Datagram)]],
   sent: Int,
-  opened: Int,
+  opened: Int64,
   waiting: Int,
   # Changes with everything that a fiber may wait for.
   version: Int,
@@ -635,7 +636,14 @@ pub fn with_test_network[A, E, R](
 ) -> A
   fails E
   uses { Async, R } {
-  empty = Network(places: Map.empty(), held: [], sent: 0, opened: 0, waiting: 0, version: 0)
+  empty = Network(
+    places: Map.empty(),
+    held: Map.empty(),
+    sent: 0,
+    opened: 0,
+    waiting: 0,
+    version: 0,
+  )
   (value, _) = State.run(empty, || {
     with changes = Queue(capacity: 1_000_000) {
       with TestUdp(changes:, fate:) { body() }
@@ -868,7 +876,8 @@ fn is_for(place: Place, to: Address, exact: Bool) -> Bool {
   if bound.port != to.port || (!String.contains(bound.host, ":") && String.contains(to.host, ":")) {
     False
   } else if is_group(to.host) {
-    place.options.groups.any(|(group, _)| normalized(group) == to.host)
+    address = to.host.split("%").head().or("")
+    place.options.groups.any(|(group, _)| normalized(group.split("%").head().or("")) == address)
   } else if String.ends_with(to.host, ".255") {
     is_wildcard(bound.host) || bound.host == to.host
   } else {
@@ -898,19 +907,25 @@ fn deliver(n: Network, to: Address, datagram: Datagram) -> Network {
 ## The network after one more datagram was sent: it is delivered as `fate` says, and then the ones
 ## held back that have waited long enough.
 fn pass(n: Network, to: Address, datagram: Datagram, fate: Fate) -> Network {
-  counted = Network(
-    sent: n.sent + 1,
-    held: n.held.map(|(count, to, datagram)| (count - 1, to, datagram)),
-    ..n,
-  )
+  index = Int64.from_int(n.sent)
+  counted = Network(sent: n.sent + 1, ..n)
   passed = fate match {
-    Arrives     -> deliver(counted, to, datagram)
-    Lost        -> counted
-    Twice       -> deliver(deliver(counted, to, datagram), to, datagram)
-    Late(count) -> Network(held: counted.held.append([(count, to, datagram)]), ..counted)
+    Arrives -> deliver(counted, to, datagram)
+    Lost    -> counted
+    Twice   -> deliver(deliver(counted, to, datagram), to, datagram)
+    Late(count) -> {
+      due = index + Int64.from_int(Int.max(0, count))
+      held = n.held.update(due, |items| Some([(to, datagram), ..items.or([])]))
+      Network(held:, ..counted)
+    }
   }
-  (due, held) = passed.held.partition(|(count, _, _)| count <= 0)
-  due.fold(from: Network(held:, ..passed), f: |n, (_, to, datagram)| deliver(n, to, datagram))
+  passed.held.get(index) match {
+    None -> passed
+    Some(items) -> {
+      rest = Network(held: passed.held.remove(index), ..passed)
+      items.reverse().fold(rest, |n, (to, datagram)| deliver(n, to, datagram))
+    }
+  }
 }
 
 fn next_arrived(changes: use Queue[()], socket: Socket) -> Datagram
@@ -950,7 +965,7 @@ fn overlaps(a: Address, b: Address) -> Bool {
 fn free_port(n: Network, host: String) -> Int fails AddressInUse {
   loop choose(offset: 0) {
     if offset == 16_384 { fail AddressInUse(host:, port: 0) }
-    port = 49_152 + Int.bit_and(n.opened + offset, 16_383)
+    port = 49_152 + Int.bit_and(Int64.to_int(n.opened) + offset, 16_383)
     if n.places.values().any(|place| overlaps(place.socket.bound, Address(host:, port:))) {
       choose(offset + 1)
     } else {
@@ -974,7 +989,7 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     })
     if taken { fail AddressInUse(host:, port:) }
     granted = if options.receive_buffer == 0 { TEST_BUFFER } else { options.receive_buffer }
-    socket = Socket(owner: 0, slot: n.opened, serial: n.opened, bound:, granted:)
+    socket = Socket(owner: 0, slot: Int64.to_int(n.opened), serial: n.opened, bound:, granted:)
     network.set(Network(opened: n.opened + 1, ..n))
     put(Place(socket:, options:, ready: [], arrived: [], size: 0, lost: 0))
     resume(socket)
@@ -1011,6 +1026,11 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
       fail InvalidAddress(host: to.host, port: to.port)
     }
     to = Address(host: normalized(to.host), ..to)
+    if (socket.bound.host != "::"
+      && String.contains(socket.bound.host, ":")
+      && !String.contains(to.host, ":")) {
+      fail UdpFailure(message: "send failed: EADDRNOTAVAIL")
+    }
     if !place.options.broadcast && String.ends_with(to.host, ".255") && !is_group(to.host) {
       fail PermissionDenied(host: to.host, port: to.port)
     }

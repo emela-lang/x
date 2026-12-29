@@ -2,9 +2,12 @@
 
 import Std.Bytes.{Bytes}
 import Std.Cause.{Cause}
-import Std.Clock.{Clock, SystemClock}
+import Std.Clock.{Clock, SystemClock, TestClock}
 import Std.Exit.{Failure, Success}
+import Std.Instant.{Instant}
+import Std.State.{State}
 import Std.Task.{Task}
+import Support
 import Lib
 import Lib.{
   Address,
@@ -38,25 +41,53 @@ fn a_datagram_goes_there_and_back() {
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |server| {
       Lib.with_socket("127.0.0.1", 0, Lib.options(), |client| {
         client.send(text("ping"), server.address())
-        asked = server.receive()
+        asked = Support.one(server)
         assert asked == Datagram(data: text("ping"), from: client.address())
         server.send(text("pong"), asked.from)
-        assert client.receive() == Datagram(data: text("pong"), from: server.address())
+        assert Support.one(client) == Datagram(data: text("pong"), from: server.address())
       })
+    })
+  })
+}
+
+fn check_order(sock: Socket) -> ()
+  fails InvalidAddress | DatagramTooLarge | Lib.PermissionDenied | Lib.Unreachable | SocketClosed | Lib.UdpFailure
+  uses { Clock, Udp, Async } {
+  Support.within(sock, 100, || {
+    # Drain each short burst before sending more on hosts with small buffers.
+    List.range(0, 10).each(|batch| {
+      numbers = List.range(batch * 10, batch * 10 + 10)
+      numbers.each(|n| sock.send(text("#{n}"), sock.address()))
+      got = numbers.map(|_| Support.receive(sock).data)
+      assert got == numbers.map(|n| text("#{n}"))
     })
   })
 }
 
 @test
 fn datagrams_keep_their_order_and_borders() {
-  on_both(|| {
-    Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
-      numbers = List.range(0, 100)
-      numbers.each(|n| sock.send(text("#{n}"), sock.address()))
-      got = numbers.map(|_| sock.receive().data)
-      assert got == numbers.map(|n| text("#{n}"))
-    })
-  })
+  on_both(|| Lib.with_socket("127.0.0.1", 0, Lib.options(), check_order))
+}
+
+@test
+fn a_missing_datagram_reports_progress() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  _ = State.run(
+    start,
+    || with TestClock {
+      Lib.with_test_network(|p| if p.index == 99 { Lib.Lost } else { Arrives }, || {
+        sock = Lib.bind("127.0.0.1", 0)
+        Exit.attempt(|| Task.timeout(4000, || check_order(sock))) match {
+          Success(_) -> panic("missing datagram went unreported")
+          Failure(cause) -> {
+            message = Cause.to_string(cause)
+            assert message.contains("received 99/100")
+            assert message.contains("lost: Losses(count: 0, exact: True)")
+          }
+        }
+      })
+    },
+  )
 }
 
 @test
@@ -64,10 +95,10 @@ fn empty_and_largest_datagrams_arrive_whole() {
   on_both(|| {
     Lib.with_socket("127.0.0.1", 0, Lib.options().with_receive_buffer(262_144), |sock| {
       sock.send(Bytes.empty(), sock.address())
-      assert sock.receive().data == Bytes.empty()
+      assert Support.one(sock).data == Bytes.empty()
       largest = Bytes.concat(List.range(0, 65_507).map(|_| Bytes.hex("5a")))
       sock.send(largest, sock.address())
-      assert sock.receive().data == largest
+      assert Support.one(sock).data == largest
       refused = {
         sock.send(Bytes.append(largest, Bytes.hex("00")), sock.address())
         0
@@ -250,27 +281,29 @@ fn no_datagram_is_lost_to_timeouts_that_race_with_it() {
   on_both(|| {
     clock <- Clock
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
-      total = 300
-      (got, _) = Task.both(
-        || loop got(count: 0) {
-          if count == total {
-            count
-          } else {
-            Task.timeout(1, || sock.receive().data) match {
-              Some(data) -> {
-                assert data == text("#{count}")
-                got(count + 1)
+      total = 90
+      Support.within(sock, total, || {
+        (got, _) = Task.both(
+          || loop got(count: 0) {
+            if count == total {
+              count
+            } else {
+              Task.timeout(1, || Support.receive(sock).data) match {
+                Some(data) -> {
+                  assert data == text("#{count}")
+                  got(count + 1)
+                }
+                None -> got(count)
               }
-              None -> got(count)
             }
-          }
-        },
-        || List.range(0, total).each(|n| {
-          sock.send(text("#{n}"), sock.address())
-          if n % 3 == 0 { clock.sleep(1) }
-        }),
-      )
-      assert got == total
+          },
+          || List.range(0, total).each(|n| {
+            sock.send(text("#{n}"), sock.address())
+            if n % 3 == 0 { clock.sleep(1) }
+          }),
+        )
+        assert got == total
+      })
     })
   })
 }

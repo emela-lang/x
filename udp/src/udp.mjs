@@ -11,10 +11,11 @@
 //
 // The numbers that say how a function ended are explained by `raise_open` and `raise_send`.
 
-const dgram = globalThis.process?.getBuiltinModule?.("node:dgram");
-const dns = globalThis.process?.getBuiltinModule?.("node:dns");
-const net = globalThis.process?.getBuiltinModule?.("node:net");
-const os = globalThis.process?.getBuiltinModule?.("node:os");
+const onNode = globalThis.process?.versions?.node !== undefined;
+const dgram = globalThis.process?.getBuiltinModule?.("node:dgram") ?? (onNode ? await import("node:dgram") : undefined);
+const dns = globalThis.process?.getBuiltinModule?.("node:dns") ?? (onNode ? await import("node:dns") : undefined);
+const net = globalThis.process?.getBuiltinModule?.("node:net") ?? (onNode ? await import("node:net") : undefined);
+const os = globalThis.process?.getBuiltinModule?.("node:os") ?? (onNode ? await import("node:os") : undefined);
 const linux = globalThis.process?.platform === "linux";
 
 const OK = 0;
@@ -45,8 +46,8 @@ const OVERHEAD = 256;
 /** The largest datagram and some room: a send buffer below it refuses large datagrams (macOS). */
 const SEND_BUFFER = 128 * 1024;
 
-let registries = 0;
-let serials = 0;
+let registries = 0n;
+let serials = 0n;
 
 export const openRegistry = () => ({
   id: ++registries,
@@ -83,6 +84,13 @@ const lookup = (host, options, done) => {
   callback(null, host, host.includes(":") ? 6 : 4);
 };
 
+/** A zone is checked separately: an interface name may contain underscores. */
+function familyOf(host) {
+  const at = host.indexOf("%");
+  if (at === -1) return net.isIP(host);
+  return net.isIPv6(host.slice(0, at)) ? 6 : 0;
+}
+
 /** What `named` gives for the number of an interface that does not exist. */
 const NO_SUCH_INDEX = Symbol();
 
@@ -113,12 +121,13 @@ const find = (registry, slot, serial) => {
 // ---- Opening ----
 
 export function startBind(registry, host, port, receiveBuffer, shared, broadcast, from, hops, loopback) {
+  const family = familyOf(host);
   const slot = registry.free.pop() ?? registry.slots.length;
   const s = {
     slot,
     serial: ++serials,
     socket: undefined,
-    six: net.isIPv6(host),
+    six: family === 6,
     claimed: false,
     closed: false,
     settled: false,
@@ -135,9 +144,9 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
   registry.slots[slot] = s;
   const at = named(host);
   const through = named(from);
-  if (!net.isIP(host) || typeof at !== "string" || typeof through !== "string") {
+  if (!family || typeof at !== "string" || typeof through !== "string") {
     s.settled = true;
-    s.result = net.isIP(host) && (at === NO_SUCH_INDEX || through === NO_SUCH_INDEX) ? UNAVAILABLE : INVALID;
+    s.result = family && (at === NO_SUCH_INDEX || through === NO_SUCH_INDEX) ? UNAVAILABLE : INVALID;
     return slot;
   }
   s.socket = dgram.createSocket({ type: s.six ? "udp6" : "udp4", reuseAddr: shared, lookup });
@@ -349,7 +358,7 @@ export const sendNow = () => WAIT;
 export function sendLater(registry, slot, serial, data, host, port) {
   const s = find(registry, slot, serial);
   if (s === undefined) return CLOSED;
-  const family = net.isIP(host);
+  const family = familyOf(host);
   const at = named(host);
   if (family === 0 || (family === 6 && (!s.six || at === undefined))) return INVALID;
   if (at === NO_SUCH_INDEX) return UNREACHABLE;
@@ -366,8 +375,12 @@ export function sendLater(registry, slot, serial, data, host, port) {
 export function resolve(registry, slot, serial, host) {
   const s = find(registry, slot, serial);
   if (s === undefined) return "closed|";
-  const family = net.isIP(host);
-  if (family === 4 || (family === 6 && s.six && named(host) !== undefined)) return `found|${host}`;
+  const family = familyOf(host);
+  if (family === 4) return `found|${host}`;
+  if (family === 6 && s.six) {
+    const at = named(host);
+    if (at !== undefined) return `found|${at === NO_SUCH_INDEX ? host : at}`;
+  }
   if (host.includes(":") || host.includes("%")) return "missing|";
   return new Promise((done) => {
     dns.lookup(host, { family: s.six ? 0 : 4 }, (e, address) => {

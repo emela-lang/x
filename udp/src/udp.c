@@ -61,10 +61,10 @@ struct udp_waiter {
 struct udp_socket {
   int fd;
   int32_t slot;
-  int32_t serial;
+  int64_t serial;
   bool six;
   bool claimed;
-  bool saturated;
+  int32_t dropped;
   int result;
   int32_t granted;
   udp_waiter *waiting;
@@ -80,7 +80,7 @@ struct udp_socket {
 };
 
 typedef struct udp_registry {
-  int32_t id;
+  int64_t id;
   udp_socket **slots;
   int32_t count;
   uint8_t *scratch;
@@ -89,8 +89,8 @@ typedef struct udp_registry {
   int32_t port;
 } udp_registry;
 
-static uint32_t emela_x_udp_registries = 0;
-static uint32_t emela_x_udp_serials = 0;
+static uint64_t emela_x_udp_registries = 0;
+static uint64_t emela_x_udp_serials = 0;
 
 static void *emela_x_udp_alloc(size_t size) {
   void *p = calloc(1, size);
@@ -252,9 +252,9 @@ void *emela_x_udp_open_registry(void) {
   return r;
 }
 
-int32_t emela_x_udp_registry_id(void *registry) { return ((udp_registry *)registry)->id; }
+int64_t emela_x_udp_registry_id(void *registry) { return ((udp_registry *)registry)->id; }
 
-static udp_socket *emela_x_udp_find(udp_registry *r, int32_t slot, int32_t serial) {
+static udp_socket *emela_x_udp_find(udp_registry *r, int32_t slot, int64_t serial) {
   if (slot < 0 || slot >= r->count || r->slots[slot] == NULL) return NULL;
   return r->slots[slot]->serial == serial ? r->slots[slot] : NULL;
 }
@@ -399,7 +399,8 @@ static int emela_x_udp_open(udp_socket *s, const char *host, int32_t port,
       if (!emela_x_udp_parse(from, 0, true, &through, &ignored)) return INVALID;
       unsigned index = ((struct sockaddr_in6 *)&through)->sin6_scope_id;
       if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index, sizeof index) != 0) {
-        return emela_x_udp_code(errno);
+        int e = errno;
+        return emela_x_udp_no_interface(&through, e) ? UNAVAILABLE : emela_x_udp_code(e);
       }
     }
   } else {
@@ -488,7 +489,7 @@ int32_t emela_x_udp_receive_buffer(void *registry, int32_t slot) {
   return ((udp_registry *)registry)->slots[slot]->granted;
 }
 
-int32_t emela_x_udp_claim(void *registry, int32_t slot) {
+int64_t emela_x_udp_claim(void *registry, int32_t slot) {
   udp_socket *s = ((udp_registry *)registry)->slots[slot];
   s->claimed = true;
   return s->serial;
@@ -522,7 +523,7 @@ static void emela_x_udp_wait(udp_socket *s, em_task *task) {
 
 /* ---- Receiving ---- */
 
-int32_t emela_x_udp_take(void *registry, int32_t slot, int32_t serial) {
+int32_t emela_x_udp_take(void *registry, int32_t slot, int64_t serial) {
   udp_registry *r = registry;
   udp_socket *s = emela_x_udp_find(r, slot, serial);
   if (s == NULL) return CLOSED;
@@ -567,7 +568,7 @@ char *emela_x_udp_taken_host(void *registry) { return strdup(((udp_registry *)re
 
 int32_t emela_x_udp_taken_port(void *registry) { return ((udp_registry *)registry)->port; }
 
-void emela_x_udp_wait_datagram(void *registry, int32_t slot, int32_t serial, em_task *task) {
+void emela_x_udp_wait_datagram(void *registry, int32_t slot, int64_t serial, em_task *task) {
   udp_socket *s = emela_x_udp_find(registry, slot, serial);
   if (s == NULL) {
     em_complete_unit(task);
@@ -578,9 +579,8 @@ void emela_x_udp_wait_datagram(void *registry, int32_t slot, int32_t serial, em_
 
 /* ---- Sending ---- */
 
-int32_t emela_x_udp_send_now(void *registry, int32_t slot, int32_t serial, const uint8_t *data,
-                             size_t size, const char *host, int32_t port) {
-  udp_registry *r = registry;
+static int emela_x_udp_try_send(udp_registry *r, int32_t slot, int64_t serial, const uint8_t *data,
+                                size_t size, const char *host, int32_t port) {
   udp_socket *s = emela_x_udp_find(r, slot, serial);
   if (s == NULL) return CLOSED;
   if (port != s->to_port || strcmp(host, s->to_host) != 0) {
@@ -599,28 +599,35 @@ int32_t emela_x_udp_send_now(void *registry, int32_t slot, int32_t serial, const
       return OK;
     }
     if (errno == EINTR) continue;
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) return WAIT;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return WAIT;
     int e = errno;
     return emela_x_udp_no_interface(&s->to, e) ? UNREACHABLE : emela_x_udp_code(e);
   }
+}
+
+int32_t emela_x_udp_send_now(void *registry, int32_t slot, int64_t serial, const uint8_t *data,
+                             size_t size, const char *host, int32_t port) {
+  int code = emela_x_udp_try_send(registry, slot, serial, data, size, host, port);
+  return code == FAILED + ENOBUFS ? WAIT : code;
 }
 
 /* A datagram that did not fit into the system's buffer yet. */
 typedef struct udp_sending {
   udp_registry *registry;
   int32_t slot;
-  int32_t serial;
+  int64_t serial;
   const uint8_t *data;
   size_t size;
   const char *host;
   int32_t port;
+  int no_buffers;
 } udp_sending;
 
 static void emela_x_udp_send_again(em_task *task, void *context) {
   udp_sending *w = context;
-  int code = emela_x_udp_send_now(w->registry, w->slot, w->serial, w->data, w->size, w->host,
+  int code = emela_x_udp_try_send(w->registry, w->slot, w->serial, w->data, w->size, w->host,
                                   w->port);
-  if (code == WAIT) {
+  if (code == WAIT || (code == FAILED + ENOBUFS && ++w->no_buffers < 1000)) {
     /* A full queue of the network interface (ENOBUFS) is not seen by waiting for the descriptor:
      * it is writable all the time. */
     em_after(1, task, emela_x_udp_send_again, w);
@@ -635,10 +642,10 @@ static void emela_x_udp_send_dropped(em_task *task, void *context) {
   em_complete_int(task, OK);
 }
 
-void emela_x_udp_send_later(void *registry, int32_t slot, int32_t serial, const uint8_t *data,
+void emela_x_udp_send_later(void *registry, int32_t slot, int64_t serial, const uint8_t *data,
                             size_t size, const char *host, int32_t port, em_task *task) {
   udp_sending *w = emela_x_udp_alloc(sizeof *w);
-  *w = (udp_sending){registry, slot, serial, data, size, host, port};
+  *w = (udp_sending){registry, slot, serial, data, size, host, port, 0};
   em_after(1, task, emela_x_udp_send_again, w);
   em_on_cancel(task, emela_x_udp_send_dropped, w);
 }
@@ -720,7 +727,7 @@ static void emela_x_udp_lookup_dropped(em_task *task, void *context) {
   em_complete_string(task, emela_x_udp_text("closed", ""));
 }
 
-void emela_x_udp_resolve(void *registry, int32_t slot, int32_t serial, const char *host,
+void emela_x_udp_resolve(void *registry, int32_t slot, int64_t serial, const char *host,
                          em_task *task) {
   udp_socket *s = emela_x_udp_find(registry, slot, serial);
   struct sockaddr_storage at;
@@ -730,6 +737,12 @@ void emela_x_udp_resolve(void *registry, int32_t slot, int32_t serial, const cha
     return;
   }
   if (emela_x_udp_parse(host, 0, s->six, &at, &size)) {
+    char named[HOST_SIZE];
+    const char *zone = strchr(host, '%');
+    if (zone != NULL && strspn(zone + 1, "0123456789") == strlen(zone + 1)) {
+      emela_x_udp_format(&at, named);
+      host = named;
+    }
     em_complete_string(task, emela_x_udp_text("found", host));
     return;
   }
@@ -775,7 +788,7 @@ void emela_x_udp_resolve(void *registry, int32_t slot, int32_t serial, const cha
 
 /* ---- Losses ---- */
 
-int32_t emela_x_udp_lost(void *registry, int32_t slot, int32_t serial) {
+int32_t emela_x_udp_lost(void *registry, int32_t slot, int64_t serial) {
   udp_socket *s = emela_x_udp_find(registry, slot, serial);
   if (s == NULL) return -1;
 #if defined(__linux__) && defined(SO_MEMINFO)
@@ -783,8 +796,10 @@ int32_t emela_x_udp_lost(void *registry, int32_t slot, int32_t serial) {
   uint32_t numbers[9] = {0};
   socklen_t size = sizeof numbers;
   if (getsockopt(s->fd, SOL_SOCKET, SO_MEMINFO, numbers, &size) == 0 && size >= sizeof numbers) {
-    if (numbers[8] >= INT32_MAX) s->saturated = true;
-    return s->saturated ? INT32_MAX : (int32_t)numbers[8];
+    /* A smaller count means the kernel counter wrapped between reads. */
+    uint32_t count = numbers[8];
+    s->dropped = count >= INT32_MAX || count < (uint32_t)s->dropped ? INT32_MAX : (int32_t)count;
+    return s->dropped;
   }
 #endif
   return -2;
@@ -800,7 +815,7 @@ bool emela_x_udp_counts_losses(void) {
 
 /* ---- Closing ---- */
 
-void emela_x_udp_close(void *registry, int32_t slot, int32_t serial) {
+void emela_x_udp_close(void *registry, int32_t slot, int64_t serial) {
   udp_registry *r = registry;
   udp_socket *s = emela_x_udp_find(r, slot, serial);
   if (s != NULL) emela_x_udp_shut(r, s);

@@ -1,0 +1,34 @@
+# One deadline for a whole exchange, including any retries and concurrent receivers.
+
+import Std.Clock.{Clock}
+import Std.State.{State}
+import Std.Task.{Task}
+import Lib
+import Lib.{Datagram, Socket, Udp}
+
+pub fn within[E, R](sock: Socket, total: Int, body: fn() -> () fails E uses { State[Int], R }) -> ()
+  fails Lib.SocketClosed | E
+  uses { Clock, Async, Udp, R } {
+  (done, received) = State.run(0, || Task.timeout(2000, body))
+  if done == None {
+    panic("received #{received}/#{total}, lost: #{sock.lost()}")
+  }
+}
+
+pub fn receive(sock: Socket) -> Datagram
+  fails Lib.SocketClosed | Lib.UdpFailure
+  uses { State[Int], Udp } {
+  count <- State[Int]
+  packet = sock.receive()
+  count.update(|n| n + 1)
+  packet
+}
+
+pub fn one(sock: Socket) -> Datagram
+  fails Lib.SocketClosed | Lib.UdpFailure
+  uses { Clock, Async, Udp } {
+  Task.timeout(1000, || sock.receive()) match {
+    Some(packet) -> packet
+    None         -> panic("received 0/1, lost: #{sock.lost()}")
+  }
+}

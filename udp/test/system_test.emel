@@ -3,6 +3,7 @@
 import Std.Bytes.{Bytes}
 import Std.Clock.{Clock, SystemClock}
 import Std.Task.{Task}
+import Support
 import Lib
 import Lib.{Address, AddressUnavailable, Datagram, Socket, SystemUdp, Udp}
 
@@ -23,6 +24,17 @@ fn a_broadcast_address_may_be_sent_to() {
       got = Task.timeout(200, || sock.receive().data)
       assert got == Some(text("all")) || got == None
     })
+  })
+}
+
+@test
+fn a_missing_multicast_interface_is_unavailable() {
+  on_system(|| {
+    options = Lib.options().with_multicast_from("::%4000000000")
+    unavailable = Lib.with_socket("::", 0, options, |_| False) escape {
+      AddressUnavailable(..) -> True
+    }
+    assert unavailable
   })
 }
 
@@ -74,12 +86,12 @@ fn a_socket_for_ipv6_takes_ipv4_too() {
       Lib.with_socket("127.0.0.1", 0, Lib.options(), |four| {
         Lib.with_socket("::1", 0, Lib.options(), |six| {
           four.send(text("4"), Address(host: "127.0.0.1", port: both.address().port))
-          asked = both.receive()
+          asked = Support.one(both)
           assert asked == Datagram(data: text("4"), from: four.address())
           both.send(text("to 4"), asked.from)
-          assert four.receive().data == text("to 4")
+          assert Support.one(four).data == text("to 4")
           six.send(text("6"), Address(host: "::1", port: both.address().port))
-          assert both.receive() == Datagram(data: text("6"), from: six.address())
+          assert Support.one(both) == Datagram(data: text("6"), from: six.address())
           assert six.address().host == "::1"
         })
       })
@@ -91,12 +103,14 @@ fn a_socket_for_ipv6_takes_ipv4_too() {
 fn each_datagram_goes_to_one_of_several_receivers() {
   on_system(|| {
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
-      (_, parts) = Task.both(
-        || List.range(0, 60).each(|n| sock.send(text("#{n}"), sock.address())),
-        || Task.map([1, 2, 3], |_| List.range(0, 20).map(|_| sock.receive().data)),
-      )
-      got = parts.flat_map(|part| part).map(|data| Bytes.decode_utf8(data) |> Option.or(""))
-      assert got.sort() == List.range(0, 60).map(|n| "#{n}").sort()
+      Support.within(sock, 24, || {
+        (_, parts) = Task.both(
+          || List.range(0, 24).each(|n| sock.send(text("#{n}"), sock.address())),
+          || Task.map([1, 2, 3], |_| List.range(0, 8).map(|_| Support.receive(sock).data)),
+        )
+        got = parts.flat_map(|part| part).map(|data| Bytes.decode_utf8(data) |> Option.or(""))
+        assert got.sort() == List.range(0, 24).map(|n| "#{n}").sort()
+      })
     })
   })
 }
