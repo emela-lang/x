@@ -530,13 +530,14 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
     check_owner(socket, self.id)
     validate_name(host, port)
     name = local_name(socket, host)
-    host_resolve(self.registry, socket.slot, socket.serial, name) |> String.split("|") match {
-      ["found", numeric] -> resume(Address(host: normalized(numeric), port:))
-      ["missing", _]     -> fail HostNotFound(host:)
-      ["closed", _]      -> fail SocketClosed
-      parts -> {
-        fail UdpFailure(message: "resolve failed: #{String.join(parts.drop(1), "|")}")
-      }
+    answer = host_resolve(self.registry, socket.slot, socket.serial, name) |> String.split("|")
+    # The name of an interface may contain a `|`.
+    rest = String.join(answer.drop(1), "|")
+    answer.head() match {
+      Some("found")   -> resume(Address(host: normalized(rest), port:))
+      Some("missing") -> fail HostNotFound(host:)
+      Some("closed")  -> fail SocketClosed
+      _               -> fail UdpFailure(message: "resolve failed: #{rest}")
     }
   }
 
@@ -593,6 +594,9 @@ pub enum Fate {
 ## oldest first in `ready`), and how much was dropped.
 type Place(
   socket: Socket,
+  # Whether it is an IPv6 socket. One bound to `::ffff:127.0.0.1` is, although its address is
+  # written as IPv4.
+  six: Bool,
   options: Options,
   ready: List[Datagram],
   arrived: List[Datagram],
@@ -604,7 +608,7 @@ type Network(
   places: Map[Int64, Place],
   # Newest first at each delivery index.
   held: Map[Int64, List[(Address, Datagram)]],
-  sent: Int,
+  sent: Int64,
   opened: Int64,
   waiting: Int,
   # Changes with everything that a fiber may wait for.
@@ -675,6 +679,16 @@ fn version() -> Int uses { State[Network] } {
   network.get().version
 }
 
+## Lets an interruption of this fiber take effect now.
+fn checkpoint() -> () uses { Async } {
+  with passed = Queue(capacity: 1) {
+    _ = passed.try_offer(())
+    passed.take() escape {
+      QueueClosed -> ()
+    }
+  }
+}
+
 ## Waits until the network is no longer at the version `seen`, which the caller read together with
 ## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
 ## all of them look again.
@@ -687,6 +701,9 @@ fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Network], A
       }
     }
   }
+  # A wait that was answered returns even if its fiber was interrupted since. Such a fiber must not
+  # go on to take a datagram, which would be lost with it.
+  checkpoint()
 }
 
 fn changed(changes: use Queue[()]) -> () uses { State[Network] } {
@@ -722,6 +739,11 @@ fn put(place: Place) -> () uses { State[Network] } {
 }
 
 fn is_wildcard(host: String) -> Bool { host == "0.0.0.0" || host == "::" }
+
+## Whether a test network delivers to `host` as a broadcast address. A zone may end in `.255` too.
+fn is_broadcast(host: String) -> Bool {
+  String.ends_with(host, ".255") && !String.contains(host, ":") && !is_group(host)
+}
 
 fn is_ipv4(host: String) -> Bool {
   parts = String.split(host, ".")
@@ -781,22 +803,17 @@ fn ipv6_words(host: String) -> List[Int] {
   if words.length() == 8 && words.all(|n| n >= 0) { words } else { [] }
 }
 
+# The number of an interface, or its name: up to 15 bytes, which the systems restrict little.
 fn zone_name(zone: String) -> Bool {
-  chars = zone.code_points()
-  if chars.is_empty() || chars.length() > 15 {
+  bytes = Bytes.encode_utf8(zone).to_list()
+  size = bytes.length()
+  if size == 0 || size > 15 {
     False
-  } else if chars.all(|c| c >= 48 && c <= 57) {
-    !zone.starts_with("0")
-      && (chars.length() < 10 || (chars.length() == 10 && zone <= "4294967295"))
+  } else if bytes.all(|b| b >= 48 && b <= 57) {
+    !zone.starts_with("0") && (size < 10 || (size == 10 && zone <= "4294967295"))
   } else {
-    chars.all(
-      |c| (c >= 48 && c <= 57)
-        || (c >= 65 && c <= 90)
-        || (c >= 97 && c <= 122)
-        || c == 45
-        || c == 46
-        || c == 95,
-    )
+    # No white space or control character, `/` or `:`.
+    bytes.all(|b| b > 32 && b != 127 && b != 47 && b != 58)
   }
 }
 
@@ -878,7 +895,7 @@ fn is_for(place: Place, to: Address, exact: Bool) -> Bool {
   } else if is_group(to.host) {
     address = to.host.split("%").head().or("")
     place.options.groups.any(|(group, _)| normalized(group.split("%").head().or("")) == address)
-  } else if String.ends_with(to.host, ".255") {
+  } else if is_broadcast(to.host) {
     is_wildcard(bound.host) || bound.host == to.host
   } else {
     bound.host == to.host || (!exact && is_wildcard(bound.host))
@@ -889,7 +906,7 @@ fn deliver(n: Network, to: Address, datagram: Datagram) -> Network {
   exact = n.places.values().any(|place| place.socket.bound == to)
   size = Int.max(1, Bytes.size(datagram.data))
   matches = n.places.values().filter(|place| is_for(place, to, exact))
-  recipients = if is_group(to.host) || String.ends_with(to.host, ".255") {
+  recipients = if is_group(to.host) || is_broadcast(to.host) {
     matches
   } else {
     matches.take(1)
@@ -907,7 +924,7 @@ fn deliver(n: Network, to: Address, datagram: Datagram) -> Network {
 ## The network after one more datagram was sent: it is delivered as `fate` says, and then the ones
 ## held back that have waited long enough.
 fn pass(n: Network, to: Address, datagram: Datagram, fate: Fate) -> Network {
-  index = Int64.from_int(n.sent)
+  index = n.sent
   counted = Network(sent: n.sent + 1, ..n)
   passed = fate match {
     Arrives -> deliver(counted, to, datagram)
@@ -982,6 +999,7 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     n = network.get()
     host = if host == "localhost" { "127.0.0.1" } else { host }
     validate_bind(host, port, options)
+    six = String.contains(host, ":")
     host = normalized(host)
     bound = Address(host:, port: if port == 0 { free_port(n, host) } else { port })
     taken = n.places.values().any(|place| {
@@ -991,16 +1009,16 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     granted = if options.receive_buffer == 0 { TEST_BUFFER } else { options.receive_buffer }
     socket = Socket(owner: 0, slot: Int64.to_int(n.opened), serial: n.opened, bound:, granted:)
     network.set(Network(opened: n.opened + 1, ..n))
-    put(Place(socket:, options:, ready: [], arrived: [], size: 0, lost: 0))
+    put(Place(socket:, six:, options:, ready: [], arrived: [], size: 0, lost: 0))
     resume(socket)
   }
 
   suspend fn resolve(socket, host, port, resume) {
     check_owner(socket, 0)
     validate_name(host, port)
-    if !is_open(socket) { fail SocketClosed }
+    place = place_of(socket) |> Option.or_fail(SocketClosed)
     name = local_name(socket, host)
-    if is_numeric(name) && (String.contains(socket.bound.host, ":") || is_ipv4(name)) {
+    if is_numeric(name) && (place.six || is_ipv4(name)) {
       resume(Address(host: normalized(name), port:))
     } else {
       fail HostNotFound(host:)
@@ -1019,19 +1037,19 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
       None        -> fail SocketClosed
       Some(place) -> place
     }
-    if (
-      !is_numeric(to.host)
-        || (String.contains(to.host, ":") && !String.contains(socket.bound.host, ":"))
-    ) {
+    if !is_numeric(to.host) || (String.contains(to.host, ":") && !place.six) {
       fail InvalidAddress(host: to.host, port: to.port)
     }
     to = Address(host: normalized(to.host), ..to)
-    if (socket.bound.host != "::"
-      && String.contains(socket.bound.host, ":")
-      && !String.contains(to.host, ":")) {
-      fail UdpFailure(message: "send failed: EADDRNOTAVAIL")
+    # An IPv6 socket bound to one address reaches only the family of that address.
+    if place.six && socket.bound.host != "::" {
+      (String.contains(socket.bound.host, ":"), String.contains(to.host, ":")) match {
+        (True, False) -> fail UdpFailure(message: "send failed: EADDRNOTAVAIL")
+        (False, True) -> fail Unreachable(host: to.host, port: to.port)
+        _             -> ()
+      }
     }
-    if !place.options.broadcast && String.ends_with(to.host, ".255") && !is_group(to.host) {
+    if !place.options.broadcast && is_broadcast(to.host) {
       fail PermissionDenied(host: to.host, port: to.port)
     }
     from = if is_wildcard(socket.bound.host) {
@@ -1041,7 +1059,7 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
       socket.bound
     }
     fate = self.fate
-    chosen = fate(Passing(index: network.get().sent, from:, to:, data:))
+    chosen = fate(Passing(index: Int64.to_int(network.get().sent), from:, to:, data:))
     delivery = if is_group(to.host) && !place.options.multicast_loopback { Lost } else { chosen }
     network.update(|n| pass(n, to, Datagram(data:, from:), delivery))
     changed(self.changes)

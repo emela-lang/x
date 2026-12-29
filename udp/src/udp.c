@@ -149,6 +149,10 @@ static int emela_x_udp_code(int e) {
 
 /* ---- Addresses ---- */
 
+static bool emela_x_udp_is_number(const char *zone) {
+  return zone[strspn(zone, "0123456789")] == '\0';
+}
+
 /* Reads the numeric address `host` for a socket that is IPv6 when `six`. False if it is none. */
 static bool emela_x_udp_parse(const char *host, int32_t port, bool six, struct sockaddr_storage *to,
                       socklen_t *size) {
@@ -184,9 +188,9 @@ static bool emela_x_udp_parse(const char *host, int32_t port, bool six, struct s
   if (zone != NULL) {
     a->sin6_scope_id = if_nametoindex(zone + 1);
     if (a->sin6_scope_id == 0) {
-      char *end;
-      unsigned long index = strtoul(zone + 1, &end, 10);
-      if (zone[1] == '\0' || *end != '\0' || index == 0 || index > UINT32_MAX) return false;
+      /* strtoul would also take a sign, which can only be part of a name. */
+      unsigned long index = emela_x_udp_is_number(zone + 1) ? strtoul(zone + 1, NULL, 10) : 0;
+      if (index == 0 || index > UINT32_MAX) return false;
       a->sin6_scope_id = (uint32_t)index;
     }
   }
@@ -739,7 +743,7 @@ void emela_x_udp_resolve(void *registry, int32_t slot, int64_t serial, const cha
   if (emela_x_udp_parse(host, 0, s->six, &at, &size)) {
     char named[HOST_SIZE];
     const char *zone = strchr(host, '%');
-    if (zone != NULL && strspn(zone + 1, "0123456789") == strlen(zone + 1)) {
+    if (zone != NULL && emela_x_udp_is_number(zone + 1)) {
       emela_x_udp_format(&at, named);
       host = named;
     }

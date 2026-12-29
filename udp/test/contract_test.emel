@@ -290,7 +290,9 @@ fn no_datagram_is_lost_to_timeouts_that_race_with_it() {
             } else {
               Task.timeout(1, || Support.receive(sock).data) match {
                 Some(data) -> {
-                  assert data == text("#{count}")
+                  if data != text("#{count}") {
+                    panic("received #{data} after #{count}/#{total}, lost: #{sock.lost()}")
+                  }
                   got(count + 1)
                 }
                 None -> got(count)
@@ -426,7 +428,7 @@ fn numeric_ipv6_and_localhost_use_the_socket_family() {
 @test
 fn an_invalid_zone_or_unicast_group_is_rejected() {
   on_both(|| {
-    ["::1%", "::1%0", "::1%a%b", "::1%+1", "::1%zone|bad"].each(|host| {
+    ["::1%", "::1%0", "::1%a%b", "::1%a b", "::1%a/b"].each(|host| {
       refused = Lib.with_socket(host, 0, Lib.options(), |_| False) escape {
         InvalidAddress(..) -> True
       }
@@ -438,6 +440,18 @@ fn an_invalid_zone_or_unicast_group_is_rejected() {
     }
     assert refused
   })
+}
+
+@test
+fn a_name_that_no_interface_has_is_rejected() {
+  with SystemUdp {
+    ["::1%+1", "::1%-1", "::1%zone|bad"].each(|host| {
+      refused = Lib.with_socket(host, 0, Lib.options(), |_| False) escape {
+        InvalidAddress(..) -> True
+      }
+      assert refused
+    })
+  }
 }
 
 @test

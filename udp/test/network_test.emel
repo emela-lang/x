@@ -4,6 +4,7 @@ import Std.Bytes.{Bytes}
 import Std.Clock.{Clock, SystemClock, TestClock}
 import Std.Exit.{Failure, Success}
 import Std.Instant.{Instant}
+import Std.Queue.{Queue, QueueClosed}
 import Std.State.{State}
 import Std.Task.{Task}
 import Lib
@@ -196,10 +197,119 @@ fn a_specific_ipv6_source_cannot_send_to_ipv4() {
     })
     ["::", "::ffff:127.0.0.1"].each(|host| {
       sender = Lib.bind(host, 0)
-      sender.send(text("ok"), four.address())
-      assert four.receive().from == Address(host: "127.0.0.1", port: sender.address().port)
+      ["127.0.0.1", "::ffff:127.0.0.1"].each(|to| {
+        sender.send(text(to), Address(host: to, port: four.address().port))
+        from = Address(host: "127.0.0.1", port: sender.address().port)
+        assert four.receive() == Datagram(data: text(to), from:)
+        assert sender.resolve(to, 9) == Address(host: "127.0.0.1", port: 9)
+      })
     })
   })
+}
+
+@test
+fn a_socket_bound_to_a_mapped_address_cannot_reach_ipv6() {
+  Lib.with_test_network(|_| Arrives, || {
+    mapped = Lib.bind("::ffff:127.0.0.1", 0)
+    assert mapped.resolve("::1", 9) == Address(host: "::1", port: 9)
+    refused = {
+      mapped.send(text("wrong"), Address(host: "::1", port: 9))
+      False
+    } escape {
+      Lib.Unreachable(host: "::1", port: 9) -> True
+    }
+    assert refused
+  })
+}
+
+@test
+fn a_zone_may_be_any_name_of_an_interface() {
+  Lib.with_test_network(|_| Arrives, || {
+    sock = Lib.bind("::", 0)
+    ["en0", "test_if", "lab+nic", "lab|nic", "eth0.255", "ⓔ0", "4"].each(|zone| {
+      to = Address(host: "fe80::1%#{zone}", port: 9)
+      assert sock.resolve(to.host, 9) == to
+      sock.send(text("ok"), to)
+    })
+    ["", "a b", "a/b", "a:b", "a%b", "01", "4294967296", "sixteen-letters0"].each(|zone| {
+      unknown = {
+        sock.resolve("fe80::1%#{zone}", 9)
+        False
+      } escape {
+        Lib.HostNotFound(..) -> True
+      }
+      assert unknown
+    })
+  })
+}
+
+@test
+fn a_zone_that_ends_like_a_broadcast_address_is_not_one() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  _ = State.run(
+    start,
+    || with TestClock {
+      Lib.with_test_network(|_| Arrives, || {
+        shared = Lib.options().with_shared_port()
+        Lib.with_socket("::", 9, shared, |one| {
+          Lib.with_socket("::", 9, shared, |other| {
+            one.send(text("ok"), Address(host: "fe80::1%eth0.255", port: 9))
+            received = [one, other].map(|sock| Task.timeout(5, || sock.receive().data))
+            assert received.filter(|data| data.is_some()) == [Some(text("ok"))]
+          })
+        })
+      })
+    },
+  )
+}
+
+# Makes `calls` calls that can wait. After about 1000 of them a task gives way to the others.
+fn pass_time(calls: Int) -> () uses { Async } {
+  with line = Queue(capacity: 1) {
+    loop pass(left: calls) {
+      if left > 0 {
+        _ = line.try_offer(())
+        _ = line.take()
+        pass(left - 1)
+      }
+    } escape {
+      QueueClosed -> ()
+    }
+  }
+}
+
+@test
+fn a_receive_interrupted_as_the_datagram_arrives_leaves_it() {
+  start = Instant.from_unix_milliseconds(Int64.from_int(0))
+  _ = State.run(
+    start,
+    || with TestClock {
+      Lib.with_test_network(|_| Arrives, || {
+        [0].append(List.range(960, 1010)).each(|calls| {
+          Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
+            with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
+              with tasks = Task.Group {
+                tasks.start(|| {
+                  pass_time(calls)
+                  _ = begun.try_offer(())
+                  # An interrupted task does not get past `offer`.
+                  taken.offer(sock.receive().data)
+                })
+                begun.take()
+                sock.send(text("ok"), sock.address())
+              }
+              data = if taken.size() == 1 {
+                Some(taken.take())
+              } else {
+                Task.timeout(5, || sock.receive().data)
+              }
+              assert (calls, data) == (calls, Some(text("ok")))
+            }
+          })
+        })
+      })
+    },
+  )
 }
 
 @test
