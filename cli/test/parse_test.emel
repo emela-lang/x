@@ -1,0 +1,408 @@
+# How words become a value.
+import Std.Array
+import Std.Array.{Array}
+import Std.Dynamic.{Decode}
+import Std.Set
+import Std.Set.{Set}
+import Std.Shape.{Shaped}
+import Lib
+import Lib.{Command, option, positional, subcommand}
+import Programs.{
+  answer,
+  packing,
+  PACK,
+  Pack,
+  TOOL,
+  Tool,
+  Build,
+  Test,
+  Remote,
+  Clean,
+  Add,
+  Remove,
+  REPORT,
+  Report,
+  Json,
+  JsonLines,
+  Text,
+}
+
+# ---- Options ----
+
+@test
+fn a_value_is_the_next_word_or_follows_an_equals_sign() {
+  archive = Pack(output: Some("x.tar"), ..packing(["a"]))
+  assert PACK.parse(["--output", "x.tar", "a"]) == archive
+  assert PACK.parse(["--output=x.tar", "a"]) == archive
+  assert PACK.parse(["-o", "x.tar", "a"]) == archive
+  assert PACK.parse(["-ox.tar", "a"]) == archive
+  assert PACK.parse(["-o=x.tar", "a"]) == archive
+}
+
+@test
+fn only_the_first_equals_sign_ends_the_name() {
+  assert PACK.parse(["--output=a=b=", "a"]) == Pack(output: Some("a=b="), ..packing(["a"]))
+  assert PACK.parse(["-oa=b", "a"]) == Pack(output: Some("a=b"), ..packing(["a"]))
+  assert PACK.parse(["-o==b", "a"]) == Pack(output: Some("=b"), ..packing(["a"]))
+}
+
+@test
+fn options_and_positionals_mix() {
+  expected = Pack(files: ["a", "b", "c"], output: Some("x"), level: 3, ..packing([]))
+  assert PACK.parse(["a", "-o", "x", "b", "--level", "3", "c"]) == expected
+  assert PACK.parse(["-o", "x", "--level", "3", "a", "b", "c"]) == expected
+}
+
+@test
+fn short_names_are_joined() {
+  dry = Pack(dry_run: True, ..packing(["a"]))
+  assert PACK.parse(["-n", "a"]) == dry
+  assert PACK.parse(["-nnn", "a"]) == dry
+  # The last one may take a value, in the same word or in the next.
+  assert PACK.parse(["-nl3", "a"]) == Pack(level: 3, ..dry)
+  assert PACK.parse(["-nl=3", "a"]) == Pack(level: 3, ..dry)
+  assert PACK.parse(["-nl", "3", "a"]) == Pack(level: 3, ..dry)
+  # What follows a short name that takes a value is the value.
+  assert PACK.parse(["-on", "a"]) == Pack(output: Some("n"), ..packing(["a"]))
+}
+
+@test
+fn a_flag_may_be_given_again() {
+  assert PACK.parse(["-n", "--dry-run", "-n", "a"]) == Pack(dry_run: True, ..packing(["a"]))
+}
+
+@test
+fn a_flag_that_is_on_by_default_has_a_no() {
+  assert PACK.parse(["a"]) == packing(["a"])
+  assert PACK.parse(["--no-color", "a"]) == Pack(color: False, ..packing(["a"]))
+  assert PACK.parse(["--color", "a"]) == packing(["a"])
+}
+
+@test
+fn a_list_takes_an_option_again_and_again() {
+  words = ["a", "--exclude", "*.o", "--exclude=*.a", "--exclude", "a,b"]
+  assert PACK.parse(words) == Pack(exclude: ["*.o", "*.a", "a,b"], ..packing(["a"]))
+}
+
+@test
+fn an_option_can_be_counted() {
+  assert TOOL.parse(["clean"]) == Tool(verbose: 0, config: None, action: Clean)
+  assert TOOL.parse(["-v", "clean"]) == Tool(verbose: 1, config: None, action: Clean)
+  assert TOOL.parse(["-vv", "--verbose", "clean"]) == Tool(verbose: 3, config: None, action: Clean)
+}
+
+@test
+fn an_empty_value_is_a_value() {
+  empty = Pack(output: Some(""), ..packing(["a"]))
+  assert PACK.parse(["--output=", "a"]) == empty
+  assert PACK.parse(["--output", "", "a"]) == empty
+  assert PACK.parse(["-o=", "a"]) == empty
+  assert PACK.parse(["-o", "", "a"]) == empty
+  assert PACK.parse([""]) == packing([""])
+}
+
+@test
+fn a_negative_number_is_a_value() {
+  assert PACK.parse(["--level", "-5", "a"]) == Pack(level: -5, ..packing(["a"]))
+  assert PACK.parse(["-l", "-5", "a"]) == Pack(level: -5, ..packing(["a"]))
+  assert PACK.parse(["-l-5", "a"]) == Pack(level: -5, ..packing(["a"]))
+  assert PACK.parse(["-5", "-.5"]) == packing(["-5", "-.5"])
+}
+
+@test
+fn a_dash_is_a_value() {
+  assert PACK.parse(["-"]) == packing(["-"])
+  assert PACK.parse(["-o", "-", "a"]) == Pack(output: Some("-"), ..packing(["a"]))
+}
+
+@test
+fn a_value_that_looks_like_an_option_follows_an_equals_sign() {
+  assert PACK.parse(["--output=--level", "a"]) == Pack(output: Some("--level"), ..packing(["a"]))
+  assert PACK.parse(["-o-x", "a"]) == Pack(output: Some("-x"), ..packing(["a"]))
+}
+
+@test
+fn two_dashes_end_the_options() {
+  assert PACK.parse(["-n", "--", "-n", "--level", "--", "-"])
+    == Pack(dry_run: True, ..packing(["-n", "--level", "--", "-"]))
+  assert TOOL.parse(["--", "test", "--config"])
+    == Tool(verbose: 0, config: None, action: Test(filter: Some("--config")))
+}
+
+type Defaults(
+  names: List[String],
+  none: List[String],
+  sizes: Option[List[Int]],
+  text: String,
+  ask: Option[Bool],
+)
+  derive Eq, Shaped, Decode
+
+const DEFAULTS: Command[Defaults] = Lib.command(
+  "defaults",
+  "",
+  [
+    option("names", "").separator(",").default("a, b"),
+    option("none", "").default(""),
+    option("text", "").default(" t "),
+  ],
+)
+
+@test
+fn a_default_is_read_like_a_word_and_for_a_list_like_several() {
+  unsaid = Defaults(names: ["a", "b"], none: [""], sizes: None, text: " t ", ask: None)
+  assert DEFAULTS.parse([]) == unsaid
+  # What is given takes its place.
+  assert DEFAULTS.parse(["--names", "c, d", "--none=", "--text", ""])
+    == Defaults(names: ["c", "d"], none: [""], text: "", ..unsaid)
+}
+
+type Collections(tag: Set[String], size: Array[Int]) derive Eq, Shaped, Decode
+
+const COLLECTIONS: Command[Collections] = Lib.command("collections", "", [])
+
+@test
+fn an_array_and_a_set_take_an_option_again_and_again() {
+  assert COLLECTIONS.parse(["--tag=b", "--tag=a", "--size=2", "--tag=b", "--size=1"])
+    == Collections(tag: Set.from_list(["a", "b"]), size: Array.from_list([2, 1]))
+  assert COLLECTIONS.parse([]) == Collections(tag: Set.empty(), size: Array.from_list([]))
+}
+
+@test
+fn an_option_type_tells_what_is_not_given() {
+  unsaid = DEFAULTS.parse([])
+  assert DEFAULTS.parse(["--sizes", "1", "--sizes=2"]) == Defaults(sizes: Some([1, 2]), ..unsaid)
+  assert DEFAULTS.parse(["--ask"]) == Defaults(ask: Some(True), ..unsaid)
+  assert DEFAULTS.parse(["--no-ask"]) == Defaults(ask: Some(False), ..unsaid)
+}
+
+@test
+fn a_long_command_line_is_read() {
+  words = List.range(0, 20000).flat_map(|i| ["#{i}", "--exclude", "-#{i}"])
+  pack = PACK.parse(words)
+  assert pack.files.length() == 20000
+  assert pack.files.last() == Some("19999")
+  assert pack.exclude.take(2) == ["-0", "-1"]
+}
+
+# ---- Names ----
+
+type Names(@key("type") kind: String, max_depth: Int, @key("HTTPProxy") proxy: Option[String])
+  derive Eq, Shaped, Decode
+
+const NAMES: Command[Names] = Lib.command(
+  "names",
+  "",
+  [option("type", "").short("t"), option("HTTPProxy", "")],
+)
+
+@test
+fn names_are_in_kebab_case_and_a_key_replaces_the_name() {
+  assert NAMES.parse(["--type", "f", "--max-depth", "3", "--http-proxy", "p"])
+    == Names(kind: "f", max_depth: 3, proxy: Some("p"))
+}
+
+# ---- Positionals ----
+
+type Copy(from: List[String], to: String, mode: Option[String], owner: Option[String])
+  derive Eq, Show, Shaped, Decode
+
+const COPY: Command[Copy] = Lib.command(
+  "copy",
+  "",
+  [positional("from", "").required(), positional("to", "")],
+)
+
+@test
+fn a_list_of_positionals_leaves_what_follows_it_its_word() {
+  assert COPY.parse(["a", "b", "c"]) == Copy(from: ["a", "b"], to: "c", mode: None, owner: None)
+  assert COPY.parse(["a", "b"]) == Copy(from: ["a"], to: "b", mode: None, owner: None)
+  assert answer(COPY, ["a"]) == "<TO>: is missing"
+  assert answer(COPY, []) == "<FROM>...: is missing; <TO>: is missing"
+}
+
+const OPTIONAL: Command[Copy] = Lib.command(
+  "optional",
+  "",
+  [positional("mode", ""), positional("to", ""), positional("owner", ""), positional("from", "")],
+)
+
+@test
+fn required_positionals_are_filled_before_optional_ones() {
+  words = ["1", "2", "3", "4", "5"]
+  assert OPTIONAL.parse(words.take(1)) == Copy(from: [], to: "1", mode: None, owner: None)
+  assert OPTIONAL.parse(words.take(2)) == Copy(from: [], to: "2", mode: Some("1"), owner: None)
+  assert OPTIONAL.parse(words.take(3)) == Copy(from: [], to: "2", mode: Some("1"), owner: Some("3"))
+  assert OPTIONAL.parse(words) == Copy(from: ["4", "5"], to: "2", mode: Some("1"), owner: Some("3"))
+}
+
+type Serve(directory: String, port: Int) derive Eq, Shaped, Decode
+
+const SERVE: Command[Serve] = Lib.command(
+  "serve",
+  "",
+  [positional("directory", "").default("."), positional("port", "").default("8000")],
+)
+
+@test
+fn a_positional_with_a_default_can_be_left_out() {
+  assert SERVE.parse([]) == Serve(directory: ".", port: 8000)
+  assert SERVE.parse(["www"]) == Serve(directory: "www", port: 8000)
+  assert SERVE.parse(["www", "80"]) == Serve(directory: "www", port: 80)
+  assert SERVE.help([]).split("\n").head() == Some("Usage: serve [DIRECTORY] [PORT]")
+}
+
+type Resize(width: Int, format: Kind, keep: Bool, quality: Option[Float])
+  derive Eq, Show, Shaped, Decode
+
+enum Kind { Png, Jpeg } derive Eq, Show, Shaped, Decode
+
+const RESIZE: Command[Resize] = Lib.command(
+  "resize",
+  "",
+  [
+    positional("width", ""),
+    positional("format", ""),
+    positional("keep", ""),
+    positional("quality", ""),
+  ],
+)
+
+@test
+fn a_positional_holds_any_value_that_an_option_does() {
+  assert RESIZE.parse(["-640", "jpeg", "no", "0.9"])
+    == Resize(width: -640, format: Jpeg, keep: False, quality: Some(0.9))
+  assert answer(RESIZE, ["wide", "gif", "perhaps"])
+    == [
+      "<WIDTH>: expected an integer, got \"wide\"",
+      "<FORMAT>: expected png or jpeg, got \"gif\"",
+      "<KEEP>: expected true or false, got \"perhaps\"",
+    ].join("; ")
+}
+
+type Run(image: String, verbose: Bool, command: List[String]) derive Eq, Shaped, Decode
+
+const RUN: Command[Run] = Lib.command(
+  "run",
+  "",
+  [positional("image", ""), positional("command", "").trailing(), option("verbose", "").short("v")],
+)
+
+@test
+fn a_trailing_list_takes_options_too() {
+  assert RUN.parse(["-v", "box", "ls", "-v", "--", "--help"])
+    == Run(image: "box", verbose: True, command: ["ls", "-v", "--", "--help"])
+  # All words after the image go to the command, including a separator of its own.
+  assert RUN.parse(["box", "-v", "ls"]) == Run(image: "box", verbose: False, command: ["-v", "ls"])
+  assert RUN.parse(["box", "--", "-v"]) == Run(image: "box", verbose: False, command: ["--", "-v"])
+  assert RUN.parse(["box"]) == Run(image: "box", verbose: False, command: [])
+}
+
+# ---- Subcommands ----
+
+@test
+fn a_subcommand_is_a_variant() {
+  assert TOOL.parse(["build", "--release"])
+    == Tool(verbose: 0, config: None, action: Build(release: True, target: None))
+  assert TOOL.parse(["test"]) == Tool(verbose: 0, config: None, action: Test(filter: None))
+  assert TOOL.parse(["remote", "add", "origin", "https://example.com"])
+    == Tool(
+      verbose: 0,
+      config: None,
+      action: Remote(Add(name: "origin", url: "https://example.com")),
+    )
+  assert TOOL.parse(["remote", "remove", "origin"])
+    == Tool(verbose: 0, config: None, action: Remote(Remove(name: "origin")))
+}
+
+@test
+fn common_options_stand_before_or_after_the_subcommand() {
+  expected = Tool(verbose: 2, config: Some("c"), action: Remote(Remove(name: "x")))
+  assert TOOL.parse(["-vv", "--config", "c", "remote", "remove", "x"]) == expected
+  assert TOOL.parse(["-v", "remote", "--config=c", "remove", "x", "-v"]) == expected
+}
+
+type Options(jobs: Int, version: Option[String]) derive Eq, Show, Shaped, Decode
+
+enum Whole {
+  Install(Options)
+  Search
+} derive Eq, Show, Shaped, Decode
+
+const WHOLE: Command[Whole] = Lib.command(
+  "whole",
+  "",
+  [subcommand("Install", "", [option("jobs", "").short("V").default("1")])],
+).version("2.0.0")
+
+@test
+fn an_enum_can_be_the_whole_type_and_a_record_the_options_of_a_subcommand() {
+  assert WHOLE.parse(["install", "--jobs", "4"]) == Install(Options(jobs: 4, version: None))
+  assert WHOLE.parse(["search"]) == Search
+}
+
+@test
+fn the_option_of_the_inner_command_wins() {
+  assert WHOLE.parse(["install", "--version", "1.0"])
+    == Install(Options(jobs: 1, version: Some("1.0")))
+  assert WHOLE.parse(["install", "-V3"]) == Install(Options(jobs: 3, version: None))
+  assert answer(WHOLE, ["-V"]) == "whole 2.0.0"
+  assert answer(WHOLE, ["search", "--version"]) == "whole 2.0.0"
+}
+
+type Service(name: String, order: Option[Order]) derive Eq, Shaped, Decode
+
+enum Order { Start, Stop } derive Eq, Shaped, Decode
+
+const SERVICE: Command[Service] = Lib.command(
+  "service",
+  "",
+  [subcommand("Start", "Start it", []), option("name", "")],
+)
+
+const CHOICE: Command[Service] = Lib.command("choice", "", [positional("name", "")])
+
+@test
+fn an_enum_without_fields_is_a_choice_unless_a_variant_is_described() {
+  assert SERVICE.parse(["--name", "db", "stop"]) == Service(name: "db", order: Some(Stop))
+  assert CHOICE.parse(["db", "--order", "stop"]) == Service(name: "db", order: Some(Stop))
+}
+
+@test
+fn an_optional_subcommand_can_be_left_out() {
+  assert SERVICE.parse(["--name", "db"]) == Service(name: "db", order: None)
+}
+
+type Deploy(verbose: Bool, step: Option[Step]) derive Eq, Show, Shaped, Decode
+
+enum Step {
+  Check(strict: Bool)
+  @tag("dryRun")
+  Rehearse(place: Place)
+}
+  derive Eq, Show, Shaped, Decode
+
+enum Place {
+  @tag("prod")
+  Production
+  Staging
+} derive Eq, Show, Shaped, Decode
+
+const DEPLOY: Command[Deploy] = Lib.command("deploy", "", [subcommand("dryRun", "", [])])
+
+@test
+fn a_tag_replaces_the_name_of_a_variant() {
+  assert DEPLOY.parse(["dry-run", "--place", "prod", "--verbose"])
+    == Deploy(verbose: True, step: Some(Rehearse(place: Production)))
+  assert DEPLOY.parse([]) == Deploy(verbose: False, step: None)
+  assert answer(DEPLOY, ["dry-run", "--place", "production"])
+    == "--place: expected prod or staging, got \"production\""
+}
+
+@test
+fn a_choice_is_a_variant_in_kebab_case() {
+  assert REPORT.parse(["-"]) == Report(input: "-", format: Text, column: [])
+  assert REPORT.parse(["-", "--format=json"]) == Report(input: "-", format: Json, column: [])
+  assert REPORT.parse(["-", "-fjson-lines", "-ca", "-c", "b"])
+    == Report(input: "-", format: JsonLines, column: ["a", "b"])
+}

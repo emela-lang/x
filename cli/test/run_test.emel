@@ -1,0 +1,145 @@
+# What `run` prints, where, and its exit code.
+import Std.Env.{Env}
+import Std.Process
+import Std.Process.{
+  Args,
+  ExitCode,
+  Stdout,
+  Stderr,
+  StdoutText,
+  StderrText,
+  TestStdout,
+  TestStderr,
+  EXIT_SUCCESS,
+  EXIT_FAILURE,
+}
+import Std.State.{State}
+import Lib
+import Lib.{InvalidArguments, Problem}
+import Programs.{PACK, Pack, TOOL}
+
+handler GivenArgs(words: List[String]): Args {
+  init(words: List[String]) { Self(words:) }
+  fn get(index) { self.words.get(index) }
+  fn list() { self.words }
+}
+
+handler GivenEnv(variables: List[(String, String)]): Env {
+  init(variables: List[(String, String)]) { Self(variables:) }
+  fn get(name) { self.variables.find(|(n, _)| n == name).map(|(_, text)| text) }
+}
+
+# The exit code of a program run with `words`, its standard output and its standard error.
+fn finish[E](
+  words: List[String],
+  program: fn() -> ExitCode fails E uses { Args, Env, Stdout, Stderr },
+) -> (Int, String, String) fails E {
+  ((code, out), err) = State.run(StderrText(text: ""), || {
+    State.run(StdoutText(text: ""), || {
+      with GivenArgs(words:), GivenEnv(variables: [("PACK_LEVEL", "9")]), TestStdout, TestStderr {
+        program()
+      }
+    })
+  })
+  (Process.exit_code_to_int(code), out.text, err.text)
+}
+
+fn pack(words: List[String]) -> (Int, String, String) {
+  finish(
+    words,
+    || PACK.run(|args| {
+      stdout <- Stdout
+      if args.level > 9 {
+        fail InvalidArguments(
+          problems: [
+            Problem(argument: "--level", message: "must be from 1 to 9"),
+            Problem(argument: "", message: "nothing was packed"),
+          ],
+        )
+      }
+      stdout.print_line("#{args.files.join(" ")} at #{args.level}")
+      if args.dry_run { EXIT_FAILURE } else { EXIT_SUCCESS }
+    }),
+  )
+}
+
+@test
+fn the_function_gets_the_value_and_gives_the_exit_code() {
+  assert pack(["a", "b", "-l3"]) == (0, "a b at 3\n", "")
+  assert pack(["a", "-n", "-l3"]) == (1, "a at 3\n", "")
+}
+
+@test
+fn the_variables_of_the_process_are_read() {
+  assert pack(["a"]) == (0, "a at 9\n", "")
+}
+
+@test
+fn help_goes_to_standard_output_with_the_exit_code_0() {
+  assert pack(["--help"]) == (0, "#{PACK.help([])}\n", "")
+  assert pack(["--version"]) == (0, "pack 1.2.0\n", "")
+}
+
+@test
+fn problems_go_to_standard_error_with_the_exit_code_2() {
+  assert pack(["--level", "x"])
+    == (
+      2,
+      "",
+      [
+        "error: <FILES>...: is missing",
+        "error: --level: expected an integer, got \"x\"",
+        "",
+        "Usage: pack [OPTIONS] <FILES>...",
+        "",
+        "Try 'pack --help' for more information.",
+        "",
+      ].join("\n"),
+    )
+}
+
+@test
+fn problems_found_by_the_function_are_printed_alike() {
+  assert pack(["a", "--level", "12"])
+    == (
+      2,
+      "",
+      [
+        "error: --level: must be from 1 to 9",
+        "error: nothing was packed",
+        "",
+        "Usage: pack [OPTIONS] <FILES>...",
+        "",
+        "Try 'pack --help' for more information.",
+        "",
+      ].join("\n"),
+    )
+}
+
+@test
+fn the_usage_is_that_of_the_subcommand() {
+  (code, _, err) = finish(["remote", "add", "x"], || TOOL.run(|_| EXIT_SUCCESS))
+  assert code == 2
+  assert err
+    == [
+      "error: <URL>: is missing",
+      "",
+      "Usage: tool remote add [OPTIONS] <NAME> <URL>",
+      "",
+      "Try 'tool remote add --help' for more information.",
+      "",
+    ].join("\n")
+}
+
+error Broken(reason: String)
+
+@test
+fn other_errors_of_the_function_go_on() {
+  reason = {
+    finish(["a"], || PACK.run(|_| fail Broken(reason: "disk")))
+    "none"
+  } escape {
+    Broken(reason:) -> reason
+  }
+  assert reason == "disk"
+}

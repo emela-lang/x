@@ -1,0 +1,133 @@
+# The help text of a command and its usage line. Not part of the API of this Pome.
+
+import Layout
+import Names
+import Spec
+import Spec.{Node, Route, Arg, Presence, Count, Many}
+import Value.{Truth, OneOf}
+
+## The help of the last command of `route`.
+pub fn text(route: Route, has_version: Bool) -> String {
+  node = route.node
+  (positionals, options) = node.args.partition(|arg| arg.positional)
+  outer = route.outer.flat_map(|node| node.args)
+  taken = options.append(outer).filter_map(|arg| arg.note.letter)
+  built_in = |letter, name| {
+    option_name(if taken.any(|t| t == letter) { None } else { Some(letter) }, name)
+  }
+  version = if has_version && route.outer.is_empty() {
+    [(built_in("V", "--version"), "Print version")]
+  } else {
+    []
+  }
+  [
+    Layout.paragraph("", node.text),
+    usage(route),
+    section("Commands", command_rows(node)),
+    section("Arguments", positionals.map(|arg| (Spec.shown(arg), about(arg)))),
+    section(
+      "Options",
+      options.map(|arg| option_row(arg, arg.note.letter)).append(
+        [(built_in("h", "--help"), "Print help"), ..version],
+      ),
+    ),
+    section("Global options", outer_rows(outer, options)),
+  ].filter(|part| part != "").join("\n\n")
+}
+
+fn section(title: String, rows: List[(String, String)]) -> String {
+  if rows == [] { "" } else { "#{title}:\n#{Layout.table(rows)}" }
+}
+
+# ---- The usage line ----
+
+## The command as it is typed: `tool remote add`.
+pub fn command_name(route: Route) -> String {
+  route.nodes().map(|node| node.name).join(" ")
+}
+
+## `Usage: tool build [OPTIONS] <INPUT>`. `[OPTIONS]` are those that can be left out. That there is
+## a help goes without saying.
+pub fn usage(route: Route) -> String {
+  node = route.node
+  options = route.nodes().flat_map(|node| node.args).filter(|arg| !arg.positional)
+  (required, others) = options.partition(|arg| arg.required)
+  positionals = node.args.filter(|arg| arg.positional)
+  command = (node.commands.is_empty(), node.may_omit) match {
+    (True, _)      -> []
+    (False, True)  -> ["[COMMAND]"]
+    (False, False) -> ["<COMMAND>"]
+  }
+  words = [
+    [command_name(route)],
+    if others.is_empty() { [] } else { ["[OPTIONS]"] },
+    required.map(|arg| "--#{arg.name}#{value(arg)}"),
+    positionals.map(Spec.shown),
+    command,
+  ].flatten()
+  Layout.paragraph("Usage: ", words.map(Layout.unbroken).join(" "))
+}
+
+# ---- Rows ----
+
+fn command_rows(node: Node) -> List[(String, String)] {
+  # The first line of a long text is a summary of it.
+  rows = node.commands.map(|command| (command.name, command.text.split("\n").head().or("")))
+  if rows == [] || rows.any(|(name, _)| name == "help") {
+    rows
+  } else {
+    rows.append([("help", "Print the help of a command")])
+  }
+}
+
+fn option_row(arg: Arg, letter: Option[String]) -> (String, String) {
+  name = if arg.negatable { "--[no-]#{arg.name}" } else { "--#{arg.name}" }
+  ("#{option_name(letter, name)}#{value(arg)}", about(arg))
+}
+
+# The rows of the options of the commands around. One of `inner` with the same name hides an
+# option, and one with the same letter hides its letter.
+fn outer_rows(outer: List[Arg], inner: List[Arg]) -> List[(String, String)] {
+  outer match {
+    [] -> []
+    [arg, ..rest] -> {
+      rows = outer_rows(rest, [arg, ..inner])
+      letter = if inner.any(|i| i.note.letter == arg.note.letter) { None } else { arg.note.letter }
+      if inner.any(|i| i.name == arg.name) { rows } else { [option_row(arg, letter), ..rows] }
+    }
+  }
+}
+
+# The long names start in one column, with or without a letter before them.
+fn option_name(letter: Option[String], name: String) -> String {
+  letter match {
+    Some(letter) -> "-#{letter}, #{name}"
+    None         -> "    #{name}"
+  }
+}
+
+fn value(arg: Arg) -> String {
+  if arg.takes == Presence || arg.takes == Count { "" } else { " <#{Spec.label(arg)}>" }
+}
+
+# What the program says about an argument, and then what its type and its notes say.
+fn about(arg: Arg) -> String {
+  choices = arg.value match {
+    OneOf(words)                      -> words.map(|(word, _)| word)
+    Truth where arg.takes != Presence -> ["true", "false"]
+    _                                 -> arg.note.allowed
+  }
+  repeats = arg.takes == Count || arg.takes == Many && !arg.positional
+  notes = [
+    arg.note.fallback.map(|text| {
+      shown = if arg.secret { "<hidden>" } else if text == "" { "\"\"" } else { text }
+      "[default: #{shown}]"
+    }),
+    arg.note.variable.map(|name| "[env: #{name}]"),
+    arg.note.separator.map(|sep| "[separator: #{inspect(sep)}]"),
+    if choices == [] { None } else { Some("[choices: #{choices.join(", ")}]") },
+    if repeats { Some("[repeatable]") } else { None },
+  ].filter_map(|note| note)
+  # A note that fits in a line is not broken.
+  [arg.note.text, ..notes.map(Layout.unbroken)].filter(|part| part != "").join(" ")
+}

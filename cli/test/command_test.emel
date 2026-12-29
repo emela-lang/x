@@ -1,0 +1,465 @@
+# Mistakes in the description of a command. Each stops the program where the command is made.
+import Std.Bytes.{Bytes}
+import Std.Cause
+import Std.Dynamic.{Decode, DecodeError}
+import Std.Dynamic
+import Std.Exit
+import Std.Exit.{Success, Failure}
+import Std.Map.{Map}
+import Std.Shape.{Shape, Shaped, Named}
+import Lib
+import Lib.{Command, Part, option, positional, subcommand}
+
+type Pack(files: List[String], output: Option[String], level: Int, dry_run: Bool)
+  derive Shaped, Decode
+
+type Tool(config: Option[String], action: Action) derive Shaped, Decode
+
+enum Action {
+  Build(release: Bool)
+  Remote(RemoteAction)
+  Clean
+} derive Shaped, Decode
+
+enum RemoteAction { Add(name: String) } derive Shaped, Decode
+
+# What stops the making of a command, without the part that is the same in all.
+fn mistake[A](make: fn() -> Command[A]) -> String {
+  Exit.attempt(make) match {
+    Success(_) -> "none"
+    Failure(cause) -> {
+      text = Cause.to_string(cause)
+      assert text.starts_with("defect: x/cli: ")
+      text.split("defect: x/cli: ").drop(1).join("")
+    }
+  }
+}
+
+fn pack(parts: List[Part]) -> String {
+  mistake(|| {
+    command: Command[Pack] = Lib.command("pack", "", parts)
+    command
+  })
+}
+
+fn tool(parts: List[Part]) -> String {
+  mistake(|| {
+    command: Command[Tool] = Lib.command("tool", "", parts)
+    command
+  })
+}
+
+@test
+fn a_command_without_mistakes_is_made() {
+  assert pack([]) == "none"
+  assert tool([]) == "none"
+}
+
+const WRONG: Command[Pack] = Lib.command("pack", "", [option("levle", "")])
+
+@test
+fn a_mistake_in_a_const_stops_the_first_use_of_the_command() {
+  Exit.attempt(|| WRONG.parse(["a"])) match {
+    Success(_) -> panic("the command was made")
+    Failure(cause) -> {
+      assert Cause.to_string(cause)
+        == "defect: while evaluating const CommandTest.WRONG: x/cli: `Pack` has no field `levle`; its fields are files, output, level, dry_run"
+    }
+  }
+}
+
+# ---- Names ----
+
+@test
+fn a_part_needs_a_field_of_its_name() {
+  fields = "its fields are files, output, level, dry_run"
+  assert pack([option("levle", "")]) == "`Pack` has no field `levle`; #{fields}"
+  assert pack([positional("file", "")]) == "`Pack` has no field `file`; #{fields}"
+  # The name is that of the type, not that of the command line.
+  assert pack([option("dry-run", "")]) == "`Pack` has no field `dry-run`; #{fields}"
+}
+
+@test
+fn a_subcommand_needs_a_variant_of_its_name() {
+  assert tool([subcommand("Biuld", "", [])])
+    == "`Action` has no variant `Biuld`; its variants are Build, Remote, Clean"
+  assert tool([subcommand("Remote", "", [subcommand("Ad", "", [])])])
+    == "`RemoteAction` has no variant `Ad`; its variants are Add"
+  assert pack([subcommand("Build", "", [])])
+    == "`Pack` has no field that is an enum of subcommands, so it has no `Build`"
+}
+
+@test
+fn the_parts_of_a_subcommand_need_fields_of_the_variant() {
+  assert tool([subcommand("Build", "", [option("relase", "")])])
+    == "`Build` has no field `relase`; its fields are release"
+  assert tool([subcommand("Clean", "", [option("all", "")])])
+    == "`Clean` has no field `all`; it has no fields"
+  assert tool([option("release", "")]) == "`Tool` has no field `release`; its fields are config"
+}
+
+@test
+fn an_enum_of_subcommands_has_no_options() {
+  assert mistake(|| {
+    command: Command[Action] = Lib.command("action", "", [option("release", "")])
+    command
+  })
+    == "`Action` is an enum of subcommands, so it has no field `release`"
+}
+
+@test
+fn the_field_of_the_subcommands_is_no_option() {
+  assert tool([option("action", "")])
+    == "`Tool.action` holds the subcommands; describe its variants with `subcommand`"
+}
+
+@test
+fn a_name_is_described_once() {
+  assert pack([option("level", ""), option("level", "")]) == "`Pack.level` is described twice"
+  assert tool([subcommand("Clean", "", []), subcommand("Clean", "", [])])
+    == "`Action.Clean` is described twice"
+}
+
+@test
+fn a_part_has_each_property_once() {
+  twice = |change| mistake(|| {
+    command: Command[Pack] = Lib.command("pack", "", [change(option("level", ""))])
+    command
+  })
+  assert twice(|p| p.short("l").short("x")) == "`level` is given a short name twice"
+  assert twice(|p| p.value_name("N").value_name("M")) == "`level` is given a value name twice"
+  assert twice(|p| p.default("1").default("2")) == "`level` is given a default twice"
+  assert twice(|p| p.env("A").env("B")) == "`level` is given a variable twice"
+  assert twice(|p| p.choices(["1"]).choices(["2"])) == "`level` is given a list of choices twice"
+}
+
+# ---- Names on the command line ----
+
+type Same(dry_run: Bool, @key("dryRun") again: Bool) derive Shaped, Decode
+
+type Negated(color: Bool, no_color: Bool) derive Shaped, Decode
+
+type Helped(help: Bool) derive Shaped, Decode
+
+type Versioned(version: Bool) derive Shaped, Decode
+
+type Spaced(@key("a b") a: Int) derive Shaped, Decode
+
+enum SameWord {
+  AddAll
+  @tag("add_all")
+  Again
+} derive Shaped, Decode
+
+@test
+fn two_options_do_not_share_a_name() {
+  assert mistake(|| {
+    command: Command[Same] = Lib.command("same", "", [])
+    command
+  })
+    == "`Same.dry_run` and `Same.dryRun` are both the option --dry-run"
+  assert mistake(|| {
+    command: Command[Negated] = Lib.command("negated", "", [option("color", "").default("true")])
+    command
+  })
+    == "`Negated.color` and `Negated.no_color` are both the option --no-color"
+  assert pack([option("output", "").short("o"), option("level", "").short("o")])
+    == "`Pack.output` and `Pack.level` are both the option -o"
+}
+
+@test
+fn two_subcommands_do_not_share_a_name() {
+  assert mistake(|| {
+    command: Command[SameWord] = Lib.command("same", "", [])
+    command
+  })
+    == "`SameWord.AddAll` and `SameWord.add_all` are both the subcommand add-all"
+}
+
+@test
+fn the_built_in_options_keep_their_names() {
+  assert mistake(|| {
+    command: Command[Helped] = Lib.command("helped", "", [])
+    command
+  })
+    == "`Helped.help` cannot be the option --help, which prints the help"
+  assert mistake(|| {
+    command: Command[Versioned] = Lib.command("versioned", "", [])
+    command.version("1.0.0")
+  })
+    == "`versioned` has an option --version, so it cannot print a version"
+}
+
+@test
+fn a_name_can_be_typed() {
+  assert mistake(|| {
+    command: Command[Spaced] = Lib.command("spaced", "", [])
+    command
+  })
+    == "`Spaced.a b` cannot be written on a command line; give it a name of letters, digits and `-` with `@key` or `@tag`"
+}
+
+@test
+fn a_short_name_is_one_letter() {
+  short = |name| pack([option("level", "").short(name)])
+  letter = "but a short name is one letter from a to z or A to Z"
+  assert short("lv") == "`Pack.level` has the short name `lv`, #{letter}"
+  assert short("") == "`Pack.level` has the short name ``, #{letter}"
+  # `-5` is a number.
+  assert short("5") == "`Pack.level` has the short name `5`, #{letter}"
+  assert short("L") == "none"
+}
+
+# ---- Types ----
+
+type Nested(inner: Pack) derive Shaped, Decode
+
+type Lists(rows: List[List[Int]]) derive Shaped, Decode
+
+type Raw(data: Option[Bytes], labels: Map[String, String]) derive Shaped, Decode
+
+type Maybe(names: Option[List[String]]) derive Shaped, Decode
+
+type TwoEnums(first: Action, second: Option[RemoteAction]) derive Shaped, Decode
+
+enum Unnamed { Move(Int, Int) } derive Shaped, Decode
+
+enum Single { Move(Int) } derive Shaped, Decode
+
+@test
+fn a_command_reads_a_record_or_an_enum() {
+  assert mistake(|| {
+    command: Command[Int] = Lib.command("int", "", [])
+    command
+  })
+    == "`Int` is neither a record nor an enum"
+}
+
+@test
+fn a_field_holds_what_words_can_be() {
+  words = "which words cannot hold; use a String, Int, Int64, Float, Bool, Duration, Instant, a type whose shape is one of them, an enum without fields, or a List or an Option of these"
+  assert mistake(|| {
+    command: Command[Nested] = Lib.command("nested", "", [])
+    command
+  })
+    == "`Nested.inner` is a `Pack`, #{words}"
+  assert mistake(|| {
+    command: Command[Lists] = Lib.command("lists", "", [])
+    command
+  })
+    == "`Lists.rows` is a `List[List[Int]]`, #{words}"
+  assert mistake(|| {
+    command: Command[Raw] = Lib.command("raw", "", [])
+    command
+  })
+    == "`Raw.data` is a `Option[Bytes]`, #{words}"
+}
+
+@test
+fn one_field_holds_the_subcommands() {
+  assert mistake(|| {
+    command: Command[TwoEnums] = Lib.command("two", "", [])
+    command
+  })
+    == "`TwoEnums.first` and `TwoEnums.second` both hold subcommands; only one field can"
+}
+
+@test
+fn the_values_of_a_subcommand_have_names() {
+  assert mistake(|| {
+    command: Command[Unnamed] = Lib.command("unnamed", "", [])
+    command
+  })
+    == "the subcommand `Move` holds a value without a name; write `Move(name: Type)`, or give it a record"
+  assert mistake(|| {
+    command: Command[Single] = Lib.command("single", "", [])
+    command
+  })
+    == "the subcommand `Move` holds a value without a name; write `Move(name: Type)`, or give it a record"
+}
+
+# ---- Positionals ----
+
+@test
+fn a_word_is_for_one_positional() {
+  assert tool([positional("config", "")])
+    == "`Tool` has the positional `config` and subcommands; a word could be either"
+  assert mistake(|| {
+    command: Command[Copies] = Lib.command(
+      "copies",
+      "",
+      [positional("from", ""), positional("to", "")],
+    )
+    command
+  })
+    == "`Copies.from` and `Copies.to` are both Lists of positionals; only one can take the words that are left"
+  assert pack([positional("files", ""), positional("output", "")])
+    == "`Pack.output` is optional after the List `Pack.files`; put it before the List or make it an option"
+  assert pack(
+    [positional("files", "").required(), positional("level", ""), positional("output", "")],
+  )
+    == "`Pack.output` is optional after the List `Pack.files`; put it before the List or make it an option"
+  assert pack([positional("files", "").trailing(), positional("output", "")])
+    == "`Pack.files` takes the rest of the words, so it must be the last positional"
+}
+
+type Copies(from: List[String], to: List[String]) derive Shaped, Decode
+
+# ---- Properties that do not fit ----
+
+@test
+fn a_property_fits_its_field() {
+  assert pack([positional("level", "").short("l")])
+    == "`Pack.level` is a positional, so it has no short name"
+  assert pack([option("output", "").counted()])
+    == "`Pack.output` is counted, but only an option that is an Int counts how often it is given"
+  assert pack([option("files", "").trailing()])
+    == "`Pack.files` takes the rest of the words, but only a positional that is a List can"
+  assert pack([option("level", "").required()])
+    == "`Pack.level` is not a List; a field of another type is required unless it is an Option, a flag or has a default"
+  assert pack([option("files", "").required().default("a")])
+    == "`Pack.files` has a default, so it is never missing"
+  assert mistake(|| {
+    command: Command[Maybe] = Lib.command("maybe", "", [option("names", "").required()])
+    command
+  })
+    == "`Maybe.names` is an Option, so it is not required"
+  assert pack([option("dry_run", "").value_name("X")])
+    == "`Pack.dry_run` takes no value, so its value has no name"
+  assert pack([option("dry_run", "").choices(["yes"])])
+    == "`Pack.dry_run` has the choices of its type"
+  assert tool([subcommand("Clean", "", []).short("c")])
+    == "`Action.Clean` is a subcommand, but it is given what only an option or a positional has"
+}
+
+# ---- Defaults and choices ----
+
+type Port(number: Int)
+
+impl Port: Shaped {
+  fn shape_in(proxy, visiting) { Named(name: "Port", shape: Shape.Int) }
+}
+
+impl Port: Decode {
+  fn from_dynamic(d) {
+    number = Dynamic.int(d)
+    if number > 0 && number < 65536 {
+      Port(number:)
+    } else {
+      fail DecodeError(expected: "a port from 1 to 65535", actual: d, path: [])
+    }
+  }
+}
+
+enum Listen { Serve(port: Port, on: List[Port]) } derive Shaped, Decode
+
+fn listen(part: Part) -> String {
+  mistake(|| {
+    command: Command[Listen] = Lib.command("listen", "", [subcommand("Serve", "", [part])])
+    command
+  })
+}
+
+@test
+fn a_default_is_a_value_of_its_field() {
+  assert pack([option("level", "").default("fast")])
+    == "the default of --level does not read: expected an integer, got \"fast\""
+  assert pack([option("dry_run", "").default("maybe")])
+    == "the default of --dry-run does not read: expected true or false, got \"maybe\""
+  assert pack([option("level", "").choices(["1", "9"]).default("5")])
+    == "the default of --level does not read: expected 1 or 9, got \"5\""
+  # The Decode of the type is asked too, inside a subcommand as well.
+  assert listen(option("port", "").default("0"))
+    == "the default of --port does not read: expected a port from 1 to 65535, got \"0\""
+  assert listen(option("on", "").separator(",").default("80,0"))
+    == "the default of --on does not read: expected a port from 1 to 65535, got \"0\""
+  assert listen(option("on", "").separator(",").default("80, 443")) == "none"
+}
+
+@test
+fn a_choice_is_a_value_of_its_field() {
+  assert pack([option("level", "").choices(["1", "best"])])
+    == "the choice of --level does not read: expected an integer, got \"best\""
+  assert listen(option("port", "").choices(["80", "0"]))
+    == "the choice of --port does not read: expected a port from 1 to 65535, got \"0\""
+}
+
+@test
+fn the_help_of_an_unknown_subcommand_is_a_mistake() {
+  assert mistake(|| {
+    command: Command[Tool] = Lib.command("tool", "", [])
+    command.help(["remote", "rm"])
+    command
+  })
+    == "`tool remote` has no subcommand rm"
+}
+
+@test
+fn names_and_choices_must_be_usable() {
+  make = |part| mistake(|| {
+    cmd: Command[Pack] = Lib.command("pack", "", [part()])
+    cmd
+  })
+  assert make(|| option("level", "").value_name("")) == "`level` has an empty value name"
+  assert make(|| option("level", "").env("")) == "`level` has an empty variable name"
+  assert make(|| option("level", "").choices([])) == "`level` has no choices"
+  assert make(|| option("level", "").choices(["1", "1"])) == "`level` has the choice \"1\" twice"
+  assert make(|| option("files", "").separator("")) == "`files` has an empty separator"
+  assert make(|| option("files", "").separator(",").separator(";"))
+    == "`files` is given a separator twice"
+  assert pack([option("level", "").separator(",")])
+    == "`Pack.level` is not a List, so it has no separator"
+  assert pack([positional("files", "").separator(",").trailing()])
+    == "`Pack.files` takes the rest of the words unchanged, so it has no separator"
+  assert mistake(|| {
+    cmd: Command[Pack] = Lib.command("pack", "", [])
+    cmd.version("1").version("2")
+  })
+    == "`pack` is given a version twice"
+}
+
+enum Service { Start(Serve) } derive Shaped, Decode
+enum Serve { Listen(port: Port) } derive Shaped, Decode
+
+@test
+fn a_nested_default_is_checked_in_the_right_order() {
+  assert mistake(|| {
+    cmd: Command[Service] = Lib.command(
+      "service",
+      "",
+      [subcommand("Start", "", [subcommand("Listen", "", [option("port", "").default("0")])])],
+    )
+    cmd
+  })
+    == "the default of --port does not read: expected a port from 1 to 65535, got \"0\""
+}
+
+enum Again {
+  Leaf(x: Int)
+  More(Again)
+} derive Shaped, Decode
+
+@test
+fn a_recursive_subcommand_is_reported() {
+  assert mistake(|| {
+    cmd: Command[Again] = Lib.command("again", "", [])
+    cmd
+  }).contains("recursive")
+}
+
+enum Level {
+  @tag("INFO")
+  Information
+  Info
+} derive Shaped, Decode
+
+type Logger(level: Level) derive Shaped, Decode
+
+@test
+fn two_tags_with_the_same_choice_would_hide_one_another() {
+  assert mistake(|| {
+    cmd: Command[Logger] = Lib.command("log", "", [])
+    cmd
+  })
+    == "`Logger.level` has two choices written as `info`"
+}
