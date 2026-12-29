@@ -179,13 +179,9 @@ function named(host) {
   return found === undefined ? NO_SUCH_INDEX : host.slice(0, at + 1) + found;
 }
 
-/** Keeps the addresses of both ends: Node no longer tells them once the connection is over, which
- * may be before the program asks. */
-function keepEnds(c) {
-  const { socket } = c;
-  c.here = { address: plain(socket.localAddress ?? ""), port: socket.localPort ?? 0 };
-  if (socket.remoteAddress !== undefined) c.there = { address: plain(socket.remoteAddress), port: socket.remotePort };
-}
+/** One end of a connection. It is kept with the connection: Node no longer tells the addresses once
+ * that is over, which may be before the program asks. */
+const end = ({ address, port }) => ({ address: plain(address ?? ""), port: port ?? 0 });
 
 export function startConnect(registry, host, port, keepAlive) {
   const socket = new net.Socket({ allowHalfOpen: true, ...keep(keepAlive) });
@@ -199,7 +195,7 @@ export function startConnect(registry, host, port, keepAlive) {
   };
   // The peer may be gone at once: then only the address that was tried is known.
   socket.on("connectionAttempt", (address, port) => {
-    c.there = { address: plain(address), port };
+    c.there = end({ address, port });
   });
   socket.once("error", failed);
   socket.once("connect", () => {
@@ -209,7 +205,8 @@ export function startConnect(registry, host, port, keepAlive) {
     }
     socket.removeListener("error", failed);
     c.result = OK;
-    keepEnds(c);
+    c.here = end({ address: socket.localAddress, port: socket.localPort });
+    if (socket.remoteAddress !== undefined) c.there = end({ address: socket.remoteAddress, port: socket.remotePort });
     watch(c);
     wake(c);
   });
@@ -243,7 +240,7 @@ export function startListen(registry, host, port, backlog, keepAlive) {
   l.server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true, ...keep(keepAlive) });
   l.server.on("connection", (socket) => {
     // Node accepts whatever arrives, so the limit of the line is kept here.
-    if (l.ready.length >= backlog) l.ready = l.ready.filter(present);
+    if (l.ready.length >= backlog) l.ready = l.ready.filter((s) => endsOf(s) !== undefined);
     if (l.closed || l.ready.length >= backlog) {
       socket.destroy();
       return;
@@ -263,7 +260,7 @@ export function startListen(registry, host, port, backlog, keepAlive) {
       return;
     }
     const { address, port } = l.server.address();
-    l.here = { address: plain(address), port };
+    l.here = end({ address, port });
     l.result = OK;
     wake(l);
   });
@@ -302,19 +299,22 @@ export const portOf = (registry, slot, far) => endOf(registry.slots[slot], far).
 
 // ---- Accepting ----
 
-/** Whether the client of a socket in the line is still there. No event tells that it gave up
- * while the socket is paused. */
-function present(socket) {
-  if (!socket.destroyed) {
-    // Node caches remoteAddress. Ask the handle again in case the client reset since the last check.
-    const handle = socket._handle;
-    const connected = typeof handle?.getpeername === "function"
-      ? handle.getpeername({}) === 0
-      : socket.remoteAddress !== undefined;
-    if (connected) return true;
+/** The addresses of both ends of a socket in the line, or undefined when its client is gone. No
+ * event tells that a client gave up while the socket is paused. */
+function endsOf(socket) {
+  const handle = socket._handle;
+  if (typeof handle?.getpeername === "function") {
+    // Node remembers the address of the peer once it told it, so this asks the handle.
+    const [here, there] = [{}, {}];
+    if (handle.getsockname(here) === 0 && handle.getpeername(there) === 0) return { here, there };
+  } else if (!socket.destroyed && socket.remoteAddress !== undefined) {
+    return {
+      here: { address: socket.localAddress, port: socket.localPort },
+      there: { address: socket.remoteAddress, port: socket.remotePort },
+    };
   }
   socket.destroy();
-  return false;
+  return undefined;
 }
 
 export function takeConnection(registry, slot, serial) {
@@ -322,10 +322,12 @@ export function takeConnection(registry, slot, serial) {
   if (l === undefined) return -2;
   while (l.ready.length > 0) {
     const socket = l.ready.shift();
-    if (!present(socket)) continue;
+    const ends = endsOf(socket);
+    if (ends === undefined) continue;
     const c = connection(registry, socket);
     socket.removeAllListeners("error");
-    keepEnds(c);
+    c.here = end(ends.here);
+    c.there = end(ends.there);
     watch(c);
     return place(registry, c);
   }
