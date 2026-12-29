@@ -186,11 +186,8 @@ fn filled(state: State, window: Int) -> State fails Truncated | Malformed {
           distances,
         )
       } else if e < 0 {
-        fail malformed(
-          Input(data:, at: at1, bits: bits1, count: count1),
-          n,
-          "a code stands for no literal and no length",
-        )
+        code = Input(data:, at: at1, bits: bits1, count: count1)
+        fail malformed(skip(code, n), "a code stands for no literal and no length")
       } else {
         # The length: the rest of its value is in the extra bits.
         bits2 = bits1.shift_right_unsigned(n)
@@ -209,11 +206,8 @@ fn filled(state: State, window: Int) -> State fails Truncated | Malformed {
         d = entry(distances, bits5)
         m = d.bit_and(15)
         if d < 0 {
-          fail malformed(
-            Input(data:, at: at5, bits: bits5, count: count5),
-            m,
-            "a code stands for no distance",
-          )
+          code = Input(data:, at: at5, bits: bits5, count: count5)
+          fail malformed(skip(code, m), "a code stands for no distance")
         }
         bits6 = bits5.shift_right_unsigned(m)
         count6 = count5 - m
@@ -228,12 +222,8 @@ fn filled(state: State, window: Int) -> State fails Truncated | Malformed {
           } else {
             "a match goes back #{distance} bytes, to before the start of the data"
           }
-          # Without extra bits the distance code itself shows the error.
-          if y == 0 {
-            fail malformed(Input(data:, at: at5, bits: bits5, count: count5), m, message)
-          }
           extra = Input(data:, at: at7, bits: bits7, count: count7)
-          fail unusable(skip(extra, y), message)
+          fail malformed(skip(extra, y), message)
         }
         go(
           ring,
@@ -296,17 +286,9 @@ fn more_count(count: Int) -> Int {
   if count < 16 { count + 16 } else { count }
 }
 
-# The error for a rule that the next `n` bits break. If some of them are after the end of the data,
-# they are not known, and the error is that the data ends.
-fn malformed(input: Input, n: Int, message: String) -> Malformed fails Truncated {
-  if overrun(skip(input, n)) {
-    fail Truncated
-  }
-  Malformed(message:, offset: input.at - (input.count + 7) / 8)
-}
-
-# The error for a rule that what was read breaks, at the last byte of it.
-fn unusable(input: Input, message: String) -> Malformed fails Truncated {
+# The error for a rule that what was read breaks, at the last byte of it. If some of that is after
+# the end of the data, it is not known, and the error is that the data ends.
+fn malformed(input: Input, message: String) -> Malformed fails Truncated {
   if overrun(input) {
     fail Truncated
   }
@@ -362,7 +344,7 @@ fn opened(input: Input) -> (Block, Input) fails Truncated | Malformed {
       (literals, distances, next) = codes(body)
       (Block(coded: True, literals:, distances:, size: 0, last:), next)
     }
-    _ -> fail malformed(start, 3, "a block has the reserved type 3")
+    _ -> fail malformed(body, "a block has the reserved type 3")
   }
 }
 
@@ -435,7 +417,7 @@ fn codes(input: Input) -> (Decoder, Decoder, Input) fails Truncated | Malformed 
   distance_count = start.bits.shift_right(5).bit_and(31) + 1
   length_count = start.bits.shift_right(10).bit_and(15) + 4
   if literal_count > 286 {
-    fail malformed(start, 5, "a block has more than 286 lengths for literals and lengths")
+    fail malformed(skip(start, 5), "a block has more than 286 lengths for literals and lengths")
   }
   (lengths_code, after) = loop go(lengths: repeat(0, 19), i: 0, input: skip(start, 14)) {
     if i == length_count {
@@ -447,25 +429,25 @@ fn codes(input: Input) -> (Decoder, Decoder, Input) fails Truncated | Malformed 
     }
   }
   decoder = Huffman.decoder(lengths_code, LENGTH_ENTRIES) escape {
-    BadCode(reason:) -> fail unusable(after, "the code of the code lengths #{reason}")
+    BadCode(reason:) -> fail malformed(after, "the code of the code lengths #{reason}")
   }
   # The code for code lengths must be complete. Huffman.decoder also allows an empty code
   # and a single codeword of one bit.
   if decoder.symbols.size() < 2 {
-    fail unusable(after, "the code of the code lengths leaves bit patterns without a meaning")
+    fail malformed(after, "the code of the code lengths leaves bit patterns without a meaning")
   }
   (lengths, rest) = code_lengths(after, decoder, literal_count + distance_count)
   if lengths.get(END_OF_BLOCK).or(0) == 0 {
-    fail unusable(rest, "a block has no code for its end")
+    fail malformed(rest, "a block has no code for its end")
   }
   literals = Huffman.decoder(lengths.slice(0, literal_count), LITERAL_ENTRIES) escape {
-    BadCode(reason:) -> fail unusable(rest, "the code of the literals and lengths #{reason}")
+    BadCode(reason:) -> fail malformed(rest, "the code of the literals and lengths #{reason}")
   }
   distances = Huffman.decoder(
     lengths.slice(literal_count, literal_count + distance_count),
     DISTANCE_ENTRIES,
   ) escape {
-    BadCode(reason:) -> fail unusable(rest, "the code of the distances #{reason}")
+    BadCode(reason:) -> fail malformed(rest, "the code of the distances #{reason}")
   }
   (literals, distances, rest)
 }
@@ -483,7 +465,7 @@ fn code_lengths(input: Input, decoder: Decoder, total: Int) -> (Array[Int], Inpu
       now = loaded(input)
       e = entry(decoder, now.bits)
       if e < 0 {
-        fail malformed(now, e.bit_and(15), "a code stands for no code length")
+        fail malformed(skip(now, e.bit_and(15)), "a code stands for no code length")
       }
       s = e / 256
       after = skip(now, e.bit_and(15))
@@ -499,11 +481,11 @@ fn code_lengths(input: Input, decoder: Decoder, total: Int) -> (Array[Int], Inpu
         }
         times = least + after.bits.bit_and(Int.shift_left(1, extra) - 1)
         if value < 0 {
-          fail unusable(after, "a block repeats a code length before the first one")
+          fail malformed(after, "a block repeats a code length before the first one")
         }
         next = skip(after, extra)
         if n + times > total {
-          fail unusable(next, "a block repeats a code length past the last one")
+          fail malformed(next, "a block repeats a code length past the last one")
         }
         go(next, lengths, n, value, times)
       }

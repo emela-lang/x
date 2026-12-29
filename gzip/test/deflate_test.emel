@@ -104,7 +104,7 @@ const BROKEN: List[(String, String, Int)] = [
     12,
   ),
   # Symbol 286 for a length, and symbol 30 for a distance.
-  ("a code stands for no literal and no length", "731c03", 1),
+  ("a code stands for no literal and no length", "731c03", 2),
   ("a code stands for no distance", "73043e", 2),
   # The other bit in place of a distance that is the only one.
   ("a code stands for no distance", "0dc081000000008020b6fda5ae1c", 13),
@@ -124,6 +124,15 @@ fn points_to_the_distance_that_ends_at_a_byte_boundary() {
   bad = BadBlock("a match goes back 2 bytes, to before the start of the data")
   assert unpack_hex("9b00") == Invalid(Truncated, 2)
   assert ["9b0084", "9b008400"].map(unpack_hex) == [Invalid(bad, 2), Invalid(bad, 2)]
+}
+
+@test
+fn points_to_the_last_bit_of_a_distance_without_extra_bits() {
+  # The last bit of the code, the first one of byte 5, changes the distance from 3 to 4.
+  bad = BadBlock("a match goes back 4 bytes, to before the start of the data")
+  assert unpack_hex("9b306102100100") == Fine(filled(144, 6))
+  assert unpack_hex("9b30610210") == Invalid(Truncated, 5)
+  assert unpack_hex("9b306102100300") == Invalid(bad, 5)
 }
 
 @test

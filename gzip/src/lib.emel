@@ -112,7 +112,7 @@ pub fn compress(data: Bytes, level: Level) -> Bytes {
 }
 
 ## `data` in the gzip format, with `header`. A header that breaks the rules of its fields is a
-## defect.
+## defect, and so is a result of 2^31 bytes or more.
 pub fn compress_with_header(data: Bytes, level: Level, header: Header) -> Bytes {
   Deflate.joined(
     [

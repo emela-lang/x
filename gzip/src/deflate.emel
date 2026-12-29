@@ -85,9 +85,12 @@ pub fn joined(parts: List[Bytes]) -> Bytes {
   Bytes.concat(parts)
 }
 
-# The sum of `sizes`, or None when it is more than the largest Int.
+# The sum of `sizes`, or None when it is more than the largest Int. Then a size can be negative by
+# itself: that of a text with 2^31 bytes or more.
 fn total(sizes: List[Int]) -> Option[Int] {
-  sizes.fold(Some(0), |sum, size| sum.and_then(|n| Int.checked_add(n, size)))
+  sizes.fold(Some(0), |sum, size| {
+    sum.and_then(|n| if size < 0 { None } else { Int.checked_add(n, size) })
+  })
 }
 
 @test
@@ -98,6 +101,8 @@ fn checks_the_size_of_a_header_and_its_fields() {
   # The ten fixed bytes, the name and the comment, both with their zeros.
   assert total([10, 1_073_741_818, 1_073_741_819]) == Some(2_147_483_647)
   assert total([10, 1_073_741_819, 1_073_741_819]) == None
+  # A name of 2^31 bytes.
+  assert total([Int.shift_left(1, 31), 1]) == None
 }
 
 @test
