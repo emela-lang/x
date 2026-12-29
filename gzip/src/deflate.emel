@@ -91,6 +91,16 @@ fn total(sizes: List[Int]) -> Option[Int] {
 }
 
 @test
+fn checks_the_size_of_a_header_and_its_fields() {
+  # The last byte of a name or a comment is a zero.
+  assert total([2_147_483_646, 1]) == Some(2_147_483_647)
+  assert total([2_147_483_647, 1]) == None
+  # The ten fixed bytes, the name and the comment, both with their zeros.
+  assert total([10, 1_073_741_818, 1_073_741_819]) == Some(2_147_483_647)
+  assert total([10, 1_073_741_819, 1_073_741_819]) == None
+}
+
+@test
 fn the_largest_data_that_does_not_get_smaller() {
   # The header, 32765 whole blocks and the last one, each with 5 bytes before it, and the checksum
   # and the size.

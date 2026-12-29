@@ -138,6 +138,12 @@ fn refuses_other_data_after_a_member() {
 }
 
 @test
+fn a_final_1f_starts_a_truncated_member() {
+  assert unpack(EMPTY.append(hex(["1f"]))) == Invalid(Truncated, 21)
+  assert unpack(EMPTY.append(hex(["001f"]))) == Invalid(Truncated, 22)
+}
+
+@test
 fn refuses_a_header_that_breaks_a_rule() {
   other = BadHeader("this is not gzip data, which starts with 1f 8b")
   assert unpack(text("hello")) == Invalid(other, 0)

@@ -85,7 +85,7 @@ const BROKEN: List[(String, String, Int)] = [
   ("the code of the code lengths has more codewords than fit", "05209200aa", 3),
   ("the code of the code lengths leaves bit patterns without a meaning", "05002401", 3),
   ("a block repeats a code length before the first one", "05000224", 3),
-  ("a block repeats a code length past the last one", "050080e4ff1f", 4),
+  ("a block repeats a code length past the last one", "050080e4ff1f", 5),
   ("a block has no code for its end", "050080e47f1b", 5),
   (
     "the code of the literals and lengths has more codewords than fit",
@@ -124,6 +124,33 @@ fn points_to_the_distance_that_ends_at_a_byte_boundary() {
   bad = BadBlock("a match goes back 2 bytes, to before the start of the data")
   assert unpack_hex("9b00") == Invalid(Truncated, 2)
   assert ["9b0084", "9b008400"].map(unpack_hex) == [Invalid(bad, 2), Invalid(bad, 2)]
+}
+
+@test
+fn points_to_the_last_extra_bit_of_a_distance() {
+  # The last extra bit changes the distance from 65 to 81.
+  bad = BadBlock("a match goes back 81 bytes, to before the start of the data")
+  assert unpack_hex("73a414000d0000") == Fine(filled(65, 68))
+  assert unpack_hex("73a414000d") == Invalid(Truncated, 5)
+  assert unpack_hex("73a414000d0400") == Invalid(bad, 5)
+}
+
+@test
+fn points_to_the_last_extra_bit_of_a_repeat() {
+  # The last extra bit changes a run of 52 zeros to one of 116.
+  bad = BadBlock("a block repeats a code length past the last one")
+  assert unpack_hex("05c0010900000000906dfe9f92") == Fine(text("A"))
+  assert unpack_hex("05c0010900000000906dfe9f") == Invalid(Truncated, 12)
+  assert unpack_hex("05c0010900000000906dfe9f96") == Invalid(bad, 12)
+}
+
+@test
+fn requires_a_complete_code_for_code_lengths() {
+  # The code ends at the last bit of byte 3. It has no codeword or just one for symbol 16.
+  bad = BadBlock("the code of the code lengths leaves bit patterns without a meaning")
+  streams = ["05200000", "05200000aa", "05200200", "05200200aa"]
+  assert unpack_hex("052000") == Invalid(Truncated, 3)
+  assert streams.filter(|s| unpack_hex(s) != Invalid(bad, 3)) == []
 }
 
 # The lengths at which a cut `stream` is anything else than `Truncated`.

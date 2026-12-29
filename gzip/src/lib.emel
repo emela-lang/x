@@ -126,6 +126,7 @@ pub fn compress_with_header(data: Bytes, level: Level, header: Header) -> Bytes 
 
 ## The data of a gzip file, at most `limit` bytes: of all its members, one after another. Zeros
 ## between them and at the end are skipped, as they are what fills a block of a disk or a tape.
+## If only the first byte of the next member's `1f 8b` is left, the error is `Truncated`.
 ## Anything else there is `TrailingData`. The checksums and the sizes are checked.
 pub fn decompress(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooLarge {
   loop go(at: 0, left: limit, parts: []) {
@@ -303,7 +304,7 @@ fn written_header(level: Level, header: Header) -> Bytes {
     Best    -> 2
     Default -> 0
   }
-  Bytes.concat(
+  Deflate.joined(
     [
       MAGIC,
       bytes([8, flags]),
@@ -338,7 +339,7 @@ fn terminated(text: Option[String]) -> Bytes {
       if s.contains("\u{0}") {
         panic("a name or a comment in a gzip header cannot contain U+0000, which ends it")
       }
-      Bytes.encode_utf8(s).append(bytes([0]))
+      Deflate.joined([Bytes.encode_utf8(s), bytes([0])])
     }
   }
 }

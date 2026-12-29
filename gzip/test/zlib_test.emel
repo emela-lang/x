@@ -164,6 +164,8 @@ fn the_window_in_the_header_can_be_smaller_than_32768() {
   # Only the first two bytes differ. Both headers have a valid FCHECK.
   body = Bytes.concat([hex(["000080ff7f"]), filled(0, 32768), hex(["03deff0f00", "80030001"])])
   assert unpack(hex(["7801"]).append(body)) == Fine(filled(0, 32771))
-  assert unpack(hex(["081d"]).append(body))
-    == Invalid(BadBlock("a match goes back 32768 bytes, beyond the window of 256 bytes"), 32776)
+  small = hex(["081d"]).append(body)
+  assert unpack(small.slice(0, 32778)) == Invalid(Truncated, 32778)
+  assert unpack(small)
+    == Invalid(BadBlock("a match goes back 32768 bytes, beyond the window of 256 bytes"), 32778)
 }
