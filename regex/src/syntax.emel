@@ -1,0 +1,290 @@
+# The text of a pattern to its tree. The syntax is a subset of the patterns of ECMAScript with the
+# flag `u`: what is left out is an error, never read with another meaning.
+#
+# Characters are code points, written as numbers: 36 `$`, 40 `(`, 41 `)`, 42 `*`, 43 `+`, 44 `,`,
+# 45 `-`, 46 `.`, 58 `:`, 63 `?`, 91 `[`, 92 `\`, 93 `]`, 94 `^`, 123 `{`, 124 `|`, 125 `}`.
+
+## A pattern. `Chars` is one code point in any of the ranges, both ends included. `Group` 0 is the
+## whole match.
+pub enum Node {
+  Chars(ranges: List[(Int, Int)])
+  Start
+  End
+  Sequence(nodes: List[Node])
+  Choice(nodes: List[Node])
+  Repeat(node: Node, min: Int, max: Option[Int], greedy: Bool)
+  Group(node: Node, index: Int)
+} derive Eq, Show
+
+## Why a text is not a pattern, and the code point at which that was found, from 0.
+pub error Malformed(message: String, offset: Int) derive Eq, Show
+
+# The code points that are left, the offset of the first, and the number of groups opened so far.
+type Rest(cs: List[Int], at: Int, groups: Int)
+
+const LAST_CODE_POINT: Int = 0x10FFFF
+
+# The parser and the compiler recurse once for each level of parentheses.
+const MAX_DEPTH: Int = 200
+
+const MAX_COUNT: Int = 1000
+
+const DIGIT: List[(Int, Int)] = [(48, 57)]
+
+const WORD: List[(Int, Int)] = [(48, 57), (65, 90), (95, 95), (97, 122)]
+
+const SPACE: List[(Int, Int)] = [(9, 13), (32, 32)]
+
+const LINE_END: List[(Int, Int)] = [(10, 10), (13, 13), (0x2028, 0x2029)]
+
+## The tree of `pattern` and the number of its capturing groups.
+pub fn parse(pattern: String) -> (Node, Int) fails Malformed {
+  (node, rest) = choice(Rest(cs: pattern.code_points(), at: 0, groups: 0), 0, [])
+  if rest.cs.is_empty() {
+    (node, rest.groups)
+  } else {
+    fail Malformed(message: "unmatched `)`", offset: rest.at)
+  }
+}
+
+fn skip(r: Rest, n: Int) -> Rest {
+  Rest(cs: r.cs.drop(n), at: r.at + n, groups: r.groups)
+}
+
+fn choice(r: Rest, depth: Int, before: List[Node]) -> (Node, Rest) fails Malformed {
+  (node, after) = sequence(r, depth, [])
+  nodes = [node, ..before]
+  after.cs match {
+    [124, ..] -> choice(skip(after, 1), depth, nodes)
+    _ -> {
+      whole = nodes match {
+        [only] -> only
+        _      -> Choice(nodes.reverse())
+      }
+      (whole, after)
+    }
+  }
+}
+
+fn sequence(r: Rest, depth: Int, before: List[Node]) -> (Node, Rest) fails Malformed {
+  r.cs match {
+    []        -> (Sequence(before.reverse()), r)
+    [124, ..] -> (Sequence(before.reverse()), r)
+    [41, ..]  -> (Sequence(before.reverse()), r)
+    [94, ..]  -> sequence(skip(r, 1), depth, [Start, ..before])
+    [36, ..]  -> sequence(skip(r, 1), depth, [End, ..before])
+    _ -> {
+      (node, after) = atom(r, depth)
+      (repeated, last) = suffix(node, after)
+      sequence(last, depth, [repeated, ..before])
+    }
+  }
+}
+
+fn atom(r: Rest, depth: Int) -> (Node, Rest) fails Malformed {
+  r.cs match {
+    [40, 63, 58, ..] -> group(skip(r, 3), depth, r.at)
+    [40, 63, ..] -> fail Malformed(
+      message: "of the groups `(?`, only `(?:` is supported",
+      offset: r.at,
+    )
+    [40, ..] -> {
+      index = r.groups + 1
+      inside = Rest(cs: r.cs.drop(1), at: r.at + 1, groups: index)
+      (node, after) = group(inside, depth, r.at)
+      (Group(node, index), after)
+    }
+    [91, 94, ..] -> {
+      (ranges, after) = class(skip(r, 2), r.at, [])
+      (Chars(negate(ranges)), after)
+    }
+    [91, ..] -> {
+      (ranges, after) = class(skip(r, 1), r.at, [])
+      (Chars(ranges), after)
+    }
+    [46, ..] -> (Chars(negate(LINE_END)), skip(r, 1))
+    [92, ..] -> {
+      (ranges, after) = escaped(r, False)
+      (Chars(ranges), after)
+    }
+    [c, ..] -> if c == 42 || c == 43 || c == 63 || c == 123 {
+      fail Malformed(message: "nothing to repeat", offset: r.at)
+    } else if c == 93 || c == 125 {
+      fail Malformed(message: "`]` and `}` are written `\\]` and `\\}`", offset: r.at)
+    } else {
+      (Chars([(c, c)]), skip(r, 1))
+    }
+    []       -> fail Malformed(message: "unexpected end", offset: r.at)
+  }
+}
+
+# After `(` or `(?:`, which is at `opened`.
+fn group(r: Rest, depth: Int, opened: Int) -> (Node, Rest) fails Malformed {
+  if depth >= MAX_DEPTH {
+    fail Malformed(message: "more than #{MAX_DEPTH} levels of parentheses", offset: opened)
+  } else {
+    (node, after) = choice(r, depth + 1, [])
+    after.cs match {
+      [41, ..] -> (node, skip(after, 1))
+      _        -> fail Malformed(message: "unclosed `(`", offset: opened)
+    }
+  }
+}
+
+fn suffix(node: Node, r: Rest) -> (Node, Rest) fails Malformed {
+  r.cs match {
+    [42, ..]  -> lazy(node, 0, None, skip(r, 1))
+    [43, ..]  -> lazy(node, 1, None, skip(r, 1))
+    [63, ..]  -> lazy(node, 0, Some(1), skip(r, 1))
+    [123, ..] -> counted(node, r)
+    _         -> (node, r)
+  }
+}
+
+fn lazy(node: Node, min: Int, max: Option[Int], r: Rest) -> (Node, Rest) {
+  r.cs match {
+    [63, ..] -> (Repeat(node:, min:, max:, greedy: False), skip(r, 1))
+    _        -> (Repeat(node:, min:, max:, greedy: True), r)
+  }
+}
+
+# At the `{` of `{n}`, `{n,}` or `{n,m}`.
+fn counted(node: Node, r: Rest) -> (Node, Rest) fails Malformed {
+  (min, after) = count(skip(r, 1), r.at)
+  after.cs match {
+    [125, ..]     -> lazy(node, min, Some(min), skip(after, 1))
+    [44, 125, ..] -> lazy(node, min, None, skip(after, 2))
+    [44, ..] -> {
+      (max, last) = count(skip(after, 1), r.at)
+      last.cs match {
+        [125, ..] -> if max < min {
+          fail Malformed(message: "the counts are out of order", offset: r.at)
+        } else {
+          lazy(node, min, Some(max), skip(last, 1))
+        }
+        _ -> fail not_a_count(r.at)
+      }
+    }
+    _             -> fail not_a_count(r.at)
+  }
+}
+
+fn not_a_count(at: Int) -> Malformed {
+  Malformed(message: "expected `{n}`, `{n,}` or `{n,m}`", offset: at)
+}
+
+# At least one digit. The `{` is at `opened`.
+fn count(r: Rest, opened: Int) -> (Int, Rest) fails Malformed {
+  (n, after) = digits(r, opened, 0)
+  if after.at == r.at { fail not_a_count(opened) } else { (n, after) }
+}
+
+fn digits(r: Rest, opened: Int, n: Int) -> (Int, Rest) fails Malformed {
+  if n > MAX_COUNT {
+    fail Malformed(message: "a count is more than #{MAX_COUNT}", offset: opened)
+  } else {
+    r.cs match {
+      [c, ..] -> if in_ranges(c, DIGIT) {
+        digits(skip(r, 1), opened, n * 10 + c - 48)
+      } else {
+        (n, r)
+      }
+      [] -> (n, r)
+    }
+  }
+}
+
+# Inside a class whose `[` is at `opened`.
+fn class(r: Rest, opened: Int, found: List[(Int, Int)]) -> (List[(Int, Int)], Rest)
+  fails Malformed {
+  r.cs match {
+    [] -> fail Malformed(message: "unclosed `[`", offset: opened)
+    [93, ..] -> if found.is_empty() {
+      fail Malformed(message: "an empty class", offset: opened)
+    } else {
+      (found, skip(r, 1))
+    }
+    _ -> {
+      (from, after) = member(r)
+      after.cs match {
+        [45, 93, ..] -> class(after, opened, from.append(found))
+        [45, _, ..] -> {
+          (to, last) = member(skip(after, 1))
+          class(last, opened, [range(from, to, r.at), ..found])
+        }
+        _            -> class(after, opened, from.append(found))
+      }
+    }
+  }
+}
+
+fn member(r: Rest) -> (List[(Int, Int)], Rest) fails Malformed {
+  r.cs match {
+    [92, ..] -> escaped(r, True)
+    [c, ..]  -> ([(c, c)], skip(r, 1))
+    []       -> fail Malformed(message: "unexpected end", offset: r.at)
+  }
+}
+
+fn range(from: List[(Int, Int)], to: List[(Int, Int)], at: Int) -> (Int, Int) fails Malformed {
+  (from, to) match {
+    ([(a, b)], [(c, d)]) -> if a != b || c != d {
+      fail Malformed(message: "an end of a range is not one character", offset: at)
+    } else if c < a {
+      fail Malformed(message: "the ends of a range are out of order", offset: at)
+    } else {
+      (a, c)
+    }
+    _ -> fail Malformed(message: "an end of a range is not one character", offset: at)
+  }
+}
+
+# At a `\`.
+fn escaped(r: Rest, in_class: Bool) -> (List[(Int, Int)], Rest) fails Malformed {
+  r.cs match {
+    [_, c, ..] -> (escape_ranges(c, in_class, r.at), skip(r, 2))
+    _          -> fail Malformed(message: "nothing after `\\`", offset: r.at)
+  }
+}
+
+fn escape_ranges(c: Int, in_class: Bool, at: Int) -> List[(Int, Int)] fails Malformed {
+  c match {
+    100 -> DIGIT
+    68  -> negate(DIGIT)
+    119 -> WORD
+    87  -> negate(WORD)
+    115 -> SPACE
+    83  -> negate(SPACE)
+    116 -> [(9, 9)]
+    110 -> [(10, 10)]
+    118 -> [(11, 11)]
+    102 -> [(12, 12)]
+    114 -> [(13, 13)]
+    _ -> if "^$\\.*+?()[]{}|/".code_points().any(|x| x == c) || (in_class && c == 45) {
+      [(c, c)]
+    } else {
+      fail Malformed(message: "an unknown escape", offset: at)
+    }
+  }
+}
+
+## Whether `c` is in one of `ranges`.
+pub fn in_ranges(c: Int, ranges: List[(Int, Int)]) -> Bool {
+  ranges.any(|(lo, hi)| c >= lo && c <= hi)
+}
+
+fn negate(ranges: List[(Int, Int)]) -> List[(Int, Int)] {
+  gaps(ranges.sort(), 0, [])
+}
+
+# The ranges between those of `sorted`, from the code point `from`.
+fn gaps(sorted: List[(Int, Int)], from: Int, found: List[(Int, Int)]) -> List[(Int, Int)] {
+  sorted match {
+    [] -> if from <= LAST_CODE_POINT { [(from, LAST_CODE_POINT), ..found] } else { found }
+    [(lo, hi), ..rest] -> gaps(
+      rest,
+      Int.max(from, hi + 1),
+      if lo > from { [(from, lo - 1), ..found] } else { found },
+    )
+  }
+}

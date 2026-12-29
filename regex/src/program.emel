@@ -1,0 +1,106 @@
+# The tree of a pattern to the instructions that `Machine` runs.
+
+import Std.Array
+import Std.Array.{Array}
+import Syntax.{Node, Chars, Start, End, Sequence, Choice, Repeat, Group}
+
+## One instruction. After `One`, `Save`, `AtStart` and `AtEnd` the next one follows. `Split` goes to
+## both, and prefers `first`.
+pub enum Inst {
+  One(ranges: List[(Int, Int)])
+  Split(first: Int, second: Int)
+  Jump(to: Int)
+  Save(slot: Int)
+  AtStart
+  AtEnd
+  Accept
+}
+
+# The most instructions a program can have. A repeat with counts is written out as copies, so a
+# short pattern can ask for a very long program (`((a{1000}){1000}){1000}`).
+const MAX_SIZE: Int = 10000
+
+## The program of `node`, or `None` when it would be too long.
+pub fn from_node(node: Node) -> Option[Array[Inst]] {
+  whole = Group(node, 0)
+  if size(whole) >= MAX_SIZE {
+    None
+  } else {
+    Some(Array.from_list(emit(whole, 0).append([Accept])))
+  }
+}
+
+# The number of instructions of `node`. It stops growing at `MAX_SIZE`, so it does not overflow.
+fn size(node: Node) -> Int {
+  n = node match {
+    Chars(_)        -> 1
+    Start           -> 1
+    End             -> 1
+    Group(inner, _) -> size(inner) + 2
+    Sequence(nodes) -> nodes.fold(from: 0, f: |sum, x| Int.min(MAX_SIZE, sum + size(x)))
+    Choice(nodes)   -> nodes.fold(from: 0, f: |sum, x| Int.min(MAX_SIZE, sum + size(x) + 2))
+    Repeat(inner, min, max, _) -> {
+      one = size(inner)
+      max match {
+        None    -> min * one + one + 2
+        Some(m) -> min * one + (m - min) * (one + 1)
+      }
+    }
+  }
+  Int.min(MAX_SIZE, n)
+}
+
+# The instructions of `node`, the first of which is at `pc`.
+fn emit(node: Node, pc: Int) -> List[Inst] {
+  node match {
+    Chars(ranges)   -> [One(ranges)]
+    Start           -> [AtStart]
+    End             -> [AtEnd]
+    Group(inner, i) -> List.flatten([[Save(2 * i)], emit(inner, pc + 1), [Save(2 * i + 1)]])
+    Sequence(nodes) -> emit_all(nodes, pc, [])
+    Choice(nodes)   -> emit_choice(nodes, pc, pc + size(node), [])
+    Repeat(inner, min, max, greedy) -> {
+      one = size(inner)
+      needed = List.range(0, min).flat_map(|k| emit(inner, pc + k * one))
+      from = pc + min * one
+      max match {
+        None -> List.flatten(
+          [needed, [split(from + 1, from + one + 2, greedy)], emit(inner, from + 1), [Jump(from)]],
+        )
+        Some(m) -> {
+          end = from + (m - min) * (one + 1)
+          needed.append(
+            List.range(0, m - min).flat_map(|k| {
+              at = from + k * (one + 1)
+              [split(at + 1, end, greedy), ..emit(inner, at + 1)]
+            }),
+          )
+        }
+      }
+    }
+  }
+}
+
+# `done` holds the instructions of the nodes before, the last node first.
+fn emit_all(nodes: List[Node], pc: Int, done: List[List[Inst]]) -> List[Inst] {
+  nodes match {
+    []          -> List.flatten(done.reverse())
+    [x, ..rest] -> emit_all(rest, pc + size(x), [emit(x, pc), ..done])
+  }
+}
+
+fn emit_choice(nodes: List[Node], pc: Int, end: Int, done: List[List[Inst]]) -> List[Inst] {
+  nodes match {
+    [] -> List.flatten(done.reverse())
+    [x, ..rest] -> {
+      next = pc + size(x) + 2
+      # After the last node there is nothing else to try.
+      first = if rest.is_empty() { Jump(pc + 1) } else { Split(pc + 1, next) }
+      emit_choice(rest, next, end, [[first, ..emit(x, pc + 1).append([Jump(end)])], ..done])
+    }
+  }
+}
+
+fn split(body: Int, exit: Int, greedy: Bool) -> Inst {
+  if greedy { Split(body, exit) } else { Split(exit, body) }
+}

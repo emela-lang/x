@@ -1,0 +1,85 @@
+# Regular expressions. The time of a match grows in proportion to the length of the text, whatever
+# the pattern is, so no text can make a pattern take exponential time.
+#
+# ```emela
+# const VERSION: Regex = Regex.literal("^(\\d+)\\.(\\d+)$")
+#
+# VERSION.is_match("1.20")
+# ```
+
+import Std.Array
+import Std.Array.{Array}
+import Machine
+import Program
+import Program.{Inst}
+import Syntax
+import Syntax.{Malformed}
+
+## A pattern, ready to be matched. Made by `compile` or `literal`.
+pub opaque type Regex(pattern: String, program: Array[Inst], groups: Int)
+
+## A match, and the text on both sides of it: `before`, `text` and `after` joined are the whole
+## text. `groups` has one element for each `( )` of the pattern, in the order of the `(`: what it
+## matched last, or `None` if it took no part in the match.
+pub type Match(before: String, text: String, after: String, groups: List[Option[String]])
+  derive Eq, Show
+
+## The text is not a pattern. `offset` is the code point at which that was found, from 0.
+pub error SyntaxError(message: String, offset: Int) derive Eq, Show
+
+## The regular expression written as `pattern`. For patterns that come from outside the program.
+pub fn compile(pattern: String) -> Regex fails SyntaxError {
+  (node, groups) = Syntax.parse(pattern) escape {
+    Malformed(message:, offset:) -> fail SyntaxError(message:, offset:)
+  }
+  Program.from_node(node) match {
+    Some(program) -> Regex(pattern:, program:, groups:)
+    None          -> fail SyntaxError(message: "the pattern is too large", offset: 0)
+  }
+}
+
+## The regular expression written as `pattern`. A defect if `compile` fails. For patterns written in
+## the program (`const DIGITS: Regex = Regex.literal("\\d+")`).
+pub fn literal(pattern: String) -> Regex {
+  compile(pattern) escape {
+    SyntaxError(message:, offset:) -> panic(
+      "Regex.literal was given #{inspect(pattern)}: #{message} at #{offset}",
+    )
+  }
+}
+
+## The pattern that `re` was made from.
+pub fn to_string(re: Regex) -> String {
+  re.pattern
+}
+
+## Whether `re` matches somewhere in `s`. To match all of `s`, write `^(?:...)$`.
+pub fn is_match(re: Regex, s: String) -> Bool {
+  Machine.is_match(re.program, s.code_points())
+}
+
+## The leftmost match of `re` in `s`.
+pub fn find(re: Regex, s: String) -> Option[Match] {
+  text = s.code_points()
+  Machine.search(re.program, text, 2 * re.groups + 2) |> Option.map(|saved| {
+    all = Array.from_list(text)
+    from = saved.get(0).or(0)
+    to = saved.get(1).or(0)
+    Match(
+      before: part(all, 0, from),
+      text: part(all, from, to),
+      after: part(all, to, all.size()),
+      groups: List.range(1, re.groups + 1).map(|i| group(all, saved, i)),
+    )
+  })
+}
+
+fn group(all: Array[Int], saved: Array[Int], index: Int) -> Option[String] {
+  from = saved.get(2 * index).or(-1)
+  to = saved.get(2 * index + 1).or(-1)
+  if from < 0 || to < 0 { None } else { Some(part(all, from, to)) }
+}
+
+fn part(all: Array[Int], from: Int, to: Int) -> String {
+  String.concat(all.slice(from, to).to_list().filter_map(String.from_code_point))
+}
