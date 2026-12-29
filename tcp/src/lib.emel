@@ -1324,8 +1324,11 @@ handler TestTcp(
         wires.update(|w| Wires(doors: w.doors.remove(listener.serial), ..w))
         door.ready.each(|conn| {
           side_of(conn.serial) match {
-            Some(side) -> change_side(side.other, |other| Side(broken: True, ..other))
-            None       -> ()
+            Some(side) where !side.cut -> change_side(
+              side.other,
+              |other| Side(broken: True, ..other),
+            )
+            _ -> ()
           }
           leave(conn.serial)
         })
@@ -1416,10 +1419,13 @@ handler TestTcp(
   fn cut(conn) {
     check_owner(conn.owner, 0, "connection")
     side_of(conn.serial) match {
-      Some(side) where !side.cut -> {
-        unread = side_of(side.other).map(|other| Bytes.size(other.arrived)).or(0)
-        put_side(Side(cut: True, void: unread, ..side))
-        change_side(side.other, |other| Side(cut: True, void: Bytes.size(side.arrived), ..other))
+      Some(side) where !side.cut -> side_of(side.other) match {
+        Some(other) -> {
+          put_side(Side(cut: True, void: Bytes.size(other.arrived), ..side))
+          put_side(Side(cut: True, void: Bytes.size(side.arrived), ..other))
+        }
+        # The other end is gone, and this one can know.
+        None -> ()
       }
       _ -> ()
     }

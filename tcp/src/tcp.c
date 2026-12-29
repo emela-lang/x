@@ -60,6 +60,8 @@ enum {
 #define SCRATCH 65536
 /* Received bytes up to this size are copied out, so that the scratch buffer is kept. */
 #define SMALL 4096
+/* A delimiter up to this size is kept after its read, for the next one to go on searching. */
+#define SOUGHT 64
 /* How long one address of a name may take before the next one is tried. */
 #define NEXT_ADDRESS_MS 250
 /* How long `accept` waits when the system has no memory or descriptor to give. */
@@ -142,9 +144,15 @@ struct tcp_end {
   size_t start;
   size_t stop;
   size_t room;
+  /* The search for a delimiter: how many of these bytes it has seen, and how many of the last
+   * ones begin the delimiter. */
   size_t scanned;
   size_t matched;
   uint32_t *prefix;
+  /* The delimiter it is for. The size is 0 for one longer than SOUGHT, which only the read that
+   * runs knows. */
+  uint8_t sought[SOUGHT];
+  size_t sought_size;
   bool reading;
   bool ended;   /* the peer has finished */
   bool broken;  /* a write found that the peer reset the connection: no end is a clean one */
@@ -907,13 +915,18 @@ bool emela_x_tcp_start_read(void *registry, int32_t slot, int64_t serial) {
   return true;
 }
 
+static void tcp_forget_search(tcp_end *c) {
+  c->scanned = c->matched = 0;
+  c->sought_size = 0;
+  free(c->prefix);
+  c->prefix = NULL;
+}
+
 void emela_x_tcp_end_read(void *registry, int32_t slot, int64_t serial) {
   tcp_end *c = tcp_find(registry, slot, serial);
   if (c == NULL) return;
   c->reading = false;
-  c->scanned = c->matched = 0;
-  free(c->prefix);
-  c->prefix = NULL;
+  if (c->sought_size == 0) tcp_forget_search(c);
 }
 
 static void tcp_append(tcp_end *c, const uint8_t *data, size_t size) {
@@ -981,6 +994,7 @@ static int tcp_give(tcp_end *c, size_t size, size_t skip) {
     tcp_give_copy(c->registry, c->in + c->start, size);
   }
   c->start += size + skip;
+  c->scanned = c->matched = 0;
   if (c->start == c->stop) {
     free(c->in);
     c->in = NULL;
@@ -1031,12 +1045,23 @@ static uint32_t *tcp_prefixes(const uint8_t *delimiter, size_t length) {
   return prefix;
 }
 
-/* One Reader uses the same delimiter until end_read. Of the bytes scanned, the last
- * `matched` are the longest prefix of the delimiter that still fits. */
+/* The search goes on where the last one stopped if it is for the same delimiter: also in a later
+ * read, as after a timeout. One read uses the same delimiter to its end. */
+static void tcp_seek(tcp_end *c, const uint8_t *delimiter, size_t length) {
+  if (length > SOUGHT) {
+    if (c->sought_size > 0) tcp_forget_search(c);
+  } else if (c->sought_size != length || memcmp(c->sought, delimiter, length) != 0) {
+    tcp_forget_search(c);
+    memcpy(c->sought, delimiter, length);
+    c->sought_size = length;
+  }
+}
+
+/* The start of the delimiter, or of the last bytes that may begin it. */
 static size_t tcp_search(tcp_end *c, const uint8_t *delimiter, size_t length) {
   const uint8_t *data = c->in + c->start;
   size_t size = c->stop - c->start;
-  while (c->scanned < size) {
+  while (c->matched < length && c->scanned < size) {
     if (c->matched == 0) {
       const uint8_t *p = memchr(data + c->scanned, delimiter[0], size - c->scanned);
       if (p == NULL) return c->scanned = size;
@@ -1048,7 +1073,6 @@ static size_t tcp_search(tcp_end *c, const uint8_t *delimiter, size_t length) {
       c->matched = c->prefix[c->matched - 1];
     }
     if (byte == delimiter[c->matched]) c->matched++;
-    if (c->matched == length) break;
   }
   return c->scanned - c->matched;
 }
@@ -1059,6 +1083,7 @@ int32_t emela_x_tcp_take_until(void *registry, int32_t slot, int64_t serial,
   tcp_end *c = tcp_find(r, slot, serial);
   size_t most = (size_t)max;
   if (c == NULL) return CLOSED;
+  tcp_seek(c, delimiter, length);
   for (;;) {
     size_t held = c->stop - c->start;
     size_t got = 0;

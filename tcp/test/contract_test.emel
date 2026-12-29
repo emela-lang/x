@@ -328,6 +328,48 @@ fn a_timeout_of_a_read_loses_nothing() {
 }
 
 @test
+fn a_search_for_a_delimiter_goes_on_after_a_timeout() {
+  on_both(|| {
+    end = text("\r\n")
+    (_, got) = pair(
+      |conn| {
+        ["ab\r", "\ncd", ";e\r", "\nfgh\r\nij\r", "\n"].each(|part| {
+          assert conn.read_exact(1) == Some(text("."))
+          conn.write(text(part))
+        })
+      },
+      |conn| {
+        # Lets the next part come.
+        next = || conn.write(text("."))
+        unfinished = || {
+          assert Task.timeout(20, || conn.read_until(end, 100)) == None
+        }
+        next()
+        unfinished()
+        next()
+        ab = conn.read_until(end, 100)
+        unfinished()
+        c = conn.read(1)
+        next()
+        unfinished()
+        d = conn.read_until(text(";"), 100)
+        unfinished()
+        next()
+        e = conn.read_until(end, 100)
+        over = conn.read_until(end, 2) escape {
+          LineTooLong(max:) -> Some(text("over #{max}"))
+        }
+        fgh = conn.read_until(end, 3)
+        unfinished()
+        next()
+        [ab, c, d, e, over, fgh, conn.read_until(end, 100)]
+      },
+    )
+    assert got == ["ab", "c", "d", "e", "over 2", "fgh", "ij"].map(|part| Some(text(part)))
+  })
+}
+
+@test
 fn a_write_waits_for_a_peer_that_does_not_read() {
   on_both_large(|| {
     clock <- Clock

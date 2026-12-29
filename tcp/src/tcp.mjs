@@ -63,6 +63,8 @@ const OVER = new Set([
 
 /** How many bytes a connection buffers before its socket is paused, unless a read wants more. */
 const HIGH = 64 * 1024;
+// A delimiter up to this size is kept after its read, for the next one to go on searching.
+const SOUGHT = 64;
 
 let registries = 0n;
 let serials = 0n;
@@ -241,6 +243,7 @@ export function startListen(registry, host, port, backlog, keepAlive) {
   l.server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true, ...keep(keepAlive) });
   l.server.on("connection", (socket) => {
     // Node accepts whatever arrives, so the limit of the line is kept here.
+    if (l.ready.length >= backlog) l.ready = l.ready.filter(present);
     if (l.closed || l.ready.length >= backlog) {
       socket.destroy();
       return;
@@ -299,16 +302,20 @@ export const portOf = (registry, slot, far) => endOf(registry.slots[slot], far).
 
 // ---- Accepting ----
 
+/** Whether the client of a socket in the line is still there. No event tells that it gave up
+ * while the socket is paused. */
+function present(socket) {
+  if (!socket.destroyed && socket.remoteAddress !== undefined) return true;
+  socket.destroy();
+  return false;
+}
+
 export function takeConnection(registry, slot, serial) {
   const l = find(registry, slot, serial);
   if (l === undefined) return -2;
   while (l.ready.length > 0) {
     const socket = l.ready.shift();
-    // The client gave up before it was accepted.
-    if (socket.destroyed || socket.remoteAddress === undefined) {
-      socket.destroy();
-      continue;
-    }
+    if (!present(socket)) continue;
     const c = connection(registry, socket);
     socket.removeAllListeners("error");
     keepEnds(c);
@@ -341,9 +348,14 @@ function connection(registry, socket) {
     want: HIGH,
     // How many bytes there were when a read last found too few.
     seen: 0,
+    // The search for a delimiter: how many of these bytes it has seen, and how many of the last
+    // ones begin the delimiter.
     scanned: 0,
     matched: 0,
     prefix: undefined,
+    // The delimiter it is for, or undefined for one longer than SOUGHT, which only the read that
+    // runs knows.
+    sought: undefined,
     ended: false,
     over: undefined,
     reading: false,
@@ -404,6 +416,8 @@ function give(c, n, skip) {
   // A slice is enough: `append` writes only after `end`, or into a new buffer.
   c.registry.taken = c.buffer.subarray(c.start, c.start + n);
   c.start += n + skip;
+  c.scanned = 0;
+  c.matched = 0;
   if (c.start === c.end) c.buffer = undefined;
   c.want = HIGH;
   if (c.socket.isPaused() && c.end - c.start < HIGH && !c.ended && c.over === undefined) c.socket.resume();
@@ -439,8 +453,25 @@ function prefixes(delimiter) {
   return prefix;
 }
 
-/** One Reader uses the same delimiter until endRead. Of the bytes scanned, the last
- * `matched` are the longest prefix of the delimiter that still fits. */
+function forgetSearch(c) {
+  c.scanned = 0;
+  c.matched = 0;
+  c.prefix = undefined;
+  c.sought = undefined;
+}
+
+/** The search goes on where the last one stopped if it is for the same delimiter: also in a later
+ * read, as after a timeout. One read uses the same delimiter to its end. */
+function seek(c, delimiter) {
+  if (delimiter.length > SOUGHT) {
+    if (c.sought !== undefined) forgetSearch(c);
+  } else if (c.sought?.length !== delimiter.length || c.sought.some((byte, i) => byte !== delimiter[i])) {
+    forgetSearch(c);
+    c.sought = Uint8Array.from(delimiter);
+  }
+}
+
+/** The start of the delimiter, or of the last bytes that may begin it. */
 function search(c, delimiter) {
   const size = c.end - c.start;
   if (delimiter.length === 1) {
@@ -448,14 +479,13 @@ function search(c, delimiter) {
     if (at >= 0) return at;
     return (c.scanned = size);
   }
-  while (c.scanned < size) {
+  while (c.matched < delimiter.length && c.scanned < size) {
     const byte = c.buffer[c.start + c.scanned++];
     while (c.matched > 0 && byte !== delimiter[c.matched]) {
       c.prefix ??= prefixes(delimiter);
       c.matched = c.prefix[c.matched - 1];
     }
     if (byte === delimiter[c.matched]) c.matched++;
-    if (c.matched === delimiter.length) break;
   }
   return c.scanned - c.matched;
 }
@@ -463,6 +493,7 @@ function search(c, delimiter) {
 export function takeUntil(registry, slot, serial, delimiter, max) {
   const c = find(registry, slot, serial);
   if (c === undefined) return CLOSED;
+  seek(c, delimiter);
   const size = c.end - c.start;
   if (size > 0) {
     const at = search(c, delimiter);
@@ -490,9 +521,7 @@ export function endRead(registry, slot, serial) {
   const c = find(registry, slot, serial);
   if (c === undefined) return;
   c.reading = false;
-  c.scanned = 0;
-  c.matched = 0;
-  c.prefix = undefined;
+  if (c.sought === undefined) forgetSearch(c);
   // An interrupted long read must not leave a multi-gigabyte receive window.
   c.want = HIGH;
   if (c.end - c.start >= HIGH) c.socket.pause();

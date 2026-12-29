@@ -230,6 +230,38 @@ fn a_cut_keeps_a_full_window_full() {
 }
 
 @test
+fn a_cut_client_does_not_hear_that_the_listener_stopped() {
+  with SystemClock {
+    Lib.with_test_network(10, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      client.cut()
+      listener.stop()
+      assert Task.timeout(20, || client.read(1)) == None
+    })
+  }
+}
+
+@test
+fn a_cut_after_the_peer_is_gone_changes_nothing() {
+  Lib.with_test_network(10, || {
+    listener = Lib.listen("localhost", 7000)
+    client = Lib.connect("localhost", 7000)
+    (listener.accept() |> Option.or_fail(Silent(peer: "nobody"))).close()
+    assert client.read(1) == None
+    writes = || {
+      client.write(text("x"))
+      "written"
+    } escape {
+      ConnectionClosed(..) -> "closed"
+    }
+    before = writes()
+    client.cut()
+    assert (before, writes()) == ("closed", "closed")
+  })
+}
+
+@test
 fn a_long_delimiter_arrives_one_byte_at_a_time() {
   with SystemClock {
     clock <- Clock
