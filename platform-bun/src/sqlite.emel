@@ -57,19 +57,6 @@ fn outcome_ok(o: HostOutcome) -> Bool uses {}
 @external(js, "./sqlite.mjs", "result")
 fn outcome_result(o: HostOutcome) -> String uses {}
 
-## Whether a transaction that began has yet to be ended.
-@external
-type Pending
-
-@external(js, "./sqlite.mjs", "nonePending")
-fn none_pending() -> Pending uses {}
-
-@external(js, "./sqlite.mjs", "isPending")
-fn is_pending(p: Pending) -> Bool uses {}
-
-@external(js, "./sqlite.mjs", "setPending")
-fn set_pending(p: Pending, value: Bool) -> () uses {}
-
 ## The database in the file `path` (created if it does not exist), or a new one in memory for
 ## `:memory:`. The connection is opened by the `with` and closed when it ends; an open transaction
 ## is rolled back then.
@@ -107,37 +94,30 @@ pub handler BunSqlite(db: Connection): Sql {
 ## by the statements `begin`, `commit` and `rollback`. SQLite refuses `begin` inside an open
 ## transaction, so `Sql.transaction` inside another fails with SqlError.
 ##
-## It also fails while another task that uses the same `with` has not ended its transaction,
-## although SQLite may have closed it by itself, as `insert or rollback` does. The `rollback` of
-## that task would take back what a new transaction has written.
-pub handler BunSqliteTransaction(pending: Pending): Transaction {
-  init() {
-    BunSqliteTransaction(pending: none_pending())
-  }
+## It also fails while another task on the same connection has not ended its transaction, although
+## SQLite may have closed it by itself, as `insert or rollback` does. Otherwise the end of the first
+## transaction would be the end of the second. A task that calls `begin` itself has to call `commit`
+## or `rollback`, whatever happens in between, and `rollback` when `commit` fails.
+pub handler BunSqliteTransaction: Transaction {
   suspend fn begin(resume) {
-    if is_pending(self.pending) {
-      # The message of SQLite when it has not closed the transaction.
-      fail SqlError(message: "cannot start a transaction within a transaction")
-    }
     run("begin")
-    set_pending(self.pending, True)
     resume(())
   }
   suspend fn commit(resume) {
     run("commit")
-    set_pending(self.pending, False)
     resume(())
   }
   suspend fn rollback(resume) {
-    set_pending(self.pending, False)
     run("rollback")
     resume(())
   }
 }
 
-fn run(text: String) -> () fails SqlError uses { Sql } {
+# The comment tells the host that the statement is from this handler (`transactionWord` in
+# sqlite.mjs) and not one that the program wrote, for which nothing is remembered.
+fn run(word: String) -> () fails SqlError uses { Sql } {
   sql <- Sql
-  sql.execute(Statement(text:, params: []))
+  sql.execute(Statement(text: "#{word} /* BunSqliteTransaction */", params: []))
   ()
 }
 

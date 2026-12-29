@@ -1,9 +1,11 @@
 # Run with Bun: `EMELA_JS_HOST=bun emela test`.
 
 import Std.Bytes.{Bytes}
+import Std.Deferred.{Deferred}
 import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Bool, Items, Binary}
 import Std.Dynamic.Number
 import Std.Json
+import Std.Task.{Task}
 import Sql
 import Sql.{Sql, SqlError, Statement, Transaction}
 import Sqlite.{BunSqlite, BunSqliteTransaction}
@@ -298,8 +300,7 @@ fn a_transaction_does_not_nest() {
   assert message == "cannot start a transaction within a transaction"
 }
 
-fn refusal(run: fn() -> () fails SqlError uses { Transaction }) -> Option[String]
-  uses { Transaction } {
+fn refusal[R](run: fn() -> () fails SqlError uses { R }) -> Option[String] uses { R } {
   {
     run()
     None
@@ -321,6 +322,105 @@ fn a_transaction_that_sqlite_closed_still_has_to_be_ended() {
     assert refusal(|| tx.begin()) == Some("cannot start a transaction within a transaction")
     assert refusal(|| tx.rollback()) == Some("cannot rollback - no transaction is active")
     Sql.transaction(|| Sql.execute("insert into notes (body) values ('kept')", []))
+    bodies()
+  }
+  assert after == ["kept"]
+}
+
+# Two inserts, with the second of which SQLite closes the transaction by itself.
+fn close_the_transaction() -> () fails SqlError uses { Sql } {
+  Sql.execute("insert into notes (id, body) values (1, 'dropped')", [])
+  Sql.execute("insert or rollback into notes (id, body) values (1, 'closes')", []) escape {
+    SqlError(..) -> 0
+  }
+  ()
+}
+
+fn keep(body: String) -> () fails SqlError uses { Sql, Transaction } {
+  Sql.transaction(|| Sql.execute("insert into notes (body) values (?)", [Text(body)]))
+  ()
+}
+
+@test
+fn a_transaction_follows_one_whose_commit_failed() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    assert refusal(|| Sql.transaction(close_the_transaction))
+      == Some("cannot commit - no transaction is active")
+    keep("a")
+    keep("b")
+    bodies()
+  }
+  assert after == ["a", "b"]
+}
+
+@test
+fn a_transaction_follows_one_that_was_interrupted() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    [close_the_transaction, keep_open].each(|body| {
+      with ready = Deferred[()], group = Task.Group {
+        _ = group.start(|| {
+          Sql.transaction(|| {
+            body()
+            ready.complete(())
+            with never = Deferred[()] { never.await() }
+          })
+        })
+        ready.await()
+      }
+    })
+    keep("a")
+    bodies()
+  }
+  assert after == ["a"]
+}
+
+fn keep_open() -> () fails SqlError uses { Sql } {
+  Sql.execute("insert into notes (body) values ('dropped')", [])
+  ()
+}
+
+# Each task has its own BunSqliteTransaction, and they share the connection.
+@test
+fn a_transaction_that_sqlite_closed_is_known_to_the_whole_connection() {
+  (told, after) = with BunSqlite(path: ":memory:") {
+    setup()
+    with closed = Deferred[()], told = Deferred[Option[String]], group = Task.Group {
+      first = group.start(|| {
+        with BunSqliteTransaction {
+          refusal(|| {
+            Sql.transaction(|| {
+              close_the_transaction()
+              closed.complete(())
+              told.await()
+              ()
+            })
+          })
+        }
+      })
+      closed.await()
+      with BunSqliteTransaction {
+        told.complete(refusal(|| keep("too early")))
+        assert first.join() == Some("cannot commit - no transaction is active")
+        keep("kept")
+      }
+      (told.await(), bodies())
+    }
+  }
+  assert told == Some("cannot start a transaction within a transaction")
+  assert after == ["kept"]
+}
+
+@test
+fn a_transaction_written_by_hand_is_as_sqlite_has_it() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("begin", [])
+    close_the_transaction()
+    Sql.execute("begin", [])
+    Sql.execute("insert into notes (body) values ('kept')", [])
+    Sql.execute("commit", [])
     bodies()
   }
   assert after == ["kept"]

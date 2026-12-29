@@ -102,8 +102,30 @@ export function query(db, json) {
   });
 }
 
+// The connections on which BunSqliteTransaction began a transaction that it has yet to end. SQLite
+// can close one by itself (`insert or rollback`), and would then let another task begin; the
+// `commit` or `rollback` of the first task would end that transaction.
+const begun = new WeakSet();
+
+// `begin`, `commit` or `rollback` for a statement of BunSqliteTransaction, which has this comment.
+const transactionWord = (text) => /^(\w+) \/\* BunSqliteTransaction \*\//.exec(text)?.[1];
+
 export function execute(db, json) {
-  return outcome(() => String(changes(db, JSON.parse(json))));
+  return outcome(() => {
+    const s = JSON.parse(json);
+    const word = transactionWord(s.text);
+    if (word === "begin" && begun.has(db)) {
+      // The message of SQLite when it has not closed the transaction.
+      throw new Error("cannot start a transaction within a transaction");
+    }
+    // A `rollback` ends it also when it fails, as it does if SQLite has closed the transaction. After
+    // a `commit` that fails, a `rollback` comes.
+    if (word === "rollback") begun.delete(db);
+    const count = changes(db, s);
+    if (word === "begin") begun.add(db);
+    if (word === "commit") begun.delete(db);
+    return String(count);
+  });
 }
 
 export function batch(db, json) {
@@ -115,10 +137,3 @@ export function batch(db, json) {
 
 export const ok = (o) => o.ok;
 export const result = (o) => o.value;
-
-// Whether a transaction that began has yet to be ended.
-export const nonePending = () => ({ value: false });
-export const isPending = (p) => p.value;
-export function setPending(p, value) {
-  p.value = value;
-}
