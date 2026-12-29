@@ -1,5 +1,7 @@
 import Std.Dynamic
 import Std.Dynamic.{Decode, DecodeError, DecodeErrors, Text, Bool, Segment, Key, Index}
+import Std.Dynamic.Number
+import Std.Dynamic.Presence.{Presence, Absent, Null, Present}
 import Std.Map.{Map}
 import Std.Shape.{Shape, Shaped, Annotated}
 import Lib.{Redacted}
@@ -60,6 +62,114 @@ fn a_failure_does_not_hold_the_keys_of_the_value() {
     DecodeErrors(errors:) -> errors
   }
   assert every.map(|e| e.path) == [[Key("<redacted>"), Index(1)]]
+}
+
+type Child(a: Int, b: Bool) derive Decode
+type Nested(tokens: Redacted[Map[String, List[Child]]]) derive Decode
+
+@test
+fn nested_failures_keep_the_outer_name_indices_and_order() {
+  good = Dynamic.object([("a", Dynamic.Number(Number.from_int(0))), ("b", Bool(True))])
+  bad = Dynamic.object([("a", Text("z")), ("b", Dynamic.Number(Number.from_int(42)))])
+  tokens = Dynamic.object(
+    [("x", Dynamic.Items([good, bad])), ("y", Dynamic.Items([Dynamic.object([])]))],
+  )
+  d = Dynamic.object([("tokens", tokens)])
+  every: List[DecodeError] = {
+    n: Nested = Decode.from_dynamic_all(d)
+    _ = n
+    []
+  } escape {
+    DecodeErrors(errors:) -> errors
+  }
+  x = [Key("tokens"), Key("<redacted>"), Index(1), Key("<redacted>")]
+  y = [Key("tokens"), Key("<redacted>"), Index(0), Key("<redacted>")]
+  assert every.map(|e| (e.path, e.expected))
+    == [(x, "number"), (x, "bool"), (y, "number"), (y, "bool")]
+}
+
+type Field[A](token: A) derive Decode
+
+fn check_field[A: Decode + Eq](d: Dynamic.Dynamic, expected: A) -> () {
+  plain: Field[A] = Decode.from_dynamic(d) escape { DecodeError(..) -> panic("failed") }
+  wrapped: Field[Redacted[A]] = Decode.from_dynamic(d) escape { DecodeError(..) -> panic("failed") }
+  plain_all: Field[A] = Decode.from_dynamic_all(d) escape { DecodeErrors(..) -> panic("failed") }
+  wrapped_all: Field[Redacted[A]] = Decode.from_dynamic_all(d) escape {
+    DecodeErrors(..) -> panic("failed")
+  }
+  assert plain.token == expected
+  assert plain_all.token == expected
+  assert (wrapped.token.reveal(), wrapped_all.token.reveal()) == (plain.token, plain_all.token)
+}
+
+@test
+fn presence_tells_a_missing_field_from_null() {
+  missing: Presence[String] = Absent
+  null: Presence[String] = Null
+  check_field(Dynamic.object([]), missing)
+  check_field(Dynamic.object([("token", Dynamic.Null)]), null)
+  check_field(Dynamic.object([("token", Text("ok"))]), Present("ok"))
+}
+
+@test
+fn option_reads_a_missing_field_and_null_as_none() {
+  none: Option[String] = None
+  check_field(Dynamic.object([]), none)
+  check_field(Dynamic.object([("token", Dynamic.Null)]), none)
+  check_field(Dynamic.object([("token", Text("ok"))]), Some("ok"))
+}
+
+type Token(value: Int)
+
+impl Token: Decode {
+  fn from_dynamic(d) {
+    name: String = Dynamic.field(d, "name", Decode.from_dynamic)
+    value: Int = Dynamic.field(d, name, Decode.from_dynamic) escape {
+      DecodeError(actual:, path:, ..) -> fail DecodeError(
+        expected: "integer for #{name}",
+        actual:,
+        path:,
+      )
+    }
+    Token(value:)
+  }
+
+  fn from_absent() {
+    fail DecodeError(expected: "token", actual: Text("hunter2"), path: [Key("secret"), Index(1)])
+  }
+}
+
+@test
+fn a_custom_decoder_keeps_its_expected_text() {
+  d = Dynamic.object([("name", Text("blue")), ("blue", Text("x"))])
+  first = {
+    t: Redacted[Token] = Decode.from_dynamic(d)
+    _ = t
+    ""
+  } escape {
+    DecodeError(expected:, ..) -> expected
+  }
+  assert first == "integer for blue"
+  every: List[DecodeError] = {
+    t: Redacted[Token] = Decode.from_dynamic_all(d)
+    _ = t
+    []
+  } escape {
+    DecodeErrors(errors:) -> errors
+  }
+  assert every.map(|e| e.expected) == ["integer for blue"]
+}
+
+@test
+fn a_failure_of_from_absent_hides_the_value_and_names() {
+  found = {
+    t: Redacted[Token] = Decode.from_absent()
+    _ = t
+    None
+  } escape {
+    DecodeError(expected:, actual:, path:) -> Some((expected, actual, path))
+  }
+  assert found == Some(("token", Text("<redacted>"), [Key("<redacted>"), Index(1)]))
 }
 
 @test

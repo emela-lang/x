@@ -33,26 +33,28 @@ impl Redacted[A]: Show {
   fn show(self) { "<redacted>" }
 }
 
-## Reads as `A` does. A failure keeps the kind of the value it found, but not the value, nor the
-## names in the path inside it: they may be the keys of a Map.
+## Reads as `A` does, even when a field is missing. A failure keeps the kind of `actual` and
+## hides its value and the names in the path inside it, which may be the keys of a Map.
+## It keeps `expected` as the `Decode` of `A` wrote it. When writing a `Decode` by hand, do not
+## put the value you read in `expected`.
 impl Redacted[A: Decode]: Decode {
   fn from_dynamic(d) {
     make(Decode.from_dynamic(d)) escape {
-      DecodeError(expected:, actual:, path:) -> fail DecodeError(
-        expected:,
-        actual: hide(actual),
-        path: path.map(hide_name),
-      )
+      DecodeError(expected:, actual:, path:) -> fail hide_error(expected, actual, path)
     }
   }
 
   fn from_dynamic_all(d) {
     make(Decode.from_dynamic_all(d)) escape {
       DecodeErrors(errors:) -> fail DecodeErrors(
-        errors: errors.map(|e| {
-          DecodeError(expected: e.expected, actual: hide(e.actual), path: e.path.map(hide_name))
-        }),
+        errors: errors.map(|e| hide_error(e.expected, e.actual, e.path)),
       )
+    }
+  }
+
+  fn from_absent() {
+    make(Decode.from_absent()) escape {
+      DecodeError(expected:, actual:, path:) -> fail hide_error(expected, actual, path)
     }
   }
 }
@@ -64,6 +66,10 @@ impl Redacted[A: Shaped]: Shaped {
     inner: Option[A] = None
     Shaped.shape_in(inner, visiting).annotate("writeOnly", Bool(True))
   }
+}
+
+fn hide_error(expected: String, actual: Dynamic, path: List[Segment]) -> DecodeError {
+  DecodeError(expected:, actual: hide(actual), path: path.map(hide_name))
 }
 
 # A value of the same kind as `d`, with nothing of `d` in it.
