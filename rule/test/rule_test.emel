@@ -172,6 +172,37 @@ fn negative_item_counts_on_their_own() {
 }
 
 @test
+fn a_negative_minimum_also_tidies_the_notes_already_there() {
+  twice = Annotated(shape: String, notes: [("min_length", number(5)), ("min_length", number(1))])
+  assert Lib.annotate(twice, [Lib.min_length(-1)]) == Shape.min_length(String, 5)
+  assert Lib.annotate(Shape.min_length(String, -2), [Lib.min_length(-1)]) == String
+  lower: Rule[List[Int]] = Lib.min_items(-1)
+  assert Lib.annotate(Shape.min_items(List(Int), -2), [lower]) == List(Int)
+}
+
+@test
+fn a_negative_maximum_keeps_a_stricter_minimum() {
+  assert Lib.annotate(Shape.min_length(String, 5), [Lib.max_length(-1)])
+    == (String |> Shape.max_length(0) |> Shape.min_length(5))
+  assert Lib.annotate(Shape.max_length(String, -3), [Lib.max_length(2)])
+    == (String |> Shape.max_length(0) |> Shape.min_length(1))
+}
+
+@test
+fn a_shape_can_have_many_layers_of_notes() {
+  layers = |notes| {
+    List.range(0, 10000).fold(from: Int, f: |shape, _| Annotated(shape:, notes:))
+  }
+  bounds = layers([("minimum", number(5))])
+  assert Lib.annotate(bounds, [Lib.at_least(1)]) == Shape.minimum(Int, 5)
+  kept = Lib.annotate(layers([("minimum", number(5)), ("x", number(0))]), [Lib.at_least(1)])
+  assert kept match {
+    Annotated(shape: _, notes:) -> notes == [("x", number(0)), ("minimum", number(5))]
+    _                           -> False
+  }
+}
+
+@test
 fn bounds_are_not_rounded_to_float() {
   low = Int |> Shape.annotate("minimum", Number(Number.parse("0.99999999999999999")))
   high = Int |> Shape.annotate("maximum", Number(Number.parse("1.00000000000000001")))

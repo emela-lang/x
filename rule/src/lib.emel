@@ -45,7 +45,7 @@ pub fn at_most(n: Int) -> Rule[Int] {
 pub fn min_length(n: Int) -> Rule[String] {
   Rule(
     holds: |s| code_point_length(s) >= n,
-    describe: |s| if n < 0 { s } else { bound(s, "min_length", n, Int.max) },
+    describe: |s| min_size(s, "min_length", n),
     text: "at least #{n} characters",
   )
 }
@@ -63,7 +63,7 @@ pub fn max_length(n: Int) -> Rule[String] {
 pub fn min_items[A](n: Int) -> Rule[List[A]] {
   Rule(
     holds: |xs| List.length(xs) >= n,
-    describe: |s| if n < 0 { s } else { bound(s, "min_items", n, Int.max) },
+    describe: |s| min_size(s, "min_items", n),
     text: "at least #{n} items",
   )
 }
@@ -123,7 +123,7 @@ pub fn check_all_or[A, E](value: A, rules: List[Rule[A]], to_error: fn(List[Rule
 
 ## `shape` with the notes of `rules`. `custom` rules add none. Each bound replaces notes of the
 ## same name outside any `Named`, putting the strictest Int last. Notes that do not fit an Int
-## give way to the rule. For lengths and item counts a negative minimum adds no note, and a
+## give way to the rule. For lengths and item counts a negative minimum leaves no note, and a
 ## negative maximum rules out every value, even an empty string or list.
 pub fn annotate[A](shape: Shape, rules: List[Rule[A]]) -> Shape {
   rules.fold(from: shape, f: |s, rule| {
@@ -138,20 +138,34 @@ fn keeps[A](value: A, rule: Rule[A]) -> Bool {
 }
 
 fn bound(shape: Shape, name: String, n: Int, stricter: fn(Int, Int) -> Int) -> Shape {
-  (rest, limit) = take_bound(shape, name, n, stricter)
+  (rest, limit) = take_bound(shape, name, n, stricter, [])
   rest.annotate(name, Number(Number.from_int(limit)))
 }
 
-# JSON Schema requires nonnegative lengths and counts. No size is both at most 0 and at least 1.
+# JSON Schema requires nonnegative lengths and counts, and every size is at least 0 anyway.
+fn min_size(shape: Shape, minimum: String, n: Int) -> Shape {
+  (rest, limit) = take_bound(shape, minimum, n, Int.max, [])
+  if limit < 0 { rest } else { rest.annotate(minimum, Number(Number.from_int(limit))) }
+}
+
+# No size is both at most 0 and at least 1.
 fn max_size(shape: Shape, maximum: String, minimum: String, n: Int) -> Shape {
-  (rest, limit) = take_bound(shape, maximum, n, Int.min)
+  (rest, limit) = take_bound(shape, maximum, n, Int.min, [])
   capped = rest.annotate(maximum, Number(Number.from_int(Int.max(0, limit))))
-  if limit < 0 { bound(capped, minimum, 1, Int.max) } else { capped }
+  if limit < 0 { min_size(capped, minimum, 1) } else { capped }
 }
 
 # Remove the bound from each layer of notes. Stop at a name since the reference and its
 # definition each carry their own bounds. Fractions and numbers outside Int give way to the rule.
-fn take_bound(shape: Shape, name: String, n: Int, stricter: fn(Int, Int) -> Int) -> (Shape, Int) {
+# `outside` has the other notes of the layers around `shape`, the innermost first: there can be any
+# number of layers, so that the stack must not grow with them.
+fn take_bound(
+  shape: Shape,
+  name: String,
+  n: Int,
+  stricter: fn(Int, Int) -> Int,
+  outside: List[List[(String, Dynamic)]],
+) -> (Shape, Int) {
   shape match {
     Annotated(shape: inner, notes:) -> {
       (bounds, rest) = notes.partition(|(key, _)| key == name)
@@ -161,10 +175,10 @@ fn take_bound(shape: Shape, name: String, n: Int, stricter: fn(Int, Int) -> Int)
           _             -> acc
         }
       })
-      (base, best) = take_bound(inner, name, limit, stricter)
-      if rest.is_empty() { (base, best) } else { (Annotated(shape: base, notes: rest), best) }
+      outside = if rest.is_empty() { outside } else { [rest, ..outside] }
+      take_bound(inner, name, limit, stricter, outside)
     }
-    _ -> (shape, n)
+    _ -> (outside.fold(from: shape, f: |inner, notes| Annotated(shape: inner, notes:)), n)
   }
 }
 
