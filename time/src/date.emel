@@ -24,15 +24,16 @@ pub enum Weekday {
 ## The date of `year`, `month` (1 to 12) and `day` (1 to the length of that month), or `None` if
 ## there is no such day (`from_calendar(2026, 2, 30)`). The year 0 is 1 BC, and -1 is 2 BC.
 pub fn from_calendar(year: Int, month: Int, day: Int) -> Option[Date] {
-  if month < 1 || month > 12 || day < 1 || day > month_length(year, month) {
+  if month < 1 || month > 12 || day < 1 || day > month_length(Int64.from_int(year), month) {
     None
   } else {
     Some(Date(days: days_from_civil(Int64.from_int(year), month, day)))
   }
 }
 
-## The date `n` days after 1970-01-01; before it if `n` is negative. The year must fit in an Int,
-## which every date of an Instant does.
+## The date `n` days after 1970-01-01; before it if `n` is negative. Its year can be one that does
+## not fit in an Int, which no Instant has: `to_string` writes it, but `year` cannot give it and
+## `parse` does not read it.
 pub fn from_unix_days(n: Int64) -> Date {
   Date(days: n)
 }
@@ -42,8 +43,9 @@ pub fn to_unix_days(d: Date) -> Int64 {
   d.days
 }
 
+## The year, which must fit in an Int. That of every date of an Instant does.
 pub fn year(d: Date) -> Int {
-  civil(d.days).year
+  civil(d.days).year.to_int()
 }
 
 ## 1 to 12.
@@ -58,7 +60,7 @@ pub fn day(d: Date) -> Int {
 
 pub fn weekday(d: Date) -> Weekday {
   # 1970-01-01 is a Thursday.
-  floor_mod(d.days + 3, 7).to_int() match {
+  floor_mod(floor_mod(d.days, 7) + 3, 7).to_int() match {
     0 -> Monday
     1 -> Tuesday
     2 -> Wednesday
@@ -71,6 +73,10 @@ pub fn weekday(d: Date) -> Weekday {
 
 ## Whether `year` has a 29 February.
 pub fn is_leap_year(year: Int) -> Bool {
+  is_leap(Int64.from_int(year))
+}
+
+fn is_leap(year: Int64) -> Bool {
   (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
@@ -80,7 +86,8 @@ pub fn days_in_month(d: Date) -> Int {
   month_length(c.year, c.month)
 }
 
-## Earlier if `n` is negative.
+## Earlier if `n` is negative. As with `from_unix_days`, the year can be one that does not fit in an
+## Int.
 pub fn add_days(d: Date, n: Int) -> Date {
   Date(days: d.days + Int64.from_int(n))
 }
@@ -101,13 +108,13 @@ pub fn add_years(d: Date, n: Int) -> Date {
 # Counted in Int64: twelve times the years of an Int is beyond an Int.
 fn months_later(d: Date, n: Int64) -> Date {
   c = civil(d.days)
-  total = Int64.from_int(c.year) * 12 + Int64.from_int(c.month - 1) + n
+  total = c.year * 12 + Int64.from_int(c.month - 1) + n
   year = floor_div(total, 12)
   if year < -2147483648 || year > 2147483647 {
     panic("x/time: the year does not fit in an Int")
   }
   month = (total - year * 12).to_int() + 1
-  Date(days: days_from_civil(year, month, c.day.min(month_length(year.to_int(), month))))
+  Date(days: days_from_civil(year, month, c.day.min(month_length(year, month))))
 }
 
 ## The number of days from `earlier` to `d`; negative if `earlier` is later.
@@ -159,9 +166,9 @@ fn expanded_year(s: String) -> Option[Int] {
   }
 }
 
-fn month_length(year: Int, month: Int) -> Int {
+fn month_length(year: Int64, month: Int) -> Int {
   month match {
-    2  -> if is_leap_year(year) { 29 } else { 28 }
+    2  -> if is_leap(year) { 29 } else { 28 }
     4  -> 30
     6  -> 30
     9  -> 30
@@ -172,19 +179,21 @@ fn month_length(year: Int, month: Int) -> Int {
 
 # Days to a civil date and back (proleptic Gregorian; H. Hinnant's civil_from_days and
 # days_from_civil), the same algorithm as Std.Instant.
-type Civil(year: Int, month: Int, day: Int)
+type Civil(year: Int64, month: Int, day: Int)
 
 fn civil(days: Int64) -> Civil {
-  z = days + 719468
-  era = floor_div(z, 146097)
-  doe = z - era * 146097
+  # An era is 146097 days. Take whole ones off before adding, as `days` can be the largest Int64.
+  whole = floor_div(days, 146097)
+  z = days - whole * 146097 + 719468
+  era = whole + z / 146097
+  doe = z % 146097
   yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
   doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
   mp = (5 * doy + 2) / 153
   day = (doy - (153 * mp + 2) / 5).to_int() + 1
   month = if mp.to_int() < 10 { mp.to_int() + 3 } else { mp.to_int() - 9 }
   year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
-  Civil(year: year.to_int(), month:, day:)
+  Civil(year:, month:, day:)
 }
 
 fn days_from_civil(year: Int64, month: Int, day: Int) -> Int64 {
@@ -199,20 +208,20 @@ fn days_from_civil(year: Int64, month: Int, day: Int) -> Int64 {
 
 ## `b` must be positive.
 fn floor_div(a: Int64, b: Int64) -> Int64 {
-  if a >= 0 { a / b } else { (a - b + 1) / b }
+  if a % b < 0 { a / b - 1 } else { a / b }
 }
 
 fn floor_mod(a: Int64, b: Int64) -> Int64 {
   a - floor_div(a, b) * b
 }
 
-fn year_to_string(year: Int) -> String {
+fn year_to_string(year: Int64) -> String {
   if year < 0 {
-    "-#{pad_onto(Int64.from_int(year).abs().to_string(), 6)}"
+    "-#{pad_onto(year.abs().to_string(), 6)}"
   } else if year > 9999 {
-    "+#{pad(year, 6)}"
+    "+#{pad_onto(year.to_string(), 6)}"
   } else {
-    pad(year, 4)
+    pad_onto(year.to_string(), 4)
   }
 }
 

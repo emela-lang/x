@@ -26,41 +26,38 @@ import Offset.{Offset}
 ## compare `to_instant` for that. Ord is by point in time, and then by local time, so that it
 ## agrees with Eq.
 ##
-## For `to_instant` and Ord, the Unix milliseconds after subtracting the offset must fit in an
-## Int64. `from_instant` and `parse` guarantee this. Check it when making a record directly or
-## after `add_days` or `add_months`.
+## For `to_instant`, the Unix milliseconds after subtracting the offset must fit in an Int64.
+## `from_instant` and `parse` guarantee this. Check it when making a record directly or after moving
+## one by more than what is left of the range of Instant, about 292 million years from 1970.
 pub type OffsetDateTime(local: DateTime, offset: Offset)
   derive Eq
 
 ## The local time at `t` in `offset`.
 pub fn from_instant(t: Instant, offset: Offset) -> OffsetDateTime {
-  utc = DateTime.from_local_milliseconds(t.to_unix_milliseconds())
-  OffsetDateTime(local: shift(utc, offset.to_minutes()), offset:)
+  local(DateTime.from_local_milliseconds(t.to_unix_milliseconds()), offset)
 }
 
 ## The point in time of `odt`. Its Unix milliseconds must fit in an Int64.
 pub fn to_instant(odt: OffsetDateTime) -> Instant {
-  utc = shift(odt.local, 0 - odt.offset.to_minutes())
-  Instant.from_unix_milliseconds(utc.to_local_milliseconds())
+  Instant.from_unix_milliseconds(utc(odt).to_local_milliseconds())
 }
 
-# Shift only the time of day, as the local milliseconds can go beyond an Int64. An offset is
-# less than a day, so the clock goes round at most once.
-fn shift(dt: DateTime, minutes: Int) -> DateTime {
-  time = dt.time.add(Duration.minutes(Int64.from_int(minutes)))
-  date = if minutes > 0 && time < dt.time {
-    dt.date.add_days(1)
-  } else if minutes < 0 && time > dt.time {
-    dt.date.add_days(-1)
-  } else {
-    dt.date
-  }
-  DateTime(date:, time:)
+# A point in time as a DateTime in UTC can be one that no Instant is.
+fn utc(odt: OffsetDateTime) -> DateTime {
+  odt.local.subtract(from_utc(odt.offset))
+}
+
+fn local(utc: DateTime, offset: Offset) -> OffsetDateTime {
+  OffsetDateTime(local: utc.add(from_utc(offset)), offset:)
+}
+
+fn from_utc(offset: Offset) -> Duration {
+  Duration.minutes(Int64.from_int(offset.to_minutes()))
 }
 
 ## The same point in time in `offset`: `09:00+09:00` in UTC is `00:00Z`.
 pub fn with_offset(odt: OffsetDateTime, offset: Offset) -> OffsetDateTime {
-  from_instant(odt.to_instant(), offset)
+  local(utc(odt), offset)
 }
 
 pub fn date(odt: OffsetDateTime) -> Date {
@@ -73,17 +70,18 @@ pub fn time(odt: OffsetDateTime) -> TimeOfDay {
 
 ## `d` later, in the same offset; earlier if `d` is negative.
 pub fn add(odt: OffsetDateTime, d: Duration) -> OffsetDateTime {
-  from_instant(odt.to_instant().add(d), odt.offset)
+  OffsetDateTime(local: odt.local.add(d), offset: odt.offset)
 }
 
+## `d` earlier, in the same offset; later if `d` is negative.
 pub fn subtract(odt: OffsetDateTime, d: Duration) -> OffsetDateTime {
-  from_instant(odt.to_instant().subtract(d), odt.offset)
+  OffsetDateTime(local: odt.local.subtract(d), offset: odt.offset)
 }
 
-## The duration from `earlier` to `odt`, whatever their offsets; negative if `earlier` is later.
-## Reads as `end.since(start)`.
+## The duration from `earlier` to `odt`, whatever their offsets; negative if `earlier` is later. It
+## must fit in a Duration, which holds about 292 million years. Reads as `end.since(start)`.
 pub fn since(odt: OffsetDateTime, earlier: OffsetDateTime) -> Duration {
-  odt.to_instant().since(earlier.to_instant())
+  utc(odt).since(utc(earlier))
 }
 
 ## The same local time `n` days later, in the same offset.
@@ -91,7 +89,8 @@ pub fn add_days(odt: OffsetDateTime, n: Int) -> OffsetDateTime {
   OffsetDateTime(local: odt.local.add_days(n), offset: odt.offset)
 }
 
-## The same local time `n` months later, on the day `Date.add_months` gives, in the same offset.
+## The same local time `n` months later, on the day `Date.add_months` gives, in the same offset. Like
+## it, panics if the resulting year does not fit in an Int.
 pub fn add_months(odt: OffsetDateTime, n: Int) -> OffsetDateTime {
   OffsetDateTime(local: odt.local.add_months(n), offset: odt.offset)
 }
@@ -118,17 +117,19 @@ pub fn parse(s: String) -> OffsetDateTime fails ParseError {
   }
 }
 
-# Whether an Int64 holds the Unix milliseconds of `odt`. If not, `to_instant` wraps around to a day
-# far from the date of `odt`; otherwise the two are at most a day apart, by the offset.
+const FIRST: DateTime = DateTime.from_local_milliseconds(-9223372036854775807 - 1)
+
+const LAST: DateTime = DateTime.from_local_milliseconds(9223372036854775807)
+
+# Whether an Int64 holds the Unix milliseconds of `odt`.
 fn is_instant(odt: OffsetDateTime) -> Bool {
-  utc = odt.with_offset(Offset.utc())
-  days = utc.date().to_unix_days() - odt.date().to_unix_days()
-  days >= -1 && days <= 1
+  utc = utc(odt)
+  FIRST <= utc && utc <= LAST
 }
 
 impl OffsetDateTime: Ord {
   fn compare(self, other) {
-    self.to_instant().compare(other.to_instant()) match {
+    utc(self).compare(utc(other)) match {
       Equal -> self.local.compare(other.local)
       order -> order
     }

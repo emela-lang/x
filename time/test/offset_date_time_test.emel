@@ -169,6 +169,25 @@ fn arithmetic_at_both_ends_of_instant() {
   assert b.with_offset(b.offset) == b
 }
 
+# The local time is what is moved, so that nothing goes through an Instant.
+@test
+fn arithmetic_goes_beyond_the_last_instant() {
+  last = parsed("+292278994-08-16T22:12:55.807-09:00")
+  one = Duration.milliseconds(1)
+  after = "+292278994-08-16T22:12:55.808-09:00"
+  assert last.map(|t| t.add(one).to_string()) == Some(after)
+  assert last.map(|t| t.subtract(Duration.milliseconds(-1)).to_string()) == Some(after)
+  assert last.map(|t| t.add(one) > t && t.add(one).since(t) == one) == Some(True)
+  assert last.map(|t| t.add(one).with_offset(Offset.utc()).to_string())
+    == Some("+292278994-08-17T07:12:55.808Z")
+  first = parsed("-292275055-05-17T01:47:04.192+09:00")
+  assert first.map(|t| t.subtract(one).to_string()) == Some("-292275055-05-17T01:47:04.191+09:00")
+  assert first.map(|t| t.subtract(one) < t) == Some(True)
+  zero = Duration.milliseconds(0)
+  assert last.map(|t| t.add_days(1)).map(|t| (t.add(zero) == t, t.subtract(zero) == t))
+    == Some((True, True))
+}
+
 @test
 fn directly_made_values_at_the_last_instant() {
   date = Date.from_calendar(292278994, 8, 17).or(Date.from_unix_days(0))

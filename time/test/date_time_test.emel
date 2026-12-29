@@ -26,6 +26,40 @@ fn add_crosses_days() {
   assert at(2026, 10, 30, 9, 0).since(at(2026, 10, 29, 21, 0)) == Duration.hours(12)
 }
 
+# The dates were counted with Python's `date` and the 400 years after which the calendar repeats.
+@test
+fn arithmetic_goes_beyond_the_milliseconds_of_an_int64() {
+  plus = |s: String, ms: Int64| {
+    parsed(s).map(|dt| dt.add(Duration.milliseconds(ms)).to_string())
+  }
+  minus = |s: String, ms: Int64| {
+    parsed(s).map(|dt| dt.subtract(Duration.milliseconds(ms)).to_string())
+  }
+  assert plus("+1000000000-01-01T00:00", 0) == Some("+1000000000-01-01T00:00:00.000")
+  assert plus("+1000000000-01-01T00:00", -1) == Some("+999999999-12-31T23:59:59.999")
+  assert minus("+1000000000-01-01T00:00", 0) == Some("+1000000000-01-01T00:00:00.000")
+  assert minus("-999999999-12-31T23:59:59.999", -1) == Some("-999999998-01-01T00:00:00.000")
+  most = 9223372036854775807
+  least = -9223372036854775807 - 1
+  now = "2026-10-29T09:00:00.000"
+  assert plus(now, most) == Some("+292279051-06-15T16:12:55.807")
+  assert minus(now, least) == Some("+292279051-06-15T16:12:55.808")
+  assert plus(now, least) == Some("-292274998-03-15T01:47:04.192")
+  assert minus(now, most) == Some("-292274998-03-15T01:47:04.193")
+}
+
+@test
+fn adding_and_subtracting_a_duration_gives_the_same_time() {
+  days = [0, 1, -1, 86399999, 86400000, 86400001, -86399999, -86400000, -86400001]
+  durations = [9223372036854775807, -9223372036854775807 - 1, ..days].map(Duration.milliseconds)
+  times = ["1970-01-01T00:00", "2026-10-29T09:00", "2024-02-29T23:59:59.999", "-000001-12-31T12:00"]
+  assert times.filter_map(parsed).all(|t| {
+    durations.all(|d| {
+      t.add(d).subtract(d) == t && t.subtract(d).add(d) == t && t.add(d).since(t) == d
+    })
+  })
+}
+
 @test
 fn calendar_steps_keep_the_time() {
   assert at(2026, 10, 29, 9, 0).add_days(3) == at(2026, 11, 1, 9, 0)

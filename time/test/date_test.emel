@@ -1,6 +1,6 @@
 import Std.Cause
 import Std.Exit.{Success, Failure}
-import Date.{Date, Monday, Thursday, Saturday, Sunday}
+import Date.{Date, Monday, Saturday, Sunday, Thursday, Wednesday}
 
 fn date(year: Int, month: Int, day: Int) -> Date {
   Date.from_calendar(year, month, day).or(Date.from_unix_days(0))
@@ -107,6 +107,32 @@ fn calendar_steps_stop_at_the_first_and_last_year() {
   assert year_out_of_range(|| first.add_years(-1))
   assert year_out_of_range(|| first.add_months(-1))
   assert year_out_of_range(|| last.add_months(1))
+}
+
+# `add_days` goes on where the year does not fit in an Int, and the calendar steps come back.
+@test
+fn dates_beyond_the_first_and_last_year() {
+  after = date(2147483647, 12, 31).add_days(1)
+  before = date(-2147483647 - 1, 1, 1).add_days(-1)
+  assert after.to_unix_days() == 784351576777
+  assert before.to_unix_days() == -784353015834
+  assert (after.to_string(), after.month(), after.day()) == ("+2147483648-01-01", 1, 1)
+  assert (before.to_string(), before.month(), before.day()) == ("-2147483649-12-31", 12, 31)
+  assert (after.weekday(), before.weekday()) == (Wednesday, Monday)
+  assert after.add_months(-1) == date(2147483647, 12, 1)
+  assert after.add_years(-2147483647 - 1) == date(0, 1, 1)
+  assert before.add_months(1) == date(-2147483647 - 1, 1, 31)
+  assert before.add_years(2147483647) == date(-2, 12, 31)
+  assert year_out_of_range(|| after.add_months(0))
+  assert year_out_of_range(|| before.add_months(0))
+}
+
+@test
+fn every_number_of_days_is_a_date() {
+  last = Date.from_unix_days(9223372036854775807)
+  first = Date.from_unix_days(-9223372036854775807 - 1)
+  assert (last.to_string(), last.weekday()) == ("+25252734927768524-07-27", Thursday)
+  assert (first.to_string(), first.weekday()) == ("-25252734927764585-06-07", Wednesday)
 }
 
 @test
