@@ -11,6 +11,7 @@ import Lib.{
   TestTransaction,
   TestDatabase,
   Statement,
+  Transaction,
   Sent,
   Ran,
   Began,
@@ -169,6 +170,53 @@ fn a_failed_statement_rolls_back() {
     }
   })
   assert after.sent == [Began, ran("insert a"), ran("insert b"), RolledBack]
+}
+
+# Refuses every commit and leaves the transaction open, as SQLite does. `rollback` is refused too
+# if `closed` is True, as where the refused commit has already ended the transaction.
+handler Refusing(closed: Bool): Transaction {
+  init(closed: Bool) { Refusing(closed:) }
+  suspend fn begin(resume) {
+    sent(Began)
+    resume(())
+  }
+  suspend fn commit(resume) {
+    fail SqlError(message: "commit refused")
+  }
+  suspend fn rollback(resume) {
+    if self.closed { fail SqlError(message: "no transaction is open") }
+    sent(RolledBack)
+    resume(())
+  }
+}
+
+fn sent(what: Sent) -> () uses { State[TestDatabase] } {
+  state <- State[TestDatabase]
+  state.update(|db| {
+    TestDatabase(sent: db.sent.append([what]), ..db)
+  })
+}
+
+fn refused(closed: Bool) -> (String, List[Sent]) {
+  (message, after) = State.run(answering([]), || {
+    with TestSql, Refusing(closed:) {
+      Lib.transaction(|| Lib.execute("insert a", []))
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+  })
+  (message, after.sent)
+}
+
+@test
+fn a_refused_commit_rolls_back() {
+  assert refused(closed: False) == ("commit refused", [Began, ran("insert a"), RolledBack])
+}
+
+@test
+fn a_refused_commit_keeps_its_error_when_the_rollback_fails_too() {
+  assert refused(closed: True) == ("commit refused", [Began, ran("insert a")])
 }
 
 @test

@@ -117,8 +117,10 @@ pub fn scalar_params(statement: Statement) -> List[Dynamic] {
 
 ## Runs `body` in a transaction: commits if it ends normally, and rolls back if it fails or has a
 ## defect, which then goes on as it was. If the rollback itself fails, that SqlError is what goes
-## on. An interruption is not seen here; the handler rolls back an open transaction when it is
-## released. Transactions do not nest: what `begin` does inside another is up to the handler.
+## on. If the commit is refused, it rolls back too, and the SqlError of the commit goes on, whether
+## or not the rollback fails. An interruption is not seen here; the handler rolls back an open
+## transaction when it is released. Transactions do not nest: what `begin` does inside another is
+## up to the handler.
 pub fn transaction[A, E, R](body: fn() -> A fails E uses { Sql, R }) -> A
   fails SqlError | E
   uses { Sql, Transaction, R } {
@@ -126,7 +128,13 @@ pub fn transaction[A, E, R](body: fn() -> A fails E uses { Sql, R }) -> A
   tx.begin()
   Exit.attempt(body) match {
     Success(value) -> {
-      tx.commit()
+      tx.commit() escape {
+        SqlError(message:) -> {
+          # A database may keep the transaction open when it refuses the commit (SQLite does).
+          tx.rollback() escape { SqlError(..) -> () }
+          fail SqlError(message:)
+        }
+      }
       value
     }
     Failure(cause) -> {
