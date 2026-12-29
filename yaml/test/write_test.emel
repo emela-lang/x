@@ -134,6 +134,26 @@ fn writes_end_markers_plain_away_from_column_zero() {
 }
 
 @test
+fn escapes_controls_and_byte_order_marks_in_keys_and_values() {
+  points = List.range(0, 32).append(List.range(127, 160)).append([0xFEFF, 0xFFFE, 0xFFFF])
+  points.map(|p| {
+    c = String.from_code_point(p).or("")
+    s = "x#{c}y"
+    value = object([(s, Text(s))])
+    written = Lib.to_string(value)
+    assert Lib.encode(Map.from_list([(s, s)])) == written
+    assert written.starts_with("\"x\\")
+    assert written.contains("y\": \"x\\")
+    if c == "\n" {
+      assert written == "\"x\\ny\": \"x\\ny\"\n"
+    } else {
+      assert !written.contains(c)
+    }
+    assert Lib.parse(written) == value
+  })
+}
+
+@test
 fn escapes_characters_that_are_not_printable() {
   assert Lib.to_string(Text("\u{80}")) == "\"\\u0080\"\n"
   assert Lib.to_string(Text("\u{9f}")) == "\"\\u009f\"\n"

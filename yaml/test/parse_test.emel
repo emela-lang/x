@@ -53,6 +53,38 @@ fn reads_quoted_scalars() {
 }
 
 @test
+fn rejects_raw_controls_even_in_quotes() {
+  message = "invalid character"
+  List.range(0, 32).filter(|p| p != 9 && p != 10 && p != 13).map(|p| {
+    c = String.from_code_point(p).or("")
+    assert failure("a: plain#{c}") == (message, 8)
+    assert failure("a: \"a#{c}b\"") == (message, 5)
+    assert failure("'😀#{c}'") == (message, 2)
+    assert failure("# #{c}\n1") == (message, 2)
+    assert failure("|\r\n  あ#{c}") == (message, 6)
+  })
+  assert failure("\"\\u00\u{1}0\"") == (message, 5)
+  assert Lib.parse("\"\\x01\\u0000\"") == Text("\u{1}\u{0}")
+  assert Lib.parse("a\tb\r\n") == Text("a\tb")
+}
+
+@test
+fn reads_non_printable_characters_only_in_quotes() {
+  message = "invalid character"
+  points = List.range(127, 160).filter(|p| p != 0x85).append([0xFFFE, 0xFFFF])
+  points.map(|p| {
+    c = String.from_code_point(p).or("")
+    assert failure("a#{c}: 1") == (message, 1)
+    assert failure("[a#{c}]") == (message, 2)
+    assert failure("a: |\n  a#{c}b") == (message, 8)
+    assert failure("true # x#{c}") == (message, 8)
+    assert Lib.parse("'#{c}': \"#{c}\"") == object([(c, Text(c))])
+  })
+  assert failure("['\u{7f}\u{ffff}', x\u{80}]") == (message, 8)
+  assert Lib.parse("a\u{85}b # \u{85}") == Text("a\u{85}b")
+}
+
+@test
 fn keeps_escaped_whitespace_at_the_end_of_a_line() {
   assert Lib.parse("\"a\\t\n  b\"") == Text("a\t b")
   assert Lib.parse("\"a\\t  \n  b\"") == Text("a\t b")
@@ -115,6 +147,20 @@ fn reads_flow_collections() {
 }
 
 @test
+fn a_dash_or_a_question_mark_alone_is_no_scalar_in_a_flow_collection() {
+  ["-", "?"].map(|c| {
+    ["]", ",", "[", "{", "}", " ", "\t", "\n", "\r", ""].map(|after| {
+      assert failure("[#{c}#{after}") == ("unexpected character: #{c}", 1)
+    })
+  })
+  assert failure("[-, -]") == ("unexpected character: -", 1)
+  assert Lib.parse("{:, a: b}") == object([("", Null), ("a", Text("b"))])
+  assert Lib.parse("[-1, -a, ?a, :a]") == Items([number(-1), Text("-a"), Text("?a"), Text(":a")])
+  assert Lib.parse("{-: 1}") == object([("-", number(1))])
+  assert Lib.parse("-]") == Text("-]")
+}
+
+@test
 fn reads_block_scalars() {
   assert Lib.parse("a: |\n  x\n   y\n\n  z\nb: 1")
     == object([("a", Text("x\n y\n\nz\n")), ("b", number(1))])
@@ -126,6 +172,22 @@ fn reads_block_scalars() {
   assert Lib.parse("a: |\nb: 1") == object([("a", Text("")), ("b", number(1))])
   assert Lib.parse("- |\n  x\n- y") == Items([Text("x\n"), Text("y")])
   assert Lib.parse("|\n x # not a comment\n") == Text("x # not a comment\n")
+}
+
+@test
+fn folds_and_chomps_block_scalars() {
+  lines = "\n\n  a\n  b\n\n  c\n    d\n\n  e\n\n"
+  literal = "\na\nb\n\nc\n  d\n\ne"
+  folded = "\na b\nc\n  d\n\ne"
+  [("-", ""), ("", "\n"), ("+", "\n\n")].map(|(chomp, end)| {
+    assert Lib.parse("|#{chomp}#{lines}") == Text("#{literal}#{end}")
+    assert Lib.parse(">#{chomp}#{lines}") == Text("#{folded}#{end}")
+  })
+  assert Lib.parse("|+\n\n\n") == Text("\n\n")
+  assert Lib.parse(">\n\n\n") == Text("")
+  assert Lib.parse(">+\n  x\n  y") == Text("x y")
+  each = List.range(0, 4000)
+  assert Lib.parse("|\n#{each.map(|_| " x\n").join("")}") == Text(each.map(|_| "x\n").join(""))
 }
 
 @test
@@ -165,6 +227,18 @@ fn skips_a_byte_order_mark_where_a_document_can_begin() {
   assert Lib.parse("a: 1\n...\n\u{feff}") == object([("a", number(1))])
   assert failure("...\n\u{feff}a: 1\na: 2") == ("repeated key: a", 10)
   assert failure("a: 1\n...\n\u{feff}b: 1") == ("more than one document is not supported", 10)
+}
+
+@test
+fn rejects_a_byte_order_mark_outside_the_prefix_and_quotes() {
+  message = "invalid character"
+  assert failure("...\n---\n\u{feff}a: 1\na: 2") == (message, 8)
+  assert failure("...\n---\n# c\n\u{feff}true") == (message, 12)
+  assert failure("a: x\u{feff}y") == (message, 4)
+  assert failure(">\n x\u{feff}") == (message, 4)
+  assert failure("# '\u{feff}'") == (message, 3)
+  assert failure("\u{feff}'\u{feff}': x\u{feff}") == (message, 7)
+  assert Lib.parse("'\u{feff}': \"\u{feff}\"") == object([("\u{feff}", Text("\u{feff}"))])
 }
 
 @test

@@ -13,6 +13,7 @@ const MAX_DEPTH: Int = 256
 ## scalars, literal `|` and folded `>` block scalars, and comments. A plain scalar is typed by the
 ## core schema (`null`, `true`, `12`, `1.5e3`, `0x1f`), where a `0x` or `0o` number beyond Int64
 ## is Text. A key is always the text as written.
+## Implicit keys can be longer than 1,024 characters as written.
 ##
 ## Mappings and sequences can nest up to 256 levels, counting the outermost collection as one.
 ## Beyond that, SyntaxError points to the start of the collection that exceeds the limit.
@@ -23,8 +24,7 @@ const MAX_DEPTH: Int = 256
 pub fn parse(s: String) -> Dynamic fails SyntaxError {
   # By code point: `String.chars` gives grapheme clusters, which join `\r\n` and a combining
   # character with the one before it.
-  chars = s.code_points().filter_map(String.from_code_point)
-  start = skip_end_markers(prefix(Rest(chars:, offset: 0, column: 0)))
+  start = skip_end_markers(prefix(input(s.code_points(), 0, [], [])))
   (value, after) = if is_marker(start, "-") {
     header = skip_inline(advance(start, 3))
     if at_line_end(header) {
@@ -66,7 +66,42 @@ pub fn encode[A: Encode](value: A) -> String {
 }
 
 # The input that is left, its offset from the start, and its column in the line.
-type Rest(chars: List[String], offset: Int, column: Int)
+# `restricted` lists the offsets that only a quoted scalar or the prefix can consume.
+type Rest(chars: List[String], offset: Int, column: Int, restricted: List[Int])
+
+# Checks each code point once, before expanding escapes. The offsets of characters that
+# need quotes (5.1, 7.3) are checked at the end of the scalar or comment.
+fn input(points: List[Int], offset: Int, chars: List[String], restricted: List[Int]) -> Rest
+  fails SyntaxError {
+  points match {
+    [] -> Rest(chars: chars.reverse(), offset: 0, column: 0, restricted: restricted.reverse())
+    [p, ..more] -> {
+      if p < 32 && p != 9 && p != 10 && p != 13 {
+        fail SyntaxError(message: "invalid character", offset:)
+      }
+      marked = if p >= 127 && (p < 0xA0 && p != 0x85 || p == 0xFEFF || p == 0xFFFE || p == 0xFFFF) {
+        [offset, ..restricted]
+      } else {
+        restricted
+      }
+      input(more, offset + 1, [String.from_code_point(p).or(""), ..chars], marked)
+    }
+  }
+}
+
+fn check_unquoted(end: Rest) -> () fails SyntaxError {
+  end.restricted match {
+    [offset, ..] if offset < end.offset -> fail SyntaxError(message: "invalid character", offset:)
+    _                                   -> ()
+  }
+}
+
+fn after_quoted(end: Rest) -> Rest {
+  end.restricted match {
+    [offset, ..more] if offset < end.offset -> after_quoted(Rest(restricted: more, ..end))
+    _                                       -> end
+  }
+}
 
 # A key or a scalar, before it is known which.
 enum Scalar {
@@ -91,7 +126,14 @@ fn document(start: Rest) -> (Dynamic, Rest) fails SyntaxError {
 fn prefix(rest: Rest) -> Rest fails SyntaxError {
   first = content(rest)
   if first.column == 0 && first.chars.head() == Some("\u{feff}") {
-    prefix(Rest(chars: first.chars.drop(1), offset: first.offset + 1, column: 0))
+    prefix(
+      Rest(
+        chars: first.chars.tail(),
+        offset: first.offset + 1,
+        restricted: first.restricted.tail(),
+        ..first,
+      ),
+    )
   } else {
     first
   }
@@ -136,7 +178,8 @@ fn is_newline(c: String) -> Bool {
 }
 
 fn advance(rest: Rest, n: Int) -> Rest {
-  Rest(chars: rest.chars.drop(n), offset: rest.offset + n, column: rest.column + n)
+  chars = if n == 1 { rest.chars.tail() } else { rest.chars.drop(n) }
+  Rest(chars:, offset: rest.offset + n, column: rest.column + n, ..rest)
 }
 
 fn at_line_end(rest: Rest) -> Bool {
@@ -149,14 +192,14 @@ fn at_line_end(rest: Rest) -> Bool {
 # Past the line end at `rest`, at the start of the next line.
 fn past_line_end(rest: Rest) -> Rest {
   rest.chars match {
-    ["\r", "\n", ..more] -> Rest(chars: more, offset: rest.offset + 2, column: 0)
-    [c, ..more] -> Rest(chars: more, offset: rest.offset + c.code_points().length(), column: 0)
-    []          -> rest
+    ["\r", "\n", ..more] -> Rest(chars: more, offset: rest.offset + 2, column: 0, ..rest)
+    [_, ..more]          -> Rest(chars: more, offset: rest.offset + 1, column: 0, ..rest)
+    []                   -> rest
   }
 }
 
 # Skips spaces and tabs, and a comment up to the end of the line.
-fn skip_inline(rest: Rest) -> Rest {
+fn skip_inline(rest: Rest) -> Rest fails SyntaxError {
   rest.chars match {
     [c, ..] if c == " " || c == "\t" -> skip_inline(advance(rest, 1))
     ["#", ..]                        -> to_line_end(rest)
@@ -174,8 +217,13 @@ fn line_end(rest: Rest) -> Rest fails SyntaxError {
   end
 }
 
-fn to_line_end(rest: Rest) -> Rest {
-  if at_line_end(rest) { rest } else { to_line_end(advance(rest, 1)) }
+fn to_line_end(rest: Rest) -> Rest fails SyntaxError {
+  if at_line_end(rest) {
+    check_unquoted(rest)
+    rest
+  } else {
+    to_line_end(advance(rest, 1))
+  }
 }
 
 # From a line end, the first content of a following line, or the end of input.
@@ -296,17 +344,16 @@ fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
   rest.chars match {
     ["\"", ..] -> {
       (s, after) = double_quoted(advance(rest, 1), [], 0)
-      (Quoted(s), after)
+      (Quoted(s), after_quoted(after))
     }
     ["'", ..] -> {
       (s, after) = single_quoted(advance(rest, 1), [])
-      (Quoted(s), after)
+      (Quoted(s), after_quoted(after))
     }
     [c, ..more] -> {
-      if (
-        is_indicator(c) && !(c == "-" || c == "?" || c == ":")
-          || (c == "-" || c == "?" || c == ":") && is_break(more)
-      ) {
+      # Before a flow indicator, `:` is after an empty key, and `-` and `?` are nothing (7.3.3).
+      alone = if c == ":" { is_break(more) } else { is_plain_break(more, flow) }
+      if is_indicator(c) && (alone || !"-?:".contains(c)) {
         fail SyntaxError(message: "unexpected character: #{c}", offset: rest.offset)
       }
       (s, after) = plain(rest, flow, [])
@@ -317,24 +364,29 @@ fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
 }
 
 fn is_indicator(c: String) -> Bool {
-  "-?:,[]{}#&*!|>'\"%@`".code_points().filter_map(String.from_code_point).any(|i| i == c)
+  "-?:,[]{}#&*!|>'\"%@`".contains(c)
 }
 
 fn is_flow_indicator(c: String) -> Bool {
-  ",[]{}".code_points().filter_map(String.from_code_point).any(|i| i == c)
+  ",[]{}".contains(c)
+}
+
+fn is_plain_break(chars: List[String], flow: Bool) -> Bool {
+  is_break(chars) || flow && chars.head().map(is_flow_indicator).or(False)
 }
 
 # A plain scalar on one line. It ends before `: `, ` #` and the line end, and in flow context
 # also before `,`, `[`, `]`, `{` and `}`. Trailing whitespace is not part of it.
-fn plain(rest: Rest, flow: Bool, reversed: List[String]) -> (String, Rest) {
+fn plain(rest: Rest, flow: Bool, reversed: List[String]) -> (String, Rest) fails SyntaxError {
   ends = rest.chars match {
-    []            -> True
-    [":", ..more] -> is_break(more) || flow && more.head().map(is_flow_indicator).or(False)
+    []                                      -> True
+    [":", ..more]                           -> is_plain_break(more, flow)
     [c, ..] if flow && is_flow_indicator(c) -> True
-    [c, "#", ..] if c == " " || c == "\t" -> True
-    _             -> at_line_end(rest)
+    [c, "#", ..] if c == " " || c == "\t"   -> True
+    _                                       -> at_line_end(rest)
   }
   if ends {
+    check_unquoted(rest)
     (drop_spaces(reversed).reverse().join(""), rest)
   } else {
     plain(advance(rest, 1), flow, [rest.chars.head().or(""), ..reversed])
@@ -596,7 +648,7 @@ fn block_lines(
   parent: Int,
   indent: Option[Int],
   reversed: List[String],
-) -> (List[String], Bool, Rest) {
+) -> (List[String], Bool, Rest) fails SyntaxError {
   start = past_line_end(rest)
   spaces = count_spaces(start.chars, 0)
   line = advance(start, spaces)
@@ -612,6 +664,7 @@ fn block_lines(
     } else {
       after_indent = advance(start, width)
       (text, end) = line_text(after_indent, [])
+      check_unquoted(end)
       block_lines(end, parent, Some(width), [text, ..reversed])
     }
   }
@@ -640,38 +693,32 @@ fn repeat(s: String, n: Int) -> String {
 # and drops the first of several. The trailing line breaks are chomped: `-` drops them, `+` keeps
 # them, and otherwise one is kept.
 fn assemble(lines: List[String], broken: Bool, literal: Bool, chomp: String) -> String {
-  (body, pending, last) = lines.fold(("", 0, ""), |(body, pending, last), line| {
+  (body, pending, last) = lines.fold(([], 0, ""), |(body, pending, last), line| {
     if line == "" {
       (body, pending + 1, last)
     } else if last == "" {
-      ("#{body}#{repeat("\n", pending)}#{line}", 0, line)
+      ([line, ..breaks(pending, body)], 0, line)
     } else {
       plain = !literal && !starts_with_space(last) && !starts_with_space(line)
-      separator = if plain && pending == 0 {
-        " "
+      separated = if plain && pending == 0 {
+        [" ", ..body]
       } else if plain {
-        repeat("\n", pending)
+        breaks(pending, body)
       } else {
-        repeat("\n", pending + 1)
+        breaks(pending + 1, body)
       }
-      ("#{body}#{separator}#{line}", 0, line)
+      ([line, ..separated], 0, line)
     }
   })
-  if last == "" {
-    if chomp == "+" { repeat("\n", pending) } else { "" }
+  count = if broken && last != "" { pending + 1 } else { pending }
+  trailing = if chomp == "+" {
+    count
+  } else if chomp == "-" || last == "" || count == 0 {
+    0
   } else {
-    breaks = if broken { pending + 1 } else { pending }
-    trailing = if chomp == "-" {
-      0
-    } else if chomp == "+" {
-      breaks
-    } else if breaks > 0 {
-      1
-    } else {
-      0
-    }
-    "#{body}#{repeat("\n", trailing)}"
+    1
   }
+  breaks(trailing, body).reverse().join("")
 }
 
 fn starts_with_space(line: String) -> Bool {
