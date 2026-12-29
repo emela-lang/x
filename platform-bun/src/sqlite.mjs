@@ -95,32 +95,43 @@ const changes = (db, s) => {
   return Number(statement.run(...params).changes);
 };
 
+// The connections on which BunSqliteTransaction began a transaction that it has yet to end. SQLite
+// can close one by itself (`insert or rollback`). It would then keep what the task still writes,
+// and let another task begin a transaction, which the `commit` or `rollback` of the first task
+// would end.
+const begun = new WeakSet();
+
+// `begin`, `commit` or `rollback` if `s` is exactly the statement of BunSqliteTransaction for it.
+const transactionWord = (s) =>
+  s.params.length === 0
+    ? /^(begin|commit|rollback) \/\* BunSqliteTransaction \*\/$/.exec(s.text)?.[1]
+    : undefined;
+
+// For a statement of the program.
+function checkActive(db) {
+  if (begun.has(db) && !db.inTransaction) throw new Error("cannot execute - no transaction is active");
+}
+
 export function query(db, json) {
   return outcome(() => {
+    checkActive(db);
     const [statement, params] = prepare(db, JSON.parse(json));
     return "[" + statement.all(...params).map(row).join(",") + "]";
   });
 }
 
-// The connections on which BunSqliteTransaction began a transaction that it has yet to end. SQLite
-// can close one by itself (`insert or rollback`), and would then let another task begin; the
-// `commit` or `rollback` of the first task would end that transaction.
-const begun = new WeakSet();
-
-// `begin`, `commit` or `rollback` for a statement of BunSqliteTransaction, which has this comment.
-const transactionWord = (text) => /^(\w+) \/\* BunSqliteTransaction \*\//.exec(text)?.[1];
-
 export function execute(db, json) {
   return outcome(() => {
     const s = JSON.parse(json);
-    const word = transactionWord(s.text);
+    const word = transactionWord(s);
+    if (word === undefined) checkActive(db);
     if (word === "begin" && begun.has(db)) {
       // The message of SQLite when it has not closed the transaction.
       throw new Error("cannot start a transaction within a transaction");
     }
-    // A `rollback` ends it also when it fails, as it does if SQLite has closed the transaction. After
-    // a `commit` that fails, a `rollback` comes.
-    if (word === "rollback") begun.delete(db);
+    // A `rollback` ends it also when it fails. After a `commit` that fails, a `rollback` comes.
+    // SQLite refuses a `rollback` of what it has rolled back by itself, but that is no failure.
+    if (word === "rollback" && begun.delete(db) && !db.inTransaction) return "0";
     const count = changes(db, s);
     if (word === "begin") begun.add(db);
     if (word === "commit") begun.delete(db);
@@ -130,6 +141,7 @@ export function execute(db, json) {
 
 export function batch(db, json) {
   return outcome(() => {
+    checkActive(db);
     const statements = JSON.parse(json);
     return JSON.stringify(db.transaction(() => statements.map((s) => changes(db, s)))());
   });

@@ -320,8 +320,98 @@ fn a_transaction_that_sqlite_closed_still_has_to_be_ended() {
       SqlError(..) -> 0
     }
     assert refusal(|| tx.begin()) == Some("cannot start a transaction within a transaction")
+    tx.rollback()
     assert refusal(|| tx.rollback()) == Some("cannot rollback - no transaction is active")
     Sql.transaction(|| Sql.execute("insert into notes (body) values ('kept')", []))
+    bodies()
+  }
+  assert after == ["kept"]
+}
+
+# What `text` fails with, as each kind of call.
+fn refusals(text: String) -> List[Option[String]] uses { Sql } {
+  statement = Statement(text:, params: [])
+  [
+    refusal(|| {
+      Sql.execute(text, [])
+      ()
+    }),
+    refusal(|| {
+      sql <- Sql
+      _ = sql.query(statement)
+    }),
+    refusal(|| {
+      sql <- Sql
+      _ = sql.batch([statement])
+    }),
+  ]
+}
+
+@test
+fn nothing_is_written_after_sqlite_closed_the_transaction() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    tx.begin()
+    close_the_transaction()
+    text = "insert into notes (body) values ('stays')"
+    refused = Some("cannot execute - no transaction is active")
+    assert refusals(text) == [refused, refused, refused]
+    assert refusal(|| tx.commit()) == Some("cannot commit - no transaction is active")
+    assert refusals(text) == [refused, refused, refused]
+    tx.rollback()
+    assert refusals("insert into notes (body) values ('kept')") == [None, None, None]
+    bodies()
+  }
+  assert after == ["kept", "kept", "kept"]
+}
+
+@test
+fn a_transaction_that_sqlite_closed_fails_with_the_cause() {
+  told = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    closed = refusal(|| {
+      Sql.transaction(|| {
+        Sql.execute("insert into notes (id, body) values (1, 'dropped')", [])
+        Sql.execute("insert or rollback into notes (id, body) values (1, 'closes')", [])
+        ()
+      })
+    })
+    went_on = refusal(|| {
+      Sql.transaction(|| {
+        close_the_transaction()
+        keep_open()
+      })
+    })
+    (closed, went_on, bodies())
+  }
+  assert told
+    == (
+      Some("UNIQUE constraint failed: notes.id"),
+      Some("cannot execute - no transaction is active"),
+      [],
+    )
+}
+
+@test
+fn a_statement_that_starts_like_one_of_the_handler_is_the_programs() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    Sql.execute("begin /* BunSqliteTransaction */ immediate", [])
+    Sql.execute("commit", [])
+    tx <- Transaction
+    tx.begin()
+    Sql.execute("savepoint s", [])
+    Sql.execute("rollback /* BunSqliteTransaction */ to s", [])
+    extra = refusal(|| {
+      Sql.execute("rollback /* BunSqliteTransaction */", [Text("extra")])
+      ()
+    })
+    assert extra == Some("SQLite query expected 0 values, received 1")
+    close_the_transaction()
+    assert refusal(|| tx.begin()) == Some("cannot start a transaction within a transaction")
+    tx.rollback()
+    keep("kept")
     bodies()
   }
   assert after == ["kept"]

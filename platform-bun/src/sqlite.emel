@@ -37,19 +37,19 @@ type Connection
 type HostOutcome
 
 @external(js, "./sqlite.mjs", "open")
-fn sqlite_open(path: String) -> Connection uses {}
+fn sqlite_open(path: String) -> Connection
 
 @external(js, "./sqlite.mjs", "close")
-fn sqlite_close(db: Connection) -> () uses {}
+fn sqlite_close(db: Connection) -> ()
 
 @external(js, "./sqlite.mjs", "query")
-fn sqlite_query(db: Connection, statement: String) -> HostOutcome uses {}
+fn sqlite_query(db: Connection, statement: String) -> HostOutcome
 
 @external(js, "./sqlite.mjs", "execute")
-fn sqlite_execute(db: Connection, statement: String) -> HostOutcome uses {}
+fn sqlite_execute(db: Connection, statement: String) -> HostOutcome
 
 @external(js, "./sqlite.mjs", "batch")
-fn sqlite_batch(db: Connection, statements: String) -> HostOutcome uses {}
+fn sqlite_batch(db: Connection, statements: String) -> HostOutcome
 
 @external(js, "./sqlite.mjs", "ok")
 fn outcome_ok(o: HostOutcome) -> Bool uses {}
@@ -94,10 +94,11 @@ pub handler BunSqlite(db: Connection): Sql {
 ## by the statements `begin`, `commit` and `rollback`. SQLite refuses `begin` inside an open
 ## transaction, so `Sql.transaction` inside another fails with SqlError.
 ##
-## It also fails while another task on the same connection has not ended its transaction, although
-## SQLite may have closed it by itself, as `insert or rollback` does. Otherwise the end of the first
-## transaction would be the end of the second. A task that calls `begin` itself has to call `commit`
-## or `rollback`, whatever happens in between, and `rollback` when `commit` fails.
+## SQLite may close a transaction by itself, as `insert or rollback` does. Until the task has ended
+## it, every other statement on the connection fails with SqlError: SQLite would keep what it writes
+## although the transaction fails. A `begin` of another task fails as well. A task that calls `begin`
+## itself has to call `commit` or `rollback`, whatever happens in between, and `rollback` when
+## `commit` fails.
 pub handler BunSqliteTransaction: Transaction {
   suspend fn begin(resume) {
     run("begin")
