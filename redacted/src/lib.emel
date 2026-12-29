@@ -24,6 +24,12 @@ import Std.Dynamic.{
 import Std.Dynamic.Number
 import Std.Shape.{Shaped}
 
+## A value of `A` that is not shown.
+##
+## It reads as `A` does, even when a field is missing. A failure keeps the kind of `actual` and
+## hides its value and the names in the path inside it, which may be the keys of a Map. It keeps
+## `expected` as the `Decode` of `A` wrote it: when writing a `Decode` by hand, do not put the
+## value you read in `expected`.
 pub opaque type Redacted[A](value: A)
 
 pub fn make[A](value: A) -> Redacted[A] { Redacted(value:) }
@@ -33,10 +39,6 @@ impl Redacted[A]: Show {
   fn show(self) { "<redacted>" }
 }
 
-## Reads as `A` does, even when a field is missing. A failure keeps the kind of `actual` and
-## hides its value and the names in the path inside it, which may be the keys of a Map.
-## It keeps `expected` as the `Decode` of `A` wrote it. When writing a `Decode` by hand, do not
-## put the value you read in `expected`.
 impl Redacted[A: Decode]: Decode {
   fn from_dynamic(d) {
     make(Decode.from_dynamic(d)) escape {

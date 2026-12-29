@@ -105,9 +105,9 @@ fn check_field[A: Decode + Eq](d: Dynamic.Dynamic, expected: A) -> () {
 @test
 fn presence_tells_a_missing_field_from_null() {
   missing: Presence[String] = Absent
-  null: Presence[String] = Null
+  empty: Presence[String] = Null
   check_field(Dynamic.object([]), missing)
-  check_field(Dynamic.object([("token", Dynamic.Null)]), null)
+  check_field(Dynamic.object([("token", Dynamic.Null)]), empty)
   check_field(Dynamic.object([("token", Text("ok"))]), Present("ok"))
 }
 
