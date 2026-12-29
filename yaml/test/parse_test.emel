@@ -154,10 +154,24 @@ fn a_dash_or_a_question_mark_alone_is_no_scalar_in_a_flow_collection() {
     })
   })
   assert failure("[-, -]") == ("unexpected character: -", 1)
-  assert Lib.parse("{:, a: b}") == object([("", Null), ("a", Text("b"))])
   assert Lib.parse("[-1, -a, ?a, :a]") == Items([number(-1), Text("-a"), Text("?a"), Text(":a")])
   assert Lib.parse("{-: 1}") == object([("-", number(1))])
   assert Lib.parse("-]") == Text("-]")
+}
+
+@test
+fn a_key_in_a_flow_mapping_can_be_empty() {
+  ["{:}", "{: }", "{:,}", "{ :\n}", "{: # nothing\n}"].each(|s| {
+    assert (s, Lib.parse(s)) == (s, object([("", Null)]))
+  })
+  ["{: [1]}", "{:[1]}", "{:\t[1]}", "{\n: [1]}"].each(|s| {
+    assert (s, Lib.parse(s)) == (s, object([("", Items([number(1)]))]))
+  })
+  assert Lib.parse("{:, a: b}") == object([("", Null), ("a", Text("b"))])
+  assert Lib.parse("{a: b, : c d}") == object([("a", Text("b")), ("", Text("c d"))])
+  assert Lib.parse("{:a: 1, ::: 2}") == object([(":a", number(1)), ("::", number(2))])
+  assert failure("{: 1, : 2}") == ("repeated key: ", 6)
+  assert failure("[:]") == ("unexpected character: :", 1)
 }
 
 @test
@@ -184,6 +198,8 @@ fn folds_and_chomps_block_scalars() {
     assert Lib.parse(">#{chomp}#{lines}") == Text("#{folded}#{end}")
   })
   assert Lib.parse("|+\n\n\n") == Text("\n\n")
+  # A line of spaces that ends the input counts too (JEF9 of the YAML test suite).
+  assert Lib.parse("- |+\n   ") == Items([Text("\n")])
   assert Lib.parse(">\n\n\n") == Text("")
   assert Lib.parse(">+\n  x\n  y") == Text("x y")
   each = List.range(0, 4000)

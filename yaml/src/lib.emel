@@ -351,9 +351,8 @@ fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
       (Quoted(s), after_quoted(after))
     }
     [c, ..more] -> {
-      # Before a flow indicator, `:` is after an empty key, and `-` and `?` are nothing (7.3.3).
-      alone = if c == ":" { is_break(more) } else { is_plain_break(more, flow) }
-      if is_indicator(c) && (alone || !"-?:".contains(c)) {
+      # `-`, `?` and `:` begin a scalar only with something after them (7.3.3).
+      if is_indicator(c) && (is_plain_break(more, flow) || !"-?:".contains(c)) {
         fail SyntaxError(message: "unexpected character: #{c}", offset: rest.offset)
       }
       (s, after) = plain(rest, flow, [])
@@ -800,7 +799,11 @@ fn flow_mapping(depth: Int, rest: Rest, fields: Map[String, Dynamic]) -> (Dynami
       offset: rest.offset,
     )
     _ -> {
-      (scalar, after_key) = scalar(rest, True)
+      # A `:` that begins a value here comes after an empty key.
+      (scalar, after_key) = rest.chars match {
+        [":", ..more] if is_plain_break(more, True) -> (Plain(""), rest)
+        _                                           -> scalar(rest, True)
+      }
       name = key(scalar)
       if fields.contains(name) {
         fail SyntaxError(message: "repeated key: #{name}", offset: rest.offset)
