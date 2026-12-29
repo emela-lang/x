@@ -56,22 +56,41 @@ function outcome(run) {
   }
 }
 
-// Read just the first words, skipping empty statements, whitespace and comments.
-function isPragma(text) {
+// Reads the words of the statement that `db.query` runs, the first in the text, one with each call.
+// Skips whitespace, comments and the empty statements before it.
+function reader(text) {
   const token = /[ \t-\r\uFEFF]+|--[^\n]*|\/\*[\s\S]*?\*\/|(;|[\w$\u0080-\uFFFF]+)/y;
-  function word() {
+  let started = false;
+  return () => {
     let match;
     while ((match = token.exec(text))) {
-      if (match[1]) return match[1].toLowerCase();
+      if (match[1] === undefined || (match[1] === ";" && !started)) continue;
+      started = true;
+      return match[1].toLowerCase();
     }
-  }
+  };
+}
+
+function isPragma(text) {
+  const word = reader(text);
   let first = word();
-  while (first === ";") first = word();
   if (first === "explain") {
     first = word();
     if (first === "query" && word() === "plan") first = word();
   }
   return first === "pragma";
+}
+
+// What a statement does with the transaction of the connection: `begin`, `commit` or `rollback`, or
+// undefined if it leaves it open. `end` is a `commit`, and `rollback to` goes back to a savepoint.
+function transactionStep(text) {
+  const word = reader(text);
+  const first = word();
+  if (first === "end") return "commit";
+  if (first !== "rollback") return first === "begin" || first === "commit" ? first : undefined;
+  let next = word();
+  if (next === "transaction") next = word();
+  return next === "to" ? undefined : first;
 }
 
 function checkCount(expected, received) {
@@ -95,56 +114,92 @@ const changes = (db, s) => {
   return Number(statement.run(...params).changes);
 };
 
-// The connections on which BunSqliteTransaction began a transaction that it has yet to end. SQLite
-// can close one by itself (`insert or rollback`). It would then keep what the task still writes,
-// and let another task begin a transaction, which the `commit` or `rollback` of the first task
-// would end.
-const begun = new WeakSet();
+// The transaction that BunSqliteTransaction began on a connection and has yet to end: the id of that
+// handler, and whether SQLite has closed the transaction by itself (`insert or rollback`). SQLite
+// would then keep what the task still writes, and let another task begin a transaction, which the
+// `commit` or `rollback` of the first task would end.
+const begun = new WeakMap();
 
-// `begin`, `commit` or `rollback` if `s` is exactly the statement of BunSqliteTransaction for it.
-const transactionWord = (s) =>
-  s.params.length === 0
-    ? /^(begin|commit|rollback) \/\* BunSqliteTransaction \*\/$/.exec(s.text)?.[1]
-    : undefined;
+// Each BunSqliteTransaction has an id that no other text has, so that no statement of the program
+// is taken for one of the handler.
+export const newId = () => crypto.randomUUID();
 
-// For a statement of the program.
-function checkActive(db) {
-  if (begun.has(db) && !db.inTransaction) throw new Error("cannot execute - no transaction is active");
+// The comment by which the handler marks its statements, with its id.
+const MARK = /\/\* BunSqliteTransaction ([0-9a-f-]{36}) \*\//;
+
+// Runs a statement, and notes if SQLite closed the transaction. It does so only as a statement
+// fails: a transaction that a statement ends without failing was ended by the program.
+function noting(db, run) {
+  const transaction = db.inTransaction ? begun.get(db) : undefined;
+  try {
+    return run();
+  } catch (e) {
+    if (transaction !== undefined && !db.inTransaction) transaction.closed = true;
+    throw e;
+  }
+}
+
+// Runs a statement of the program.
+function runOwn(db, run) {
+  if (begun.get(db)?.closed) throw new Error("cannot execute - no transaction is active");
+  return noting(db, run);
+}
+
+// Runs a statement of the handler with this id. What it does is read from the statement: a handler
+// of Sql in between may have changed it (`begin immediate`, or a savepoint in its place).
+function runStep(db, id, statement) {
+  const step = transactionStep(statement.text);
+  const transaction = begun.get(db);
+  if (step === "begin") {
+    // The message of SQLite when it has not closed the transaction.
+    if (transaction !== undefined) throw new Error("cannot start a transaction within a transaction");
+    const count = changes(db, statement);
+    begun.set(db, { id, closed: false });
+    return count;
+  }
+  if (step === undefined || transaction?.id !== id) return runOwn(db, () => changes(db, statement));
+  if (step === "rollback") {
+    // This ends it also when it fails. SQLite refuses a `rollback` of what it has rolled back by
+    // itself, but that is no failure.
+    begun.delete(db);
+    return transaction.closed ? 0 : changes(db, statement);
+  }
+  // After a `commit` that fails, a `rollback` comes.
+  const count = noting(db, () => changes(db, statement));
+  begun.delete(db);
+  return count;
 }
 
 export function query(db, json) {
-  return outcome(() => {
-    checkActive(db);
-    const [statement, params] = prepare(db, JSON.parse(json));
-    return "[" + statement.all(...params).map(row).join(",") + "]";
-  });
+  return outcome(() =>
+    runOwn(db, () => {
+      const [statement, params] = prepare(db, JSON.parse(json));
+      return "[" + statement.all(...params).map(row).join(",") + "]";
+    }),
+  );
 }
 
 export function execute(db, json) {
   return outcome(() => {
     const s = JSON.parse(json);
-    const word = transactionWord(s);
-    if (word === undefined) checkActive(db);
-    if (word === "begin" && begun.has(db)) {
-      // The message of SQLite when it has not closed the transaction.
-      throw new Error("cannot start a transaction within a transaction");
-    }
-    // A `rollback` ends it also when it fails. After a `commit` that fails, a `rollback` comes.
-    // SQLite refuses a `rollback` of what it has rolled back by itself, but that is no failure.
-    if (word === "rollback" && begun.delete(db) && !db.inTransaction) return "0";
-    const count = changes(db, s);
-    if (word === "begin") begun.add(db);
-    if (word === "commit") begun.delete(db);
-    return String(count);
+    const mark = MARK.exec(s.text);
+    if (mark === null) return String(runOwn(db, () => changes(db, s)));
+    // Without the id, the text is the same each time, as `db.query` keeps the statements it made.
+    return String(runStep(db, mark[1], { ...s, text: s.text.replace(MARK, "") }));
   });
 }
 
 export function batch(db, json) {
-  return outcome(() => {
-    checkActive(db);
-    const statements = JSON.parse(json);
-    return JSON.stringify(db.transaction(() => statements.map((s) => changes(db, s)))());
-  });
+  return outcome(() =>
+    runOwn(db, () => {
+      const statements = JSON.parse(json);
+      // It would end the transaction or savepoint of the batch, and what comes after it would stay
+      // although the batch fails.
+      const step = statements.map((s) => transactionStep(s.text)).find((s) => s === "commit" || s === "rollback");
+      if (step !== undefined) throw new Error(`cannot ${step} within a batch`);
+      return JSON.stringify(db.transaction(() => statements.map((s) => changes(db, s)))());
+    }),
+  );
 }
 
 export const ok = (o) => o.ok;

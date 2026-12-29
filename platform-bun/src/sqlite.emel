@@ -51,6 +51,9 @@ fn sqlite_execute(db: Connection, statement: String) -> HostOutcome
 @external(js, "./sqlite.mjs", "batch")
 fn sqlite_batch(db: Connection, statements: String) -> HostOutcome
 
+@external(js, "./sqlite.mjs", "newId")
+fn new_id() -> String
+
 @external(js, "./sqlite.mjs", "ok")
 fn outcome_ok(o: HostOutcome) -> Bool uses {}
 
@@ -69,7 +72,8 @@ fn outcome_result(o: HostOutcome) -> String uses {}
 ##
 ## A statement given more or fewer parameters than it has `?` fails with SqlError. SQLite does
 ## not roll back changes to connection settings made by a PRAGMA such as `ignore_check_constraints`.
-## They stay in effect on that connection even if the batch or transaction fails.
+## They stay in effect on that connection even if the batch or transaction fails. A batch with a
+## statement that ends a transaction (`commit`, `end`, `rollback`) fails, and none of it runs.
 pub handler BunSqlite(db: Connection): Sql {
   init(path: String) {
     BunSqlite(db: sqlite_open(path))
@@ -99,26 +103,32 @@ pub handler BunSqlite(db: Connection): Sql {
 ## although the transaction fails. A `begin` of another task fails as well. A task that calls `begin`
 ## itself has to call `commit` or `rollback`, whatever happens in between, and `rollback` when
 ## `commit` fails.
-pub handler BunSqliteTransaction: Transaction {
+##
+## BunSqlite knows these statements by a comment in them. A handler of Sql between the two that
+## changes the text of statements has to keep it.
+pub handler BunSqliteTransaction(id: String): Transaction {
+  init() {
+    BunSqliteTransaction(id: new_id())
+  }
   suspend fn begin(resume) {
-    run("begin")
+    run("begin", self.id)
     resume(())
   }
   suspend fn commit(resume) {
-    run("commit")
+    run("commit", self.id)
     resume(())
   }
   suspend fn rollback(resume) {
-    run("rollback")
+    run("rollback", self.id)
     resume(())
   }
 }
 
-# The comment tells the host that the statement is from this handler (`transactionWord` in
-# sqlite.mjs) and not one that the program wrote, for which nothing is remembered.
-fn run(word: String) -> () fails SqlError uses { Sql } {
+# The comment tells the host that this is a statement of the handler with this id (`MARK` in
+# sqlite.mjs). For a statement without it, which the program wrote, nothing is remembered.
+fn run(word: String, id: String) -> () fails SqlError uses { Sql } {
   sql <- Sql
-  sql.execute(Statement(text: "#{word} /* BunSqliteTransaction */", params: []))
+  sql.execute(Statement(text: "#{word} /* BunSqliteTransaction #{id} */", params: []))
   ()
 }
 
