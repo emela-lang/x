@@ -72,3 +72,20 @@ fn power_of_2048_bits_with_a_small_exponent() {
   assert power(RFC_N, RFC_S, "03")
     == "1475f10454fed587b12b8fb9bc7af6a993e39d1f6fb6927a944410265fd68d1792adafe0f79d846e8f4eb347cd0c77cbe4139e0c55ccfe742829ed69b2318a7e68d22a7fccc5c6af7487863c57c7d1f859a3d57a7b76771837ef1d3be67ed299cda80bf02f27ebf61ef998740e3f13bdefb321ecdb86ea1fc9ccf5b51ea914fc2ecb543ad1519d5ff074375ee31655f8a532646c81196b4a328f6a9368b920f0efe2b3a36c380e316a1d9ba145c2ae1666b5a38e1716cfde7e616f68c864d13850e8255ca6d21af29e3607693cee6ec2ac603364d782ee58de735e5e69664fb9b95343a0d651c6482bac5f6f9b070799c18da943dacd74c5be86247905da770f"
 }
+
+@test
+fn a_modulus_keeps_the_number_of_limbs() {
+  assert Natural.limb_count(Natural.modulus([3, 0, 1])) == 3
+}
+
+@test
+fn zero_has_no_low_bit_set() {
+  assert !Natural.is_odd([])
+  assert !Natural.is_odd([0])
+  assert Natural.is_odd([1])
+}
+
+@test
+fn squaring_three_modulo_five_gives_four() {
+  assert power("05", "03", "02") == "04"
+}

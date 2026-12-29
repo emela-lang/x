@@ -102,3 +102,82 @@ fn a_table_wraps_to_eighty_columns() {
       "                 line is full",
     ].join("\n")
 }
+
+@test
+fn a_first_cell_of_thirty_columns_still_fits() {
+  cell = "123456789012345678901234567890"
+  assert Layout.table([(cell, "here")]) == "  #{cell}  here"
+  assert Layout.table([("#{cell}1", "below")]) == "  #{cell}1\n          below"
+}
+
+@test
+fn combining_marks_at_both_ends_of_the_block_take_no_columns() {
+  assert Layout.columns("a\u{300}b\u{36f}") == 2
+  assert Layout.columns("\u{370}") == 1
+}
+
+@test
+fn the_first_line_counts_the_prefix_and_the_gap_between_cells() {
+  start = List.range(0, 75).map(|_| "x").join("")
+  assert Layout.paragraph(start, "ab cd e")
+    == "#{start}ab cd\n#{List.range(0, 75).map(|_| " ").join("")}e"
+  text = List.range(0, 37).map(|_| "x").join(" ")
+  assert Layout.table([("a", "#{text} y")]) == "  a  #{text} y"
+  assert Layout.table([("", "text")]) == "    text"
+}
+
+@test
+fn a_word_that_just_fits_is_not_split_at_a_no_break_space() {
+  assert Layout.wrap("a b\u{a0}c", 3) == ["a", "b c"]
+  assert Layout.wrap("abc日", 3) == ["abc", "日"]
+}
+
+# Layout approximates terminal widths by blocks. Check the first character and
+# the one just past each block, including where a mark borders a wide block.
+@test
+fn marks_and_wide_characters_have_distinct_boundaries() {
+  width = |point| Layout.columns(String.from_code_point(point).or("?"))
+  assert [0x200B, 0x20D0, 0xFE00, 0xFE20, 0x1F3FB, 0xE0100].map(width) == [0, 0, 0, 0, 0, 0]
+  assert [0x2010, 0x2100, 0x309B, 0xFE10, 0xFE30, 0x1F400, 0xE01F0].map(width)
+    == [1, 1, 2, 2, 2, 2, 1]
+  starts = [
+    0x1100,
+    0x2E80,
+    0x3041,
+    0x3250,
+    0xA960,
+    0xAC00,
+    0xF900,
+    0xFE10,
+    0xFE30,
+    0xFF01,
+    0xFFE0,
+    0x16FE0,
+    0x1F300,
+    0x1F680,
+    0x1F900,
+    0x1FA70,
+    0x20000,
+  ]
+  after = [
+    0x1160,
+    0x303F,
+    0x3248,
+    0xA4C7,
+    0xA97D,
+    0xD7A4,
+    0xFB00,
+    0xFE1A,
+    0xFE6C,
+    0xFF61,
+    0xFFE7,
+    0x1B2FC,
+    0x1F650,
+    0x1F700,
+    0x1FA00,
+    0x1FB00,
+    0x3FFFE,
+  ]
+  assert starts.all(|c| width(c) == 2)
+  assert after.all(|c| width(c) == 1)
+}

@@ -162,3 +162,9 @@ fn json_schema_reads_the_same_rules() {
   assert Json.to_string(Lib.document(shape))
     == "{\"$defs\":{\"Line\":{\"properties\":{\"name\":{\"maxLength\":20,\"minLength\":1,\"type\":\"string\"},\"quantity\":{\"$ref\":\"#/$defs/Quantity\"},\"tags\":{\"items\":{\"type\":\"string\"},\"maxItems\":3,\"type\":\"array\"}},\"required\":[\"name\",\"quantity\",\"tags\"],\"type\":\"object\"},\"Quantity\":{\"maximum\":99,\"minimum\":1,\"type\":\"integer\"}},\"$ref\":\"#/$defs/Line\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}"
 }
+
+@test
+fn a_reference_escapes_the_pointer_token_then_the_uri_fragment() {
+  assert schema_text(Ref("AZaz09 ~/{x}"))
+    == "{\"$ref\":\"#/$defs/AZaz09%20~0~1%7Bx%7D\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}"
+}

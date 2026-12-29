@@ -406,3 +406,15 @@ fn a_choice_is_a_variant_in_kebab_case() {
   assert REPORT.parse(["-", "-fjson-lines", "-ca", "-c", "b"])
     == Report(input: "-", format: JsonLines, column: ["a", "b"])
 }
+
+type Paths(first: Option[String], second: Option[String], last: String) derive Eq, Shaped, Decode
+
+@test
+fn the_first_optional_word_does_not_take_the_required_one() {
+  cmd: Command[Paths] = Lib.command(
+    "copy",
+    "",
+    [positional("first", ""), positional("second", ""), positional("last", "")],
+  )
+  assert cmd.parse(["a", "b"]) == Paths(first: Some("a"), second: None, last: "b")
+}

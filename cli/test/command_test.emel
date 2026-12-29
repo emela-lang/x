@@ -208,6 +208,10 @@ fn a_short_name_is_one_letter() {
   # `-5` is a number.
   assert short("5") == "`Pack.level` has the short name `5`, #{letter}"
   assert short("L") == "none"
+  assert ["A", "Z", "a", "z"].all(|name| short(name) == "none")
+  assert ["[", "{"].all(
+    |name| short(name) == "`Pack.level` has the short name `#{name}`, #{letter}",
+  )
 }
 
 # ---- Types ----
@@ -462,4 +466,47 @@ fn two_tags_with_the_same_choice_would_hide_one_another() {
     cmd
   })
     == "`Logger.level` has two choices written as `info`"
+}
+
+type EqualSign(@key("a=b") a: Int) derive Shaped, Decode
+type Delete(@key("a\u{7f}b") a: Int) derive Shaped, Decode
+type Bang(@key("a!") a: Int) derive Shaped, Decode
+
+@test
+fn an_option_name_may_have_an_exclamation_mark_but_not_equals_or_delete() {
+  assert mistake(|| {
+    cmd: Command[EqualSign] = Lib.command("equal", "", [])
+    cmd
+  }).contains("cannot be written")
+  assert mistake(|| {
+    cmd: Command[Delete] = Lib.command("delete", "", [])
+    cmd
+  }).contains("cannot be written")
+  assert mistake(|| {
+    cmd: Command[Bang] = Lib.command("bang", "", [])
+    cmd
+  })
+    == "none"
+}
+
+enum Kind { Fast, Slow } derive Shaped, Decode
+type Settings(kind: Kind) derive Shaped, Decode
+
+@test
+fn choices_belong_to_the_type_and_only_options_can_count() {
+  assert pack([positional("level", "").counted()]).contains("only an option")
+  assert pack([positional("dry_run", "").choices(["yes"])]).contains("has the choices of its type")
+  assert mistake(|| {
+    cmd: Command[Settings] = Lib.command("run", "", [option("kind", "").choices(["fast"])])
+    cmd
+  })
+    == "`Settings.kind` has the choices of its type"
+}
+
+@test
+fn an_unreadable_default_does_not_reserve_the_negative_name() {
+  assert mistake(|| {
+    cmd: Command[Negated] = Lib.command("paint", "", [option("color", "").default("maybe")])
+    cmd
+  }).contains("expected true or false")
 }

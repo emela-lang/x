@@ -59,3 +59,19 @@ fn order_is_the_order_of_lists() {
 fn show_is_the_constructor_form() {
   assert "#{NonEmptyList(1, [2, 3])}" == "NonEmptyList(head: 1, tail: [2, 3])"
 }
+
+@test
+fn appending_at_any_split_gives_back_the_list() {
+  assert List.range(2, 20).all(|n| {
+    xs = List.range(0, n)
+    List.range(1, n).all(|i| {
+      (Lib.from_list(xs.take(i)), Lib.from_list(xs.drop(i))) match {
+        (Some(left), Some(right)) -> {
+          joined = left.append(right)
+          joined.to_list() == xs && joined.length() == n && joined.last() == n - 1
+        }
+        _ -> False
+      }
+    })
+  })
+}

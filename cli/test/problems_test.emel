@@ -482,3 +482,18 @@ fn a_missing_value_does_not_echo_the_argument_after_it() {
   assert !answer(cmd, ["--token", "--my-private-value"]).contains("my-private-value")
   assert !answer(cmd, ["--output", "--\u{1b}[31mred"]).contains("\u{1b}")
 }
+
+type Hidden(count: Pin) derive Shaped, Decode
+
+@test
+fn an_unexpected_value_of_a_secret_counter_is_not_echoed() {
+  cmd: Command[Hidden] = Lib.command("run", "", [option("count", "").counted()])
+  message = {
+    cmd.parse(["--count=private"])
+    ""
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+  assert message == "--count: takes no value"
+}

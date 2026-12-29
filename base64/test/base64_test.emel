@@ -130,3 +130,32 @@ fn decode_refuses_unused_bits_that_are_not_zero() {
   assert url_failure("Zh") == ("the unused bits are not zero", 1)
   assert url_failure("Zm9") == ("the unused bits are not zero", 2)
 }
+
+@test
+fn only_the_first_six_bits_choose_the_first_character() {
+  assert Lib.encode(Bytes.hex("040000")) == "BAAA"
+  assert Lib.encode(Bytes.hex("0400")) == "BAA="
+}
+
+@test
+fn decode_refuses_the_character_after_each_range() {
+  assert failure("[AAA") == ("expected a base64 character", 0)
+  assert failure("{AAA") == ("expected a base64 character", 0)
+  assert failure(":AAA") == ("expected a base64 character", 0)
+}
+
+@test
+fn an_unpadded_tail_reports_the_position_in_the_whole_input() {
+  assert url_failure("Zm9vY!") == ("expected a base64 character", 5)
+  assert url_failure("Zm9vY!A") == ("expected a base64 character", 5)
+  assert url_failure("Zm9vYg!") == ("expected a base64 character", 6)
+}
+
+@test
+fn a_bad_character_points_to_its_place_in_any_quad() {
+  chars = "Zm9vYmFy".chars()
+  assert List.range(0, chars.length()).all(|i| {
+    broken = "#{chars.take(i).join("")}!#{chars.drop(i + 1).join("")}"
+    failure(broken) == ("expected a base64 character", i)
+  })
+}

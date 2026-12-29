@@ -97,3 +97,15 @@ fn a_choice_is_one_of_its_words() {
   assert Value.read(format, "JsonLines") == Dynamic.variant("JsonLines", None)
   assert outcome(format, "yaml") == "expected json, json-lines or text"
 }
+
+@test
+fn the_limit_on_a_numeral_counts_the_sign_too() {
+  zeros = List.range(0, 999).map(|_| "0").join("")
+  assert outcome(Real, "#{zeros}1") == "1"
+  assert outcome(Real, "+#{zeros}1") == "expected a number"
+}
+
+@test
+fn the_greatest_finite_float_is_in_range() {
+  assert Value.read(Real, "1.7976931348623157e308") == parsed("1.7976931348623157e308")
+}

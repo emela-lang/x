@@ -83,3 +83,31 @@ fn a_word_starts_after_a_digit() {
   assert Names.kebab("Http2Server") == "http2-server"
   assert Names.kebab("V2API") == "v2-api"
 }
+
+@test
+fn capitals_after_lower_case_letters_and_digits_start_words() {
+  assert Names.kebab("aAzZ0A9Z") == "a-az-z0-a9-z"
+  assert Names.kebab("AZaz") == "a-zaz"
+}
+
+@test
+fn a_suggestion_needs_at_most_one_slip_per_three_letters() {
+  assert Names.closest(["abcdefghi"], "xbcxefxhi") == Some("abcdefghi")
+  assert Names.closest(["abcdefghi"], "xbcxefxhx") == None
+  assert Names.closest(["abc"], "acb") == Some("abc")
+  assert Names.closest(["abc"], "acx") == None
+  assert Names.closest(["abc"], "axbc") == Some("abc")
+  assert Names.closest(["abc"], "ac") == Some("abc")
+}
+
+@test
+fn a_punctuation_mark_does_not_start_a_word_like_a_letter_or_digit() {
+  assert Names.kebab("a[z{A:A") == "a[z{a:a"
+  assert Names.kebab("zA") == "z-a"
+}
+
+@test
+fn an_exact_name_wins_and_four_slips_are_too_many() {
+  assert Names.closest(["cats", "cat"], "cat") == Some("cat")
+  assert Names.closest(["abcdefghijkl"], "xbcxefxhixkl") == None
+}
