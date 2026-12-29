@@ -116,6 +116,13 @@ fn refuses_what_breaks_a_rule() {
   assert others == []
 }
 
+@test
+fn points_to_the_distance_that_ends_at_a_byte_boundary() {
+  bad = BadBlock("a match goes back 2 bytes, to before the start of the data")
+  assert unpack_hex("9b00") == Invalid(Truncated, 2)
+  assert ["9b0084", "9b008400"].map(unpack_hex) == [Invalid(bad, 2), Invalid(bad, 2)]
+}
+
 # The lengths at which a cut `stream` is anything else than `Truncated`.
 fn other_ends(stream: Bytes) -> List[Int] {
   List.range(0, stream.size()).filter(|n| unpack(stream.slice(0, n)) != Invalid(Truncated, n))

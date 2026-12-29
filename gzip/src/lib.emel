@@ -125,7 +125,7 @@ pub fn compress_with_header(data: Bytes, level: Level, header: Header) -> Bytes 
 ## Anything else there is `TrailingData`. The checksums and the sizes are checked.
 pub fn decompress(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooLarge {
   loop go(at: 0, left: limit, parts: []) {
-    (_, start) = read_header(data, at)
+    (_, start) = read_header(data, at, decode_text: False)
     found = inflated(data, start, Bytes.empty(), left, limit, 32768)
     end = found.end
     if little_endian_at(data, end, 4) != Crc.crc32(found.bytes) {
@@ -148,7 +148,7 @@ pub fn decompress(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooLarge
 
 ## The header of a gzip file, of the first member if it has several.
 pub fn header(data: Bytes) -> Header fails InvalidData {
-  (header, _) = read_header(data, 0)
+  (header, _) = read_header(data, 0, decode_text: True)
   header
 }
 
@@ -188,11 +188,16 @@ pub fn compress_zlib_with_dictionary(data: Bytes, level: Level, dictionary: Byte
 ## The data of a zlib stream, at most `limit` bytes. Its checksum is checked. If it was compressed
 ## with a dictionary, this fails with `NeedsDictionary`.
 pub fn decompress_zlib(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooLarge {
-  decompress_zlib_with_dictionary(data, limit, Bytes.empty())
+  read_zlib(data, limit, None)
 }
 
 ## The data of a zlib stream that may have been compressed with `dictionary`, at most `limit` bytes.
 pub fn decompress_zlib_with_dictionary(data: Bytes, limit: Int, dictionary: Bytes) -> Bytes
+  fails InvalidData | TooLarge {
+  read_zlib(data, limit, Some(dictionary))
+}
+
+fn read_zlib(data: Bytes, limit: Int, dictionary: Option[Bytes]) -> Bytes
   fails InvalidData | TooLarge {
   method = little_endian_at(data, 0, 1)
   if method.bit_and(15) != 8 || method > 0x7F {
@@ -206,10 +211,10 @@ pub fn decompress_zlib_with_dictionary(data: Bytes, limit: Int, dictionary: Byte
     (2, Bytes.empty())
   } else {
     id = big_endian_at(data, 2)
-    if id != Crc.adler32(dictionary) {
-      fail InvalidData(reason: NeedsDictionary(id), offset: 2)
+    dictionary match {
+      Some(given) where Crc.adler32(given) == id -> (6, given)
+      _ -> fail InvalidData(reason: NeedsDictionary(id), offset: 2)
     }
-    (6, dictionary)
   }
   # RFC 1950, section 2.2: CINFO limits matches even if more output is available.
   window = Int.shift_left(1, 8 + method / 16)
@@ -334,17 +339,20 @@ fn terminated(text: Option[String]) -> Bytes {
 }
 
 fn starts_member(data: Bytes, at: Int) -> Bool {
-  start = data.slice(at, at + 2)
-  start == MAGIC.slice(0, start.size())
+  n = Int.min(2, data.size() - at)
+  data.slice(at, at + n) == MAGIC.slice(0, n)
 }
 
 # The header of the gzip member at `at`, and the offset of the compressed data after it.
-fn read_header(data: Bytes, at: Int) -> (Header, Int) fails InvalidData {
+fn read_header(data: Bytes, at: Int, decode_text: Bool) -> (Header, Int) fails InvalidData {
   if !starts_member(data, at) {
     fail InvalidData(
       reason: BadHeader("this is not gzip data, which starts with 1f 8b"),
       offset: at,
     )
+  }
+  if too_short(data.size(), at, 3) {
+    fail truncated(data)
   }
   method = little_endian_at(data, at + 2, 1)
   if method != 8 {
@@ -354,6 +362,9 @@ fn read_header(data: Bytes, at: Int) -> (Header, Int) fails InvalidData {
   if flags >= 32 {
     fail InvalidData(reason: BadHeader("the header has unknown flags"), offset: at + 3)
   }
+  if too_short(data.size(), at, 10) {
+    fail truncated(data)
+  }
   time = little_endian_at(data, at + 4, 4)
   # The other two bytes, the effort and the operating system, say nothing about the data.
   start = at + 10
@@ -361,14 +372,23 @@ fn read_header(data: Bytes, at: Int) -> (Header, Int) fails InvalidData {
     (Bytes.empty(), start)
   } else {
     size = little_endian_at(data, start, 2)
-    end = start + 2 + size
-    if end > data.size() {
+    from = start + 2
+    if too_short(data.size(), from, size) {
       fail truncated(data)
     }
-    (data.slice(start + 2, end), end)
+    end = from + size
+    (data.slice(from, end), end)
   }
-  (name, comment_at) = if flags.bit_and(8) == 0 { (None, name_at) } else { text(data, name_at) }
-  (comment, end) = if flags.bit_and(16) == 0 { (None, comment_at) } else { text(data, comment_at) }
+  (name, comment_at) = if flags.bit_and(8) == 0 {
+    (None, name_at)
+  } else {
+    text(data, name_at, decode_text)
+  }
+  (comment, end) = if flags.bit_and(16) == 0 {
+    (None, comment_at)
+  } else {
+    text(data, comment_at, decode_text)
+  }
   body = if flags.bit_and(2) == 0 {
     end
   } else {
@@ -376,9 +396,6 @@ fn read_header(data: Bytes, at: Int) -> (Header, Int) fails InvalidData {
       fail InvalidData(reason: BadHeader("the checksum of the header does not match"), offset: end)
     }
     end + 2
-  }
-  if body > data.size() {
-    fail truncated(data)
   }
   modified = if time == 0 {
     None
@@ -388,18 +405,25 @@ fn read_header(data: Bytes, at: Int) -> (Header, Int) fails InvalidData {
   (Header(name:, comment:, modified:, extra:), body)
 }
 
-# The text that ends with a zero, and the offset after it.
-fn text(data: Bytes, from: Int) -> (Option[String], Int) fails InvalidData {
+# The text if wanted, and the offset after the zero that ends it.
+fn text(data: Bytes, from: Int, decode: Bool) -> (Option[String], Int) fails InvalidData {
   end = loop go(i: from) {
-    if little_endian_at(data, i, 1) == 0 { i } else { go(i + 1) }
+    data.get(i) match {
+      None    -> fail truncated(data)
+      Some(0) -> i
+      Some(_) -> go(i + 1)
+    }
   }
-  found = data.slice(from, end)
-  s = Bytes.decode_utf8(found) match {
+  value = if decode { Some(decoded(data.slice(from, end))) } else { None }
+  (value, end + 1)
+}
+
+fn decoded(found: Bytes) -> String {
+  Bytes.decode_utf8(found) match {
     Some(s) -> s
     # The numbers of the characters of Latin-1 are their code points.
     None    -> String.concat(found.to_list().filter_map(String.from_code_point))
   }
-  (Some(s), end + 1)
 }
 
 fn after_zeros(data: Bytes, from: Int) -> Int {
@@ -408,9 +432,13 @@ fn after_zeros(data: Bytes, from: Int) -> Int {
   }
 }
 
+fn too_short(size: Int, at: Int, n: Int) -> Bool {
+  n > size - at
+}
+
 # The number in the `n` bytes from `at` on, at most 4, the lowest first.
 fn little_endian_at(data: Bytes, at: Int, n: Int) -> Int fails InvalidData {
-  if at + n > data.size() {
+  if too_short(data.size(), at, n) {
     fail truncated(data)
   }
   loop go(i: n - 1, acc: 0) {
@@ -419,7 +447,7 @@ fn little_endian_at(data: Bytes, at: Int, n: Int) -> Int fails InvalidData {
 }
 
 fn big_endian_at(data: Bytes, at: Int) -> Int fails InvalidData {
-  if at + 4 > data.size() {
+  if too_short(data.size(), at, 4) {
     fail truncated(data)
   }
   loop go(i: 0, acc: 0) {
@@ -440,4 +468,27 @@ fn bytes(xs: List[Int]) -> Bytes {
     Some(b) -> b
     None    -> panic("a value that is not a byte in a header")
   }
+}
+
+@test
+fn skips_the_name_and_comment_when_decompressing() {
+  field = loop go(b: Bytes.hex("ff")) {
+    if b.size() == 65536 { b.append(Bytes.hex("00")) } else { go(b.append(b)) }
+  }
+  start = Bytes.hex("1f8b08180000000000ff")
+  data = Bytes.concat([start, field, field, Bytes.hex("03000000000000000000")])
+  assert decompress(data, limit: 0) == Bytes.empty()
+  (found, body) = read_header(data, 0, decode_text: False)
+  assert body == start.size() + 2 * field.size()
+  assert (found.name == None && found.comment == None)
+}
+
+@test
+fn checks_the_bytes_left_near_the_largest_offset() {
+  size = 2147483647
+  assert !too_short(size, size - 2, 2)
+  assert too_short(size, size - 1, 2)
+  assert too_short(size, size, 1)
+  assert too_short(size, size - 3, 4)
+  assert too_short(size, size - 65534, 65535)
 }

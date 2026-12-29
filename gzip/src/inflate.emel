@@ -230,11 +230,12 @@ fn filled(state: State, window: Int) -> State fails Truncated | Malformed {
           )
         }
         if distance > written {
-          fail malformed(
-            Input(data:, at: at7, bits: bits7, count: count7),
-            y,
-            "a match goes back #{distance} bytes, to before the start of the data",
-          )
+          message = "a match goes back #{distance} bytes, to before the start of the data"
+          # Without extra bits the distance code itself shows the error.
+          if y == 0 {
+            fail malformed(Input(data:, at: at5, bits: bits5, count: count5), m, message)
+          }
+          fail malformed(Input(data:, at: at7, bits: bits7, count: count7), y, message)
         }
         go(
           ring,
@@ -371,19 +372,20 @@ const NOTHING: Block = Block(
 # have all of them.
 fn stored(input: Input) -> (Int, Input) fails Truncated | Malformed {
   at = boundary(input)
+  if 4 > input.data.size() - at {
+    fail Truncated
+  }
   byte = |i| input.data.get(at + i).or(0)
   size = byte(0) + byte(1) * 256
   check = byte(2) + byte(3) * 256
-  if at + 4 > input.data.size() {
-    fail Truncated
-  }
   if size + check != 0xFFFF {
     fail Malformed(message: "the size of a stored block does not match its complement", offset: at)
   }
-  if at + 4 + size > input.data.size() {
+  start = at + 4
+  if size > input.data.size() - start {
     fail Truncated
   }
-  (size, Input(data: input.data, at: at + 4, bits: 0, count: 0))
+  (size, Input(data: input.data, at: start, bits: 0, count: 0))
 }
 
 const LITERAL_ENTRIES: Array[Int] = Array.from_list(List.map(List.range(0, 288), literal_entry))
