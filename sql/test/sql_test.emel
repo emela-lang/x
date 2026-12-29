@@ -217,8 +217,8 @@ fn pause(ready: use Deferred[()]) -> () uses { Async } {
   }
 }
 
-handler Waiting(at: Sent, ready: use Deferred[()]): Transaction {
-  init(at: Sent, ready: use Deferred[()]) { Self(at:, ready:) }
+handler Waiting(at: Sent, ready: use Deferred[()], ending: use Deferred[()]): Transaction {
+  init(at: Sent, ready: use Deferred[()], ending: use Deferred[()]) { Self(at:, ready:, ending:) }
   suspend fn begin(resume) {
     if self.at == Began { pause(self.ready) }
     sent(Began)
@@ -231,19 +231,47 @@ handler Waiting(at: Sent, ready: use Deferred[()]): Transaction {
   }
   suspend fn rollback(resume) {
     if self.at == RolledBack {
-      # Lets the parent end the group before the rollback does its work.
+      # The rollback goes on only after its task was interrupted.
       self.ready.complete(())
-      List.range(0, 100).each(|_| self.ready.await())
+      self.ending.await()
     }
     sent(RolledBack)
     fail SqlError(message: "rollback refused")
   }
 }
 
+effect Watch {
+  suspend fn wait() -> ()
+}
+
+# Tells `ready` that its task waits, and `ending` that the group of the task ends: that interrupts
+# all tasks of the group, and then waits for them.
+handler Watching(ready: use Deferred[()], ending: use Deferred[()]): Watch {
+  init(ready: use Deferred[()], ending: use Deferred[()]) { Self(ready:, ending:) }
+  suspend fn wait(resume) {
+    pause(self.ready)
+    resume(())
+  }
+  release {
+    sent(ENDING)
+    _ = self.ending.complete(())
+  }
+}
+
+const ENDING: Sent = ran("the group ends")
+
+# What a transaction sends if its task is interrupted while it waits in the handler of `at`.
 fn interrupted(at: Sent) -> List[Sent] fails SqlError {
   (_, after) = State.run(answering([]), || {
-    with ready = Deferred[()] {
-      with TestSql, Waiting(at:, ready:), group = Task.Group {
+    with ready = Deferred[()], watched = Deferred[()], ending = Deferred[()] {
+      with TestSql, Waiting(at:, ready:, ending:), group = Task.Group {
+        _ = group.start(|| {
+          with Watching(ready: watched, ending:) {
+            watch <- Watch
+            watch.wait()
+          }
+        })
+        watched.await()
         _ = group.start(|| {
           Lib.transaction(|| {
             if at == RolledBack { fail SqlError(message: "body failed") }
@@ -258,21 +286,22 @@ fn interrupted(at: Sent) -> List[Sent] fails SqlError {
 
 @test
 fn an_interrupted_begin_does_not_roll_back() {
-  assert interrupted(Began) == []
+  assert interrupted(Began) == [ENDING]
 }
 
 @test
 fn an_interrupted_commit_rolls_back_once() {
-  assert interrupted(Committed) == [Began, RolledBack]
+  sent = interrupted(Committed)
+  assert sent.filter(|s| s != ENDING) == [Began, RolledBack]
 }
 
 @test
 fn a_rollback_ends_although_the_task_is_interrupted_during_it() {
-  assert interrupted(RolledBack) == [Began, RolledBack]
+  assert interrupted(RolledBack) == [Began, ENDING, RolledBack]
 }
 
-# What a transaction sends if its task is interrupted after `calls` calls that can suspend, more
-# or less: a task that waits for nothing lets others run only now and then.
+# What a transaction sends if its task calls what can suspend `calls` times before it, and is
+# interrupted as soon as it lets others run.
 fn interrupted_after(calls: Int, body: fn() -> () fails SqlError uses { Sql }) -> List[Sent]
   fails SqlError {
   (_, after) = State.run(answering([]), || {
@@ -292,7 +321,16 @@ fn interrupted_after(calls: Int, body: fn() -> () fails SqlError uses { Sql }) -
 
 @test
 fn a_transaction_ends_wherever_its_task_is_interrupted() {
-  sent = List.range(960, 1010).flat_map(|calls| {
+  # A task that waits for nothing lets others run after some number of calls. That can be any
+  # number, so look for one with which it does before the transaction.
+  before = List.range(0, 400).map(|n| 25 * n).find(|calls| {
+    interrupted_after(calls, || ()) == []
+  })
+  last = before match {
+    Some(calls) -> calls
+    None        -> panic("a task never lets others run")
+  }
+  sent = List.range(Int.max(0, last - 50), last + 1).flat_map(|calls| {
     [False, True].map(|fails| {
       interrupted_after(calls, || {
         Lib.execute("insert a", [])
