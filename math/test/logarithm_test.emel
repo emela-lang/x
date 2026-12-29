@@ -129,6 +129,12 @@ const LOG2_VALUES: List[(Float, String, Float, Float)] = [
     -1.601713251907459e-16,
     -1.6017132519074588e-16,
   ),
+  (
+    1.9999999999999998,
+    "0.99999999999999983982867480925411",
+    0.9999999999999998,
+    0.9999999999999999,
+  ),
   (0.7, "-0.51457317282975833195482164982664", -0.5145731728297583, -0.5145731728297582),
   (
     0.8660254037844386,
@@ -257,12 +263,16 @@ fn log2_of_a_power_of_2_is_exact() {
   assert inexact(0, 1.0, -1074, -1, 0.5) == []
 }
 
-# The integers from `n`, whose power of 2 is `power`, to `last` that `log2` does not give, or does not
-# almost give for the Float before the power. The lowest 53 predecessors are checked separately.
+# The integers from `n`, whose power of 2 is `power`, to `last` that `log2` does not give, or for
+# which it does not give a close value for the Float before the power. The exact value is less than
+# the integer by 2^-53 / ln(2) = 1.6e-16, so it is between the integer and the Float below that one.
+# The tables have the Floats before 1, before 2 and before the lowest 53 powers.
 fn inexact(n: Int, power: Float, last: Int, step: Int, factor: Float) -> List[Int] {
   rest = if n == last { [] } else { inexact(n + step, power * factor, last, step, factor) }
   exponent = Float.from_int(n)
-  close = n <= -1022 || Float.abs(Lib.log2(predecessor(power)) - exponent) < 1.0e-12
+  below = if n > 0 { exponent * 0.9999999999999999 } else { exponent / 0.9999999999999999 }
+  value = Lib.log2(predecessor(power))
+  close = n <= -1022 || n == 0 || n == 1 || below <= value && value <= exponent
   if Lib.log2(power) == exponent && close {
     rest
   } else {

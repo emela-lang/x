@@ -204,6 +204,9 @@ fn exponentials_at_the_edges() {
 # The tables hold the last arguments before these.
 @test
 fn exponentials_overflow_and_underflow_where_the_exact_value_does() {
+  # Barely more than half of the smallest Float.
+  assert Lib.exp(-745.1332191019411) == 5.0e-324
+  assert Lib.exp2(-1074.9999999999998) == 5.0e-324
   assert Lib.exp(709.7827128933841) == INFINITY
   assert Lib.exp(1.0e300) == INFINITY
   assert Support.is_zero(Lib.exp(-745.1332191019412), 1.0)

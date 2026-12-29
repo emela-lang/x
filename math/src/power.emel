@@ -188,9 +188,10 @@ fn exp_series(r: Extended, n: Int, acc: Extended) -> Extended {
 pub fn pow_int(x: Float, n: Int) -> Float {
   p = pow_magnitude(x, n, 1.0)
   # The magnitudes of the powers move in one direction away from 1. The last product
-  # therefore suffices to detect any outside [2^-1000, 2^1000], even before reciprocation.
+  # therefore suffices to detect any outside [2^-1000, 2^1000], even before reciprocation. From -1
+  # to 2 at most one operation rounds, and the result is the nearest Float.
   a = Float.abs(p)
-  if a < 9.332636185032189e-302 || a > 1.0715086071862673e301 {
+  if (n < -1 || n > 2) && (a < 9.332636185032189e-302 || a > 1.0715086071862673e301) {
     pow(x, Float.from_int(n))
   } else if n < 0 {
     1.0 / p
