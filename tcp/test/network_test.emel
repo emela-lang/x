@@ -1,7 +1,10 @@
 # What only a test network can do: break connections, and let time pass at once.
 
 import Std.Bytes.{Bytes}
-import Std.Clock.{Clock, TestClock}
+import Std.Cause.{Cause}
+import Std.Clock.{Clock, SystemClock, TestClock}
+import Std.Deferred.{Deferred}
+import Std.Exit.{Failure, Success}
 import Std.Instant.{Instant}
 import Std.State.{State}
 import Std.Task.{Task}
@@ -110,4 +113,144 @@ fn a_test_listener_avoids_fixed_ports_and_matches_the_right_ip_family() {
     }
     assert refused_again
   })
+}
+
+@test
+fn serve_closes_before_reporting_a_failure() {
+  with SystemClock, reporting = Deferred, done = Deferred {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      (_, end) = Task.both(
+        || listener.serve(1, |_| panic("bad request"), |conn, _| {
+          assert conn.peer() == client.local()
+          reporting.complete(())
+          done.await()
+        }),
+        || {
+          reporting.await()
+          end = Task.timeout(100, || client.read(1))
+          done.complete(())
+          listener.stop()
+          end
+        },
+      )
+      assert end == Some(None)
+    })
+  }
+}
+
+@test
+fn a_defect_in_on_failure_interrupts_the_other_connections() {
+  with SystemClock {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      first = Lib.connect("localhost", 7000)
+      _ = Lib.connect("localhost", 7000)
+      result = Exit.attempt(
+        || Task.timeout(
+          300,
+          || listener.serve(
+            2,
+            |conn| {
+              if conn.peer() == first.local() {
+                _ = conn.read(1)
+              } else {
+                panic("bad request")
+              }
+            },
+            |_, _| {
+              listener.stop()
+              panic("report failed")
+            },
+          ),
+        ),
+      )
+      result match {
+        Success(_)     -> panic("serve lost the defect")
+        Failure(cause) -> assert Cause.to_string(cause).contains("report failed")
+      }
+      assert Task.timeout(100, || first.read(1)) == Some(None)
+    })
+  }
+}
+
+@test
+fn accept_skips_a_reset_client() {
+  Lib.with_test_network(1, || {
+    listener = Lib.listen("localhost", 7000)
+    a = Lib.connect("localhost", 7000)
+    b = Lib.connect("localhost", 7000)
+    a.reset()
+    first = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+    assert first.peer() == b.local()
+  })
+}
+
+@test
+fn a_reset_lets_a_waiting_client_into_the_backlog() {
+  with SystemClock {
+    clock <- Clock
+    Lib.with_test_network(1, || {
+      Lib.with_listener("localhost", 7000, Lib.options().with_backlog(1), |listener| {
+        a = Lib.connect("localhost", 7000)
+        (next, _) = Task.both(|| Task.timeout(200, || Lib.connect("localhost", 7000)), || {
+          clock.sleep(10)
+          a.reset()
+        })
+        assert next.is_some()
+        first = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        assert Some(first.peer()) == next.map(Lib.local)
+      })
+    })
+  }
+}
+
+@test
+fn a_cut_keeps_a_full_window_full() {
+  with SystemClock {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      block = Bytes.concat(List.range(0, 64).map(|_| text("0123456789abcdef")))
+      data = Bytes.append(Bytes.concat(List.range(0, 64).map(|_| block)), text("xx"))
+      (sent, _) = Task.both(|| Task.timeout(100, || client.write(data)), || {
+        # The write has reached the peer, with more than a window still unread.
+        assert server.read(1) == Some(text("0"))
+        server.cut()
+        # Reading the old bytes and cutting again cannot reopen the window.
+        assert server.read_exact(65_537).is_some()
+        client.cut()
+        Lib.listen("localhost", 7001).stop()
+      })
+      assert sent == None
+    })
+  }
+}
+
+@test
+fn a_long_delimiter_arrives_one_byte_at_a_time() {
+  with SystemClock {
+    clock <- Clock
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      Task.both(
+        || {
+          List.range(0, 32).each(|_| {
+            client.write(text("A"))
+            clock.sleep(1)
+          })
+          client.write(text("B"))
+          client.finish()
+        },
+        || {
+          assert server.read_until(text("AAAAAAAAAAAAAAAAB"), 16) == Some(text("AAAAAAAAAAAAAAAA"))
+        },
+      )
+      ()
+    })
+  }
 }

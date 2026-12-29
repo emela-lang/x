@@ -126,7 +126,7 @@ struct tcp_end {
   tcp_registry *registry;
   int fd;
   int32_t slot;
-  int32_t serial;
+  int64_t serial;
   bool listening;
   bool claimed;
   int result;
@@ -143,8 +143,8 @@ struct tcp_end {
   size_t stop;
   size_t room;
   size_t scanned;
-  uint8_t delimiter[16];
-  size_t delimiter_size;
+  size_t matched;
+  uint32_t *prefix;
   bool reading;
   bool ended;   /* the peer has finished */
   bool broken;  /* a write found that the peer reset the connection: no end is a clean one */
@@ -156,7 +156,7 @@ struct tcp_end {
 };
 
 struct tcp_registry {
-  int32_t id;
+  int64_t id;
   tcp_end **slots;
   int32_t *free;
   int32_t free_count;
@@ -169,8 +169,8 @@ struct tcp_registry {
 };
 
 /* Unsigned counters may wrap without signed overflow. Owner zero belongs to TestTcp. */
-static uint32_t tcp_registries = 0;
-static uint32_t tcp_serials = 0;
+static uint64_t tcp_registries = 0;
+static uint64_t tcp_serials = 0;
 
 static void *tcp_alloc(size_t size) {
   void *p = calloc(1, size);
@@ -344,14 +344,14 @@ static void tcp_tune(int fd, int32_t keep_alive) {
 void *emela_x_tcp_open_registry(void) {
   tcp_registry *r = tcp_alloc(sizeof *r);
   if (++tcp_registries == 0) ++tcp_registries;
-  r->id = (int32_t)tcp_registries;
+  r->id = (int64_t)tcp_registries;
   r->spare = -1;
   return r;
 }
 
-int32_t emela_x_tcp_registry_id(void *registry) { return ((tcp_registry *)registry)->id; }
+int64_t emela_x_tcp_registry_id(void *registry) { return ((tcp_registry *)registry)->id; }
 
-static tcp_end *tcp_find(tcp_registry *r, int32_t slot, int32_t serial) {
+static tcp_end *tcp_find(tcp_registry *r, int32_t slot, int64_t serial) {
   if (slot < 0 || slot >= r->count || r->slots[slot] == NULL) return NULL;
   return r->slots[slot]->serial == serial ? r->slots[slot] : NULL;
 }
@@ -371,7 +371,7 @@ static tcp_end *tcp_new_end(tcp_registry *r) {
   tcp_end *e = tcp_alloc(sizeof *e);
   e->registry = r;
   e->fd = -1;
-  e->serial = (int32_t)++tcp_serials;
+  e->serial = (int64_t)++tcp_serials;
   e->slot = r->free[--r->free_count];
   e->last = &e->first;
   r->slots[e->slot] = e;
@@ -440,6 +440,7 @@ static void tcp_shut(tcp_end *e) {
   if (waiting != NULL) waiting->link = &waiting;
   tcp_write *writes = e->first;
   for (tcp_write *w = writes; w != NULL; w = w->next) w->end = NULL;
+  free(e->prefix);
   free(e->in);
   free(e);
   /* Completing a task may run the program, which may interrupt another task of these lists: `e` is
@@ -472,7 +473,7 @@ void emela_x_tcp_release_registry(void *registry) {
   free(r);
 }
 
-void emela_x_tcp_close(void *registry, int32_t slot, int32_t serial) {
+void emela_x_tcp_close(void *registry, int32_t slot, int64_t serial) {
   tcp_end *e = tcp_find(registry, slot, serial);
   if (e != NULL) tcp_shut(e);
 }
@@ -723,7 +724,7 @@ int32_t emela_x_tcp_opened(void *registry, int32_t slot) {
   return e->result == WAIT ? CLOSED : e->result;
 }
 
-int32_t emela_x_tcp_claim(void *registry, int32_t slot) {
+int64_t emela_x_tcp_claim(void *registry, int32_t slot) {
   tcp_end *e = ((tcp_registry *)registry)->slots[slot];
   e->claimed = true;
   return e->serial;
@@ -801,7 +802,7 @@ static bool tcp_turn_away(tcp_end *l) {
   return fd >= 0;
 }
 
-int32_t emela_x_tcp_take_connection(void *registry, int32_t slot, int32_t serial) {
+int32_t emela_x_tcp_take_connection(void *registry, int32_t slot, int64_t serial) {
   tcp_registry *r = registry;
   tcp_end *l = tcp_find(r, slot, serial);
   if (l == NULL) return -2;
@@ -872,7 +873,7 @@ static tcp_waiter *tcp_wait(tcp_end *e, em_task *task) {
   return w;
 }
 
-void emela_x_tcp_wait_connection(void *registry, int32_t slot, int32_t serial, em_task *task) {
+void emela_x_tcp_wait_connection(void *registry, int32_t slot, int64_t serial, em_task *task) {
   tcp_end *l = tcp_find(registry, slot, serial);
   if (l == NULL) {
     em_complete_unit(task);
@@ -887,7 +888,7 @@ void emela_x_tcp_wait_connection(void *registry, int32_t slot, int32_t serial, e
   }
 }
 
-void emela_x_tcp_wait_bytes(void *registry, int32_t slot, int32_t serial, em_task *task) {
+void emela_x_tcp_wait_bytes(void *registry, int32_t slot, int64_t serial, em_task *task) {
   tcp_end *c = tcp_find(registry, slot, serial);
   if (c == NULL || c->ended || c->over != 0) {
     em_complete_unit(task);
@@ -898,7 +899,7 @@ void emela_x_tcp_wait_bytes(void *registry, int32_t slot, int32_t serial, em_tas
 
 /* ---- Reading ---- */
 
-bool emela_x_tcp_start_read(void *registry, int32_t slot, int32_t serial) {
+bool emela_x_tcp_start_read(void *registry, int32_t slot, int64_t serial) {
   tcp_end *c = tcp_find(registry, slot, serial);
   if (c == NULL) return true; /* take reports CLOSED */
   if (c->reading) return false;
@@ -906,9 +907,13 @@ bool emela_x_tcp_start_read(void *registry, int32_t slot, int32_t serial) {
   return true;
 }
 
-void emela_x_tcp_end_read(void *registry, int32_t slot, int32_t serial) {
+void emela_x_tcp_end_read(void *registry, int32_t slot, int64_t serial) {
   tcp_end *c = tcp_find(registry, slot, serial);
-  if (c != NULL) c->reading = false;
+  if (c == NULL) return;
+  c->reading = false;
+  c->scanned = c->matched = 0;
+  free(c->prefix);
+  c->prefix = NULL;
 }
 
 static void tcp_append(tcp_end *c, const uint8_t *data, size_t size) {
@@ -976,7 +981,6 @@ static int tcp_give(tcp_end *c, size_t size, size_t skip) {
     tcp_give_copy(c->registry, c->in + c->start, size);
   }
   c->start += size + skip;
-  c->scanned = 0;
   if (c->start == c->stop) {
     free(c->in);
     c->in = NULL;
@@ -985,7 +989,7 @@ static int tcp_give(tcp_end *c, size_t size, size_t skip) {
   return OK;
 }
 
-int32_t emela_x_tcp_take(void *registry, int32_t slot, int32_t serial, int32_t min, int32_t max) {
+int32_t emela_x_tcp_take(void *registry, int32_t slot, int64_t serial, int32_t min, int32_t max) {
   tcp_registry *r = registry;
   tcp_end *c = tcp_find(r, slot, serial);
   size_t least = (size_t)min;
@@ -1013,41 +1017,55 @@ int32_t emela_x_tcp_take(void *registry, int32_t slot, int32_t serial, int32_t m
   }
 }
 
-/* The earliest possible start includes a matching prefix at the end of the buffer.
- * With no such prefix, the next byte is the first possible start. */
-static size_t tcp_search(const uint8_t *data, size_t size, size_t from, const uint8_t *delimiter,
-                         size_t length) {
-  while (from < size) {
-    const uint8_t *p = memchr(data + from, delimiter[0], size - from);
-    if (p == NULL) break;
-    size_t at = (size_t)(p - data);
-    size_t remaining = size - at;
-    if (memcmp(p, delimiter, remaining < length ? remaining : length) == 0) return at;
-    from = at + 1;
+/* For each prefix ending at i, the length of its longest proper suffix that is also a prefix.
+ * Only a mismatch after a partial match needs the table. */
+static uint32_t *tcp_prefixes(const uint8_t *delimiter, size_t length) {
+  uint32_t *prefix = calloc(length, sizeof *prefix);
+  if (prefix == NULL) abort();
+  uint32_t n = 0;
+  for (size_t i = 1; i < length; i++) {
+    while (n > 0 && delimiter[i] != delimiter[n]) n = prefix[n - 1];
+    if (delimiter[i] == delimiter[n]) n++;
+    prefix[i] = n;
   }
-  return size;
+  return prefix;
 }
 
-int32_t emela_x_tcp_take_until(void *registry, int32_t slot, int32_t serial,
+/* One Reader uses the same delimiter until end_read. Of the bytes scanned, the last
+ * `matched` are the longest prefix of the delimiter that still fits. */
+static size_t tcp_search(tcp_end *c, const uint8_t *delimiter, size_t length) {
+  const uint8_t *data = c->in + c->start;
+  size_t size = c->stop - c->start;
+  while (c->scanned < size) {
+    if (c->matched == 0) {
+      const uint8_t *p = memchr(data + c->scanned, delimiter[0], size - c->scanned);
+      if (p == NULL) return c->scanned = size;
+      c->scanned = (size_t)(p - data);
+    }
+    uint8_t byte = data[c->scanned++];
+    while (c->matched > 0 && byte != delimiter[c->matched]) {
+      if (c->prefix == NULL) c->prefix = tcp_prefixes(delimiter, length);
+      c->matched = c->prefix[c->matched - 1];
+    }
+    if (byte == delimiter[c->matched]) c->matched++;
+    if (c->matched == length) break;
+  }
+  return c->scanned - c->matched;
+}
+
+int32_t emela_x_tcp_take_until(void *registry, int32_t slot, int64_t serial,
                                const uint8_t *delimiter, size_t length, int32_t max) {
   tcp_registry *r = registry;
   tcp_end *c = tcp_find(r, slot, serial);
   size_t most = (size_t)max;
   if (c == NULL) return CLOSED;
-  /* What was looked through for the same delimiter is not looked through again. */
-  if (length != c->delimiter_size || memcmp(delimiter, c->delimiter, length) != 0) {
-    c->scanned = 0;
-    c->delimiter_size = length <= sizeof c->delimiter ? length : 0;
-    memcpy(c->delimiter, delimiter, c->delimiter_size);
-  }
   for (;;) {
     size_t held = c->stop - c->start;
     size_t got = 0;
     if (held > 0) {
-      size_t at = tcp_search(c->in + c->start, held, c->scanned, delimiter, length);
+      size_t at = tcp_search(c, delimiter, length);
       if (at > most) return TOO_LONG;
       if (held - at >= length) return tcp_give(c, at, length);
-      c->scanned = c->delimiter_size > 0 ? at : 0;
     }
     int code = tcp_receive(c, SCRATCH, &got);
     if (code != OK) return code;
@@ -1170,7 +1188,7 @@ static void tcp_enqueue(tcp_end *c, em_task *task, const uint8_t *data, size_t s
 
 /* What is sent at once and what waits is decided in one call: between two, the runtime may let
  * another fiber write, or end this one. */
-void emela_x_tcp_write(void *registry, int32_t slot, int32_t serial, const uint8_t *data,
+void emela_x_tcp_write(void *registry, int32_t slot, int64_t serial, const uint8_t *data,
                        size_t size, em_task *task) {
   tcp_end *c = tcp_find(registry, slot, serial);
   int code = CLOSED;
@@ -1186,7 +1204,7 @@ void emela_x_tcp_write(void *registry, int32_t slot, int32_t serial, const uint8
   }
 }
 
-void emela_x_tcp_finish(void *registry, int32_t slot, int32_t serial, em_task *task) {
+void emela_x_tcp_finish(void *registry, int32_t slot, int64_t serial, em_task *task) {
   tcp_end *c = tcp_find(registry, slot, serial);
   if (c == NULL || c->deaf != 0 || c->over != 0) {
     em_complete_int(task, c == NULL ? CLOSED : (c->deaf != 0 ? c->deaf : c->over));

@@ -29,9 +29,10 @@
 # `raise_listen`, `raise_connect` and `raise_stream`). Errors and defects are raised here, the same on
 # every target.
 
+import Std.Array.{Array}
 import Std.Bytes.{Bytes}
 import Std.Cause.{Cause}
-import Std.Exit.{Exit, Failure, Success}
+import Std.Exit.{Failure, Success}
 import Std.Map.{Map}
 import Std.Queue.{Queue, QueueClosed}
 import Std.Semaphore.{Semaphore}
@@ -43,11 +44,11 @@ import Std.Task.{Task}
 pub type Address(host: String, port: Int) derive Eq, Ord, Show
 
 ## An open connection, or one that was closed.
-pub opaque type Connection(owner: Int, slot: Int, serial: Int, here: Address, there: Address)
+pub opaque type Connection(owner: Int64, slot: Int, serial: Int64, here: Address, there: Address)
   derive Eq, Ord, Show
 
 ## A listener, or one that was stopped.
-pub opaque type Listener(owner: Int, slot: Int, serial: Int, bound: Address)
+pub opaque type Listener(owner: Int64, slot: Int, serial: Int64, bound: Address)
   derive Eq, Ord, Show
 
 ## The name could not be resolved.
@@ -318,8 +319,9 @@ pub fn with_listener[A, E, R](
 
 ## Accepts connections and runs `handle` with each in a fiber of its own, at most `limit` at once.
 ## Further clients wait until one ends. A connection is closed when its `handle` ends. If it ends
-## with an error or a defect, `on_failure` is called with the cause, and the others go on.
-## A defect in `accept` itself is raised in the caller of `serve`.
+## with an error or a defect, `on_failure` gets the closed connection and the cause. The connection
+## counts towards `limit` until `on_failure` returns. The others go on. A defect in `accept` or
+## `on_failure` interrupts the others and is raised in the caller of `serve`.
 ##
 ## Returns when the listener has been stopped and the connections still open have ended, which is a
 ## graceful stop. To set a deadline to it, interrupt `serve`: that closes them.
@@ -334,22 +336,19 @@ pub fn serve[E, R](
   # one fiber to another, where an interruption could leave it open. The next fiber is started when
   # the last one has its connection, and accepts once it has a permit.
   with permits = Semaphore(permits: limit), accepted = Queue(capacity: 1) {
-    with fibers = Task.Background(on_failure: |_| ()) {
+    with fibers = Task.Group {
       loop next() {
-        fibers.start(
+        _ = fibers.start(
           || Semaphore.with_permit(permits, || {
             tcp <- TcpListen
-            # No connection exists yet on failure, so only the caller can handle this cause.
-            Exit.attempt(|| tcp.accept(listener)) match {
-              Failure(cause) -> {
-                _ = accepted.try_offer(Failure(cause))
-              }
-              Success(None) -> {
-                _ = accepted.try_offer(Success(False))
-              }
-              Success(Some(conn)) -> with _open = Closing(conn:) {
-                _ = accepted.try_offer(Success(True))
-                Exit.attempt(|| handle(conn)) match {
+            tcp.accept(listener) match {
+              None -> accepted.close()
+              Some(conn) -> {
+                result = with _open = Closing(conn:) {
+                  _ = accepted.try_offer(True)
+                  Exit.attempt(|| handle(conn))
+                }
+                result match {
                   Success(_)     -> ()
                   Failure(cause) -> on_failure(conn, cause)
                 }
@@ -357,20 +356,14 @@ pub fn serve[E, R](
             }
           }),
         )
-        if goes_on(accepted) { next() }
+        more = accepted.take() escape {
+          QueueClosed -> False
+        }
+        if more { next() }
       }
+      # After a normal stop, wait for every handler and its failure report before leaving the group.
+      Semaphore.with_permits(permits, limit, || ())
     }
-  }
-}
-
-## Waits until the last fiber started has a connection. False when the listener was stopped.
-fn goes_on[E](accepted: use Queue[Exit[Bool, E]]) -> Bool fails E uses { Async } {
-  result = accepted.take() escape {
-    QueueClosed -> Success(False)
-  }
-  result match {
-    Success(more)  -> more
-    Failure(cause) -> Cause.raise(cause)
   }
 }
 
@@ -387,7 +380,7 @@ fn host_open_registry() -> Registry uses { ProcessHost }
 ## A number that no other registry of the process has.
 @external(js, "./tcp.mjs", "registryId")
 @external(c, "./tcp.c", "emela_x_tcp_registry_id")
-fn host_registry_id(registry: Registry) -> Int uses { ProcessHost }
+fn host_registry_id(registry: Registry) -> Int64 uses { ProcessHost }
 
 ## Closes everything that is still open.
 @external(js, "./tcp.mjs", "releaseRegistry")
@@ -425,7 +418,7 @@ fn host_opened(registry: Registry, slot: Int) -> Int uses { ProcessHost }
 ## serial number.
 @external(js, "./tcp.mjs", "claim")
 @external(c, "./tcp.c", "emela_x_tcp_claim")
-fn host_claim(registry: Registry, slot: Int) -> Int uses { ProcessHost }
+fn host_claim(registry: Registry, slot: Int) -> Int64 uses { ProcessHost }
 
 ## Closes the slot if it has not been claimed.
 @external(js, "./tcp.mjs", "abandon")
@@ -445,32 +438,32 @@ fn host_port_of(registry: Registry, slot: Int, far: Bool) -> Int uses { ProcessH
 ## listener is stopped.
 @external(js, "./tcp.mjs", "takeConnection")
 @external(c, "./tcp.c", "emela_x_tcp_take_connection")
-fn host_take_connection(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+fn host_take_connection(registry: Registry, slot: Int, serial: Int64) -> Int uses { ProcessHost }
 
 ## Completes once `host_take_connection` may have something, or the listener is stopped.
 @external(js, "./tcp.mjs", "waitConnection")
 @external(c, "./tcp.c", "emela_x_tcp_wait_connection")
-suspend fn host_wait_connection(registry: Registry, slot: Int, serial: Int) -> ()
+suspend fn host_wait_connection(registry: Registry, slot: Int, serial: Int64) -> ()
   uses { ProcessHost }
 
 ## Takes bytes for `read`: 0 and they are in `host_taken`, or 1 when there are not enough yet.
 @external(js, "./tcp.mjs", "take")
 @external(c, "./tcp.c", "emela_x_tcp_take")
-fn host_take(registry: Registry, slot: Int, serial: Int, min: Int, max: Int) -> Int
+fn host_take(registry: Registry, slot: Int, serial: Int64, min: Int, max: Int) -> Int
   uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "startRead")
 @external(c, "./tcp.c", "emela_x_tcp_start_read")
-fn host_start_read(registry: Registry, slot: Int, serial: Int) -> Bool uses { ProcessHost }
+fn host_start_read(registry: Registry, slot: Int, serial: Int64) -> Bool uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "endRead")
 @external(c, "./tcp.c", "emela_x_tcp_end_read")
-fn host_end_read(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+fn host_end_read(registry: Registry, slot: Int, serial: Int64) -> () uses { ProcessHost }
 
 ## Takes bytes for `read_until`, as `host_take` does.
 @external(js, "./tcp.mjs", "takeUntil")
 @external(c, "./tcp.c", "emela_x_tcp_take_until")
-fn host_take_until(registry: Registry, slot: Int, serial: Int, delimiter: Bytes, max: Int) -> Int
+fn host_take_until(registry: Registry, slot: Int, serial: Int64, delimiter: Bytes, max: Int) -> Int
   uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "taken")
@@ -480,22 +473,22 @@ fn host_taken(registry: Registry) -> Bytes uses { ProcessHost }
 ## Completes once more bytes have arrived, or the connection has ended.
 @external(js, "./tcp.mjs", "waitBytes")
 @external(c, "./tcp.c", "emela_x_tcp_wait_bytes")
-suspend fn host_wait_bytes(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+suspend fn host_wait_bytes(registry: Registry, slot: Int, serial: Int64) -> () uses { ProcessHost }
 
 ## Writes all of `data`. If its fiber is interrupted, none of it is sent, or all of it.
 @external(js, "./tcp.mjs", "write")
 @external(c, "./tcp.c", "emela_x_tcp_write")
-suspend fn host_write(registry: Registry, slot: Int, serial: Int, data: Bytes) -> Int
+suspend fn host_write(registry: Registry, slot: Int, serial: Int64, data: Bytes) -> Int
   uses { ProcessHost }
 
 @external(js, "./tcp.mjs", "finish")
 @external(c, "./tcp.c", "emela_x_tcp_finish")
-suspend fn host_finish(registry: Registry, slot: Int, serial: Int) -> Int uses { ProcessHost }
+suspend fn host_finish(registry: Registry, slot: Int, serial: Int64) -> Int uses { ProcessHost }
 
 ## Closes a connection or stops a listener.
 @external(js, "./tcp.mjs", "close")
 @external(c, "./tcp.c", "emela_x_tcp_close")
-fn host_close(registry: Registry, slot: Int, serial: Int) -> () uses { ProcessHost }
+fn host_close(registry: Registry, slot: Int, serial: Int64) -> () uses { ProcessHost }
 
 ## The name of the system's error in a number of 1000 or more.
 @external(js, "./tcp.mjs", "describe")
@@ -556,13 +549,13 @@ fn address_of(registry: Registry, slot: Int, far: Bool) -> Address uses { Extern
 }
 
 ## The handle of an open connection, which the program has from now on.
-fn adopt(registry: Registry, owner: Int, slot: Int) -> Connection uses { External, ProcessHost } {
+fn adopt(registry: Registry, owner: Int64, slot: Int) -> Connection uses { External, ProcessHost } {
   here = address_of(registry, slot, False)
   there = address_of(registry, slot, True)
   Connection(owner:, slot:, serial: host_claim(registry, slot), here:, there:)
 }
 
-fn next_connection(registry: Registry, owner: Int, listener: Listener) -> Option[Connection]
+fn next_connection(registry: Registry, owner: Int64, listener: Listener) -> Option[Connection]
   uses { Async, External, ProcessHost } {
   slot = host_take_connection(registry, listener.slot, listener.serial)
   if slot >= 0 {
@@ -610,7 +603,7 @@ fn next_until(registry: Registry, conn: Connection, delimiter: Bytes, max: Int) 
   }
 }
 
-fn check_owner(owner: Int, id: Int, what: String) -> () {
+fn check_owner(owner: Int64, id: Int64, what: String) -> () {
   if owner != id {
     panic("a TCP #{what} was used outside the with of the handler that opened it")
   }
@@ -661,7 +654,7 @@ fn listen_host(host: String, port: Int) -> String fails InvalidAddress {
 
 ## The TCP of the operating system. Its release closes the connections and listeners that are still
 ## open.
-pub handler SystemTcp(registry: Registry, id: Int): TcpConnect + TcpListen + TcpStream {
+pub handler SystemTcp(registry: Registry, id: Int64): TcpConnect + TcpListen + TcpStream {
   init {
     registry = host_open_registry()
     Self(registry:, id: host_registry_id(registry))
@@ -770,10 +763,10 @@ pub fn cut(conn: Connection) -> () uses { TestNetwork } {
 }
 
 ## One end of a connection of a test network. `other` is the serial number of the other end, and
-## `void` counts the bytes written after the connection was cut.
+## `void` counts the bytes unread at the cut and those written since.
 type Side(
   conn: Connection,
-  other: Int,
+  other: Int64,
   arrived: Bytes,
   ended: Bool,
   broken: Bool,
@@ -789,7 +782,13 @@ type Side(
 type Door(listener: Listener, backlog: Int, ready: List[Connection])
 
 ## `version` changes with everything that a fiber may wait for.
-type Wires(sides: Map[Int, Side], doors: Map[Int, Door], opened: Int, waiting: Int, version: Int)
+type Wires(
+  sides: Map[Int64, Side],
+  doors: Map[Int64, Door],
+  opened: Int64,
+  waiting: Int,
+  version: Int,
+)
 
 ## A write waits while the other end has this many bytes to read.
 const TEST_WINDOW: Int = 65_536
@@ -870,7 +869,7 @@ fn changed(changes: use Queue[()]) -> () uses { State[Wires] } {
   }
 }
 
-fn side_of(serial: Int) -> Option[Side] uses { State[Wires] } {
+fn side_of(serial: Int64) -> Option[Side] uses { State[Wires] } {
   wires <- State[Wires]
   wires.get().sides.get(serial)
 }
@@ -881,7 +880,7 @@ fn put_side(side: Side) -> () uses { State[Wires] } {
 }
 
 ## Changes the side with the number `serial`, if it is still there.
-fn change_side(serial: Int, f: fn(Side) -> Side fails {} uses {}) -> () uses { State[Wires] } {
+fn change_side(serial: Int64, f: fn(Side) -> Side fails {} uses {}) -> () uses { State[Wires] } {
   side_of(serial) match {
     Some(side) -> put_side(f(side))
     None       -> ()
@@ -1018,31 +1017,39 @@ fn read_ends(side: Side) -> Option[Option[Bytes]] fails ConnectionClosed {
   }
 }
 
-# The first complete delimiter or suffix that can still become one. A suffix of length
-# zero is always possible. Compare in place so even a large delimiter needs no extra buffer.
-fn delimiter_start(data: Bytes, delimiter: Bytes) -> Int {
-  size = Bytes.size(data)
-  first = delimiter.get(0)
-  loop look(at: 0) {
-    if at == size {
-      size
-    } else if data.get(at) == first && prefix_matches(data, at, delimiter) {
-      at
+# For each prefix ending at i, the length of its longest proper suffix that is also a prefix.
+fn prefixes(delimiter: Bytes) -> Array[Int] {
+  size = Bytes.size(delimiter)
+  loop build(i: 1, n: 0, table: Array.repeat(0, size)) {
+    if i == size {
+      table
+    } else if delimiter.get(i) == delimiter.get(n) {
+      build(i + 1, n + 1, table.set(i, n + 1))
+    } else if n > 0 {
+      build(i, table.get(n - 1).or(0), table)
     } else {
-      look(at + 1)
+      build(i + 1, 0, table)
     }
   }
 }
 
-fn prefix_matches(data: Bytes, at: Int, delimiter: Bytes) -> Bool {
-  count = Int.min(Bytes.size(data) - at, Bytes.size(delimiter))
-  loop compare(i: 1) {
-    if i == count {
-      True
-    } else if data.get(at + i) != delimiter.get(i) {
-      False
+# Keep the longest prefix that still fits when another byte arrives.
+fn scan(
+  data: Bytes,
+  delimiter: Bytes,
+  prefix: Array[Int],
+  scanned: Int,
+  matched: Int,
+) -> (Int, Int) {
+  loop look(i: scanned, n: matched) {
+    if i == Bytes.size(data) || n == Bytes.size(delimiter) {
+      (i, n)
+    } else if data.get(i) == delimiter.get(n) {
+      look(i + 1, n + 1)
+    } else if n > 0 {
+      look(i, prefix.get(n - 1).or(0))
     } else {
-      compare(i + 1)
+      look(i + 1, 0)
     }
   }
 }
@@ -1077,21 +1084,24 @@ fn test_read_until(
 ) -> Option[Bytes]
   fails LineTooLong | ConnectionClosed
   uses { State[Wires], Async } {
-  seen = version()
-  side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
-  size = Bytes.size(side.arrived)
-  at = delimiter_start(side.arrived, delimiter)
-  if at > max { fail LineTooLong(max:) }
-  if size - at >= Bytes.size(delimiter) {
-    put_side(Side(arrived: side.arrived.slice(at + Bytes.size(delimiter), size), ..side))
-    changed(changes)
-    Some(side.arrived.slice(0, at))
-  } else {
-    read_ends(side) match {
-      Some(end) -> end
-      None -> {
-        wait_change(changes, seen)
-        test_read_until(changes, conn, delimiter, max)
+  prefix = prefixes(delimiter)
+  loop read(scanned: 0, matched: 0) {
+    seen = version()
+    side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
+    (next, n) = scan(side.arrived, delimiter, prefix, scanned, matched)
+    at = next - n
+    if at > max { fail LineTooLong(max:) }
+    if n == Bytes.size(delimiter) {
+      put_side(Side(arrived: side.arrived.slice(next, Bytes.size(side.arrived)), ..side))
+      changed(changes)
+      Some(side.arrived.slice(0, at))
+    } else {
+      read_ends(side) match {
+        Some(end) -> end
+        None -> {
+          wait_change(changes, seen)
+          read(next, n)
+        }
       }
     }
   }
@@ -1131,7 +1141,7 @@ fn free_port(w: Wires, host: String) -> Int fails TcpFailure {
   sides = w.sides.values()
   loop try_port(offset: 0) {
     if offset == 16_384 { fail TcpFailure(message: "no free local TCP port") }
-    port = 49_152 + (w.opened % 16_384 + offset) % 16_384
+    port = 49_152 + ((w.opened % 16_384).to_int() + offset) % 16_384
     if bound_at(doors, host, port) || sides.any(|s| s.conn.here.port == port) {
       try_port(offset + 1)
     } else {
@@ -1179,7 +1189,7 @@ fn next_ready(changes: use Queue[()], listener: Listener) -> Option[Connection]
 }
 
 ## Removes one end. The other one reads what had arrived, and then the end.
-fn leave(serial: Int) -> () uses { State[Wires] } {
+fn leave(serial: Int64) -> () uses { State[Wires] } {
   wires <- State[Wires]
   side_of(serial) match {
     None -> ()
@@ -1193,8 +1203,8 @@ fn leave(serial: Int) -> () uses { State[Wires] } {
 # A read that runs: a second one on the same connection is a defect until its release.
 effect Reads { fn reads() -> () }
 
-handler Reading(serial: Int): Reads {
-  init(serial: Int, demand: Int, changes: use Queue[()]) {
+handler Reading(serial: Int64): Reads {
+  init(serial: Int64, demand: Int, changes: use Queue[()]) {
     if side_of(serial).map(|side| side.demand > 0) == Some(True) {
       panic("two reads of a TCP connection ran at once")
     }
@@ -1211,8 +1221,8 @@ handler Reading(serial: Int): Reads {
 # A finish must not overtake a writer waiting for room. Release also removes a cancelled writer.
 effect InLine { fn ticket() -> Int }
 
-handler Sending(serial: Int, number: Int, changes: use Queue[()]): InLine {
-  init(serial: Int, changes: use Queue[()]) {
+handler Sending(serial: Int64, number: Int, changes: use Queue[()]): InLine {
+  init(serial: Int64, changes: use Queue[()]) {
     number = side_of(serial).map(|s| s.next_write).or(0)
     change_side(serial, |s| Side(writes: s.writes.append([number]), next_write: number + 1, ..s))
     Self(serial:, number:, changes:)
@@ -1265,8 +1275,8 @@ handler TestTcp(
     n = wires.get().opened
     local_host = if there.host.contains(":") { "::1" } else { "127.0.0.1" }
     here = Address(host: local_host, port: free_port(wires.get(), local_host))
-    client = Connection(owner: 0, slot: n, serial: n, here:, there:)
-    server = Connection(owner: 0, slot: n + 1, serial: n + 1, here: there, there: here)
+    client = Connection(owner: 0, slot: n.to_int(), serial: n, here:, there:)
+    server = Connection(owner: 0, slot: (n + 1).to_int(), serial: n + 1, here: there, there: here)
     wires.update(|w| Wires(opened: n + 2, ..w))
     fresh = Side(
       conn: client,
@@ -1294,7 +1304,7 @@ handler TestTcp(
     numeric = listen_host(host, port)
     bound = Address(host: numeric, port: if port == 0 { free_port(w, numeric) } else { port })
     if bound_at(w.doors.values(), numeric, bound.port) { fail AddressInUse(host:, port:) }
-    listener = Listener(owner: 0, slot: w.opened, serial: w.opened, bound:)
+    listener = Listener(owner: 0, slot: w.opened.to_int(), serial: w.opened, bound:)
     wires.set(Wires(opened: w.opened + 1, ..w))
     put_door(Door(listener:, backlog: options.backlog, ready: []))
     resume(listener)
@@ -1387,6 +1397,16 @@ handler TestTcp(
       Some(side) -> {
         put_side(Side(broken: True, ..side))
         change_side(side.other, |other| Side(broken: True, ..other))
+        # A client that gave up before accept frees its place in the backlog.
+        wires <- State[Wires]
+        pending = wires.get().doors.values().find(|d| d.ready.any(|c| c.serial == side.other))
+        pending match {
+          Some(door) -> {
+            put_door(Door(ready: door.ready.filter(|c| c.serial != side.other), ..door))
+            leave(side.other)
+          }
+          None -> ()
+        }
         changed(self.changes)
       }
       None -> ()
@@ -1396,11 +1416,12 @@ handler TestTcp(
   fn cut(conn) {
     check_owner(conn.owner, 0, "connection")
     side_of(conn.serial) match {
-      Some(side) -> {
-        put_side(Side(cut: True, ..side))
-        change_side(side.other, |other| Side(cut: True, ..other))
+      Some(side) where !side.cut -> {
+        unread = side_of(side.other).map(|other| Bytes.size(other.arrived)).or(0)
+        put_side(Side(cut: True, void: unread, ..side))
+        change_side(side.other, |other| Side(cut: True, void: Bytes.size(side.arrived), ..other))
       }
-      None -> ()
+      _ -> ()
     }
   }
 }
