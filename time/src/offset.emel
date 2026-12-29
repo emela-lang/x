@@ -19,7 +19,8 @@ pub fn from_minutes(n: Int) -> Option[Offset] {
   if n < -1439 || n > 1439 { None } else { Some(Offset(minutes: n)) }
 }
 
-## `from_minutes(n * 60)`: `Offset.from_hours(9)` is `+09:00`.
+## The offset of `n` hours ahead of UTC (behind it if negative), or `None` unless `n` is -23
+## to 23. `Offset.from_hours(9)` is `+09:00`.
 pub fn from_hours(n: Int) -> Option[Offset] {
   # Checked first, as `n * 60` can go beyond an Int and come back into the range.
   if n < -23 || n > 23 { None } else { from_minutes(n * 60) }

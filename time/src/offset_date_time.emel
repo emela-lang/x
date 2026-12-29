@@ -1,6 +1,6 @@
 # A date and a time with the offset from UTC they were read in (`2026-10-29T09:00:00.000+09:00`):
-# what RFC 3339 writes. It is a point in time, so it converts to and from Std.Instant without
-# loss, and it keeps the local time, so it can be written back as it was read.
+# what RFC 3339 writes. It keeps the local time and the offset, and converts to and from
+# Std.Instant without loss within the range of Instant.
 #
 # The Instant is the meeting point with the rest of the program: Clock gives one, and so does
 # x/uuid for a version 7 UUID. `Instant.from_unix_milliseconds` and `Instant.to_unix_milliseconds`
@@ -22,21 +22,40 @@ import TimeOfDay.{TimeOfDay}
 import DateTime.{DateTime}
 import Offset.{Offset}
 
-## Every pair is a valid OffsetDateTime. Eq is by both: `09:00+09:00` and `00:00Z` are the same
-## point in time but not equal; compare `to_instant` for that. Ord is by point in time, and then by
-## local time, so that it agrees with Eq.
+## Eq is by both fields: `09:00+09:00` and `00:00Z` are the same point in time but not equal;
+## compare `to_instant` for that. Ord is by point in time, and then by local time, so that it
+## agrees with Eq.
+##
+## For `to_instant` and Ord, the Unix milliseconds after subtracting the offset must fit in an
+## Int64. `from_instant` and `parse` guarantee this. Check it when making a record directly or
+## after `add_days` or `add_months`.
 pub type OffsetDateTime(local: DateTime, offset: Offset)
   derive Eq
 
 ## The local time at `t` in `offset`.
 pub fn from_instant(t: Instant, offset: Offset) -> OffsetDateTime {
-  ms = t.to_unix_milliseconds() + offset.to_duration().to_milliseconds()
-  OffsetDateTime(local: DateTime.from_local_milliseconds(ms), offset:)
+  utc = DateTime.from_local_milliseconds(t.to_unix_milliseconds())
+  OffsetDateTime(local: shift(utc, offset.to_minutes()), offset:)
 }
 
+## The point in time of `odt`. Its Unix milliseconds must fit in an Int64.
 pub fn to_instant(odt: OffsetDateTime) -> Instant {
-  ms = odt.local.to_local_milliseconds() - odt.offset.to_duration().to_milliseconds()
-  Instant.from_unix_milliseconds(ms)
+  utc = shift(odt.local, 0 - odt.offset.to_minutes())
+  Instant.from_unix_milliseconds(utc.to_local_milliseconds())
+}
+
+# Shift only the time of day, as the local milliseconds can go beyond an Int64. An offset is
+# less than a day, so the clock goes round at most once.
+fn shift(dt: DateTime, minutes: Int) -> DateTime {
+  time = dt.time.add(Duration.minutes(Int64.from_int(minutes)))
+  date = if minutes > 0 && time < dt.time {
+    dt.date.add_days(1)
+  } else if minutes < 0 && time > dt.time {
+    dt.date.add_days(-1)
+  } else {
+    dt.date
+  }
+  DateTime(date:, time:)
 }
 
 ## The same point in time in `offset`: `09:00+09:00` in UTC is `00:00Z`.
@@ -54,11 +73,11 @@ pub fn time(odt: OffsetDateTime) -> TimeOfDay {
 
 ## `d` later, in the same offset; earlier if `d` is negative.
 pub fn add(odt: OffsetDateTime, d: Duration) -> OffsetDateTime {
-  OffsetDateTime(local: odt.local.add(d), offset: odt.offset)
+  from_instant(odt.to_instant().add(d), odt.offset)
 }
 
 pub fn subtract(odt: OffsetDateTime, d: Duration) -> OffsetDateTime {
-  OffsetDateTime(local: odt.local.subtract(d), offset: odt.offset)
+  from_instant(odt.to_instant().subtract(d), odt.offset)
 }
 
 ## The duration from `earlier` to `odt`, whatever their offsets; negative if `earlier` is later.
@@ -86,16 +105,16 @@ pub fn to_string(odt: OffsetDateTime) -> String {
 
 ## Reads RFC 3339: a DateTime as `DateTime.parse` reads it, then an offset as `Offset.parse` reads
 ## it. This takes a little more than RFC 3339 does (a time without seconds, years with a sign and
-## six digits), and nothing without an offset. Fails with `ParseError` (whose `input` is all of
-## `s`) otherwise, or if no Instant is that point in time (about 292 million years from 1970).
+## at least six digits), and nothing without an offset. Fails with `ParseError` (whose `input` is
+## all of `s`) otherwise, or if no Instant is that point in time (about 292 million years from 1970).
 pub fn parse(s: String) -> OffsetDateTime fails ParseError {
   (local, offset) = split_offset(s).or_fail(ParseError(input: s))
   parsed = Some(OffsetDateTime(local: DateTime.parse(local), offset: Offset.parse(offset))) escape {
     ParseError(_) -> None
   }
   parsed match {
-    Some(odt) if is_instant(odt) -> odt
-    _                            -> fail ParseError(input: s)
+    Some(odt) -> if is_instant(odt) { odt } else { fail ParseError(input: s) }
+    None      -> fail ParseError(input: s)
   }
 }
 

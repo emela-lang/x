@@ -119,6 +119,78 @@ fn every_instant_goes_there_and_back() {
 }
 
 @test
+fn offsets_at_both_ends_of_instant() {
+  offsets = [0, 540, -540, 1439, -1439].filter_map(Offset.from_minutes)
+  first = ms(-9223372036854775807 - 1)
+  last = ms(9223372036854775807)
+  texts = [first, last].flat_map(|t| {
+    offsets.map(|o| OffsetDateTime.from_instant(t, o).to_string())
+  })
+  assert texts
+    == [
+      "-292275055-05-16T16:47:04.192Z",
+      "-292275055-05-17T01:47:04.192+09:00",
+      "-292275055-05-16T07:47:04.192-09:00",
+      "-292275055-05-17T16:46:04.192+23:59",
+      "-292275055-05-15T16:48:04.192-23:59",
+      "+292278994-08-17T07:12:55.807Z",
+      "+292278994-08-17T16:12:55.807+09:00",
+      "+292278994-08-16T22:12:55.807-09:00",
+      "+292278994-08-18T07:11:55.807+23:59",
+      "+292278994-08-16T07:13:55.807-23:59",
+    ]
+  assert [first, last].all(|t| {
+    offsets.all(|o| {
+      a = OffsetDateTime.from_instant(t, o)
+      parsed(a.to_string()) == Some(a)
+        && a.to_instant() == t
+        && a.add(Duration.milliseconds(0)) == a
+    })
+  })
+}
+
+@test
+fn arithmetic_at_both_ends_of_instant() {
+  first = parsed("-292275055-05-15T16:48:04.192-23:59")
+  last = parsed("+292278994-08-17T16:12:55.807+09:00")
+  (a, b) = (first, last) match {
+    (Some(a), Some(b)) -> (a, b)
+    _                  -> panic("parse")
+  }
+  zero = Duration.milliseconds(0)
+  one = Duration.milliseconds(1)
+  assert a.add(zero) == a
+  assert b.add(zero) == b
+  assert a.subtract(zero) == a
+  assert b.subtract(zero) == b
+  assert a.add(one).to_string() == "-292275055-05-15T16:48:04.193-23:59"
+  assert b.subtract(one).to_string() == "+292278994-08-17T16:12:55.806+09:00"
+  assert a.with_offset(a.offset) == a
+  assert b.with_offset(b.offset) == b
+}
+
+@test
+fn directly_made_values_at_the_last_instant() {
+  date = Date.from_calendar(292278994, 8, 17).or(Date.from_unix_days(0))
+  time = TimeOfDay.from_milliseconds_of_day(58375807).or(TimeOfDay.midnight())
+  local = OffsetDateTime(local: DateTime(date:, time:), offset: jst())
+  last = ms(9223372036854775807)
+  utc = OffsetDateTime.from_instant(last, Offset.utc())
+  assert local.to_instant() == last
+  assert utc < local
+  assert local.subtract(Duration.milliseconds(1)) < utc
+  assert utc.with_offset(jst()) == local
+}
+
+@test
+fn parse_checks_the_instant_with_leading_zeros() {
+  assert written("+0292278994-08-17T07:12:55.807Z") == "+292278994-08-17T07:12:55.807Z"
+  assert written("-0292275055-05-16T16:47:04.192Z") == "-292275055-05-16T16:47:04.192Z"
+  assert parsed("+0292278994-08-17T07:12:55.808Z") == None
+  assert parsed("-0292275055-05-16T16:47:04.191Z") == None
+}
+
+@test
 fn parse_refuses_what_no_instant_is() {
   assert parsed("-292275055-05-16T16:47:04.191Z") == None
   assert parsed("+292278994-08-17T07:12:55.808Z") == None

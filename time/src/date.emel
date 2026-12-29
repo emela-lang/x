@@ -86,12 +86,14 @@ pub fn add_days(d: Date, n: Int) -> Date {
 }
 
 ## The same day `n` months later; earlier if `n` is negative. When that month is shorter, the
-## last day of it: `2026-01-31` plus one month is `2026-02-28`.
+## last day of it: `2026-01-31` plus one month is `2026-02-28`. Panics if the resulting year
+## does not fit in an Int.
 pub fn add_months(d: Date, n: Int) -> Date {
   months_later(d, Int64.from_int(n))
 }
 
-## `add_months(d, 12 * n)`: 29 February becomes 28 February in a year that is not a leap year.
+## The same day `n` years later; earlier if `n` is negative. 29 February becomes 28 February
+## in a year that is not a leap year. Panics if the resulting year does not fit in an Int.
 pub fn add_years(d: Date, n: Int) -> Date {
   months_later(d, 12 * Int64.from_int(n))
 }
@@ -101,17 +103,20 @@ fn months_later(d: Date, n: Int64) -> Date {
   c = civil(d.days)
   total = Int64.from_int(c.year) * 12 + Int64.from_int(c.month - 1) + n
   year = floor_div(total, 12)
+  if year < -2147483648 || year > 2147483647 {
+    panic("x/time: the year does not fit in an Int")
+  }
   month = (total - year * 12).to_int() + 1
   Date(days: days_from_civil(year, month, c.day.min(month_length(year.to_int(), month))))
 }
 
 ## The number of days from `earlier` to `d`; negative if `earlier` is later.
-## Reads as `today.days_since(start)`.
+## The difference must fit in an Int. Reads as `today.days_since(start)`.
 pub fn days_since(d: Date, earlier: Date) -> Int {
   (d.days - earlier.days).to_int()
 }
 
-## ISO 8601 (`2026-10-29`). Years outside 0 to 9999 are written with a sign and six digits
+## ISO 8601 (`2026-10-29`). Years outside 0 to 9999 are written with a sign and at least six digits
 ## (`+010000-01-01`, `-000001-12-31`), as `Instant.to_string` writes them.
 pub fn to_string(d: Date) -> String {
   c = civil(d.days)
@@ -119,13 +124,14 @@ pub fn to_string(d: Date) -> String {
 }
 
 ## Reads what `to_string` writes: `YYYY-MM-DD`, or a sign and six or more digits for the year.
+## The year must fit in an Int.
 ## Fails with `ParseError` if anything else is in `s`, or if there is no such day (`2026-02-30`).
 pub fn parse(s: String) -> Date fails ParseError {
   parts = s.split("-")
   found = parts match {
-    [y, m, day] -> (if y.starts_with("+") { expanded_year(y, "+") } else { digits(y, 4) }, m, day)
-    ["", y, m, day] -> (expanded_year(y, "").map(|n| 0 - n), m, day)
-    _           -> (None, "", "")
+    [y, m, day]     -> (if y.starts_with("+") { expanded_year(y) } else { digits(y, 4) }, m, day)
+    ["", y, m, day] -> (expanded_year("-#{y}"), m, day)
+    _               -> (None, "", "")
   }
   date = found match {
     (Some(y), m, day) -> (digits(m, 2), digits(day, 2)) match {
@@ -142,19 +148,15 @@ impl Date: Show {
   fn show(self) { to_string(self) }
 }
 
-# Six or more digits after `sign` (which `s` starts with; empty for none). Up to nine, so that the
-# year fits in an Int.
-fn expanded_year(s: String, sign: String) -> Option[Int] {
-  rest = if sign == "" {
-    s
+# Read the sign with the digits, as the magnitude of the least Int does not fit in an Int.
+fn expanded_year(s: String) -> Option[Int] {
+  if s.byte_size() < 7 {
+    None
   } else {
-    s.split(sign) match {
-      ["", rest] -> rest
-      _          -> ""
+    Some(Int.parse(s)) escape {
+      ParseError(_) -> None
     }
   }
-  n = rest.byte_size()
-  if n < 6 || n > 9 { None } else { digits(rest, n) }
 }
 
 fn month_length(year: Int, month: Int) -> Int {
@@ -181,8 +183,8 @@ fn civil(days: Int64) -> Civil {
   mp = (5 * doy + 2) / 153
   day = (doy - (153 * mp + 2) / 5).to_int() + 1
   month = if mp.to_int() < 10 { mp.to_int() + 3 } else { mp.to_int() - 9 }
-  year = (yoe + era * 400).to_int() + if month <= 2 { 1 } else { 0 }
-  Civil(year:, month:, day:)
+  year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+  Civil(year: year.to_int(), month:, day:)
 }
 
 fn days_from_civil(year: Int64, month: Int, day: Int) -> Int64 {
@@ -206,7 +208,7 @@ fn floor_mod(a: Int64, b: Int64) -> Int64 {
 
 fn year_to_string(year: Int) -> String {
   if year < 0 {
-    "-#{pad(0 - year, 6)}"
+    "-#{pad_onto(Int64.from_int(year).abs().to_string(), 6)}"
   } else if year > 9999 {
     "+#{pad(year, 6)}"
   } else {
