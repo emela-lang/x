@@ -1,4 +1,6 @@
 import Std.State.{State}
+import Std.Deferred.{Deferred}
+import Std.Task.{Task}
 import Std.Cause.{Die}
 import Std.Exit.{Success, Failure}
 import Std.Bytes.{Bytes}
@@ -172,10 +174,107 @@ fn a_failed_statement_rolls_back() {
   assert after.sent == [Began, ran("insert a"), ran("insert b"), RolledBack]
 }
 
-# Refuses every commit and leaves the transaction open, as SQLite does. `rollback` is refused too
-# if `closed` is True, as where the refused commit has already ended the transaction.
-handler Refusing(closed: Bool): Transaction {
-  init(closed: Bool) { Refusing(closed:) }
+@test
+fn an_interrupted_transaction_rolls_back() {
+  (_, after) = State.run(answering([]), || {
+    with TestSql, TestTransaction {
+      with ready = Deferred, group = Task.Group {
+        _ = group.start(|| {
+          Lib.transaction(|| {
+            Lib.execute("insert a", [])
+            pause(ready)
+          })
+        })
+        ready.await()
+      }
+    }
+  })
+  assert after.sent == [Began, ran("insert a"), RolledBack]
+}
+
+@test
+fn a_transaction_keeps_the_callers_state() {
+  ((_, changed), after) = State.run(answering([]), || {
+    State.run(False, || {
+      with TestSql, TestTransaction {
+        Lib.transaction(|| {
+          state <- State[Bool]
+          assert !state.get()
+          state.set(True)
+        })
+      }
+    })
+  })
+  assert changed
+  assert after.sent == [Began, Committed]
+}
+
+# Signal the parent and wait for it to end the group.
+fn pause(ready: use Deferred[()]) -> () uses { Async } {
+  if ready.complete(()) {
+    with wait = Deferred[()] { wait.await() }
+  }
+}
+
+handler Waiting(at: Sent, ready: use Deferred[()]): Transaction {
+  init(at: Sent, ready: use Deferred[()]) { Self(at:, ready:) }
+  suspend fn begin(resume) {
+    if self.at == Began { pause(self.ready) }
+    sent(Began)
+    resume(())
+  }
+  suspend fn commit(resume) {
+    if self.at == Committed { pause(self.ready) }
+    sent(Committed)
+    resume(())
+  }
+  suspend fn rollback(resume) {
+    sent(RolledBack)
+    if self.at == RolledBack { pause(self.ready) }
+    fail SqlError(message: "rollback refused")
+  }
+}
+
+fn interrupted(at: Sent) -> List[Sent] fails SqlError {
+  (_, after) = State.run(answering([]), || {
+    with ready = Deferred[()] {
+      with TestSql, Waiting(at:, ready:), group = Task.Group {
+        _ = group.start(
+          || Lib.transaction(|| {
+            if at == RolledBack { fail SqlError(message: "body failed") }
+          }),
+        )
+        ready.await()
+      }
+    }
+  })
+  after.sent
+}
+
+@test
+fn an_interrupted_begin_does_not_roll_back() {
+  assert interrupted(Began) == []
+}
+
+@test
+fn an_interrupted_commit_rolls_back_once() {
+  assert interrupted(Committed) == [Began, RolledBack]
+}
+
+@test
+fn an_interrupted_rollback_is_not_retried() {
+  assert interrupted(RolledBack) == [Began, RolledBack]
+}
+
+enum Rollback {
+  Open
+  Closed
+  Broken
+}
+
+# Refuses every commit. The transaction may still be open, as in SQLite, or already closed.
+handler Refusing(on_rollback: Rollback): Transaction {
+  init(on_rollback: Rollback) { Self(on_rollback:) }
   suspend fn begin(resume) {
     sent(Began)
     resume(())
@@ -184,8 +283,12 @@ handler Refusing(closed: Bool): Transaction {
     fail SqlError(message: "commit refused")
   }
   suspend fn rollback(resume) {
-    if self.closed { fail SqlError(message: "no transaction is open") }
     sent(RolledBack)
+    self.on_rollback match {
+      Open   -> ()
+      Closed -> fail SqlError(message: "no transaction is open")
+      Broken -> panic("rollback broke")
+    }
     resume(())
   }
 }
@@ -197,9 +300,9 @@ fn sent(what: Sent) -> () uses { State[TestDatabase] } {
   })
 }
 
-fn refused(closed: Bool) -> (String, List[Sent]) {
+fn refused(on_rollback: Rollback) -> (String, List[Sent]) {
   (message, after) = State.run(answering([]), || {
-    with TestSql, Refusing(closed:) {
+    with TestSql, Refusing(on_rollback:) {
       Lib.transaction(|| Lib.execute("insert a", []))
       ""
     } escape {
@@ -211,12 +314,40 @@ fn refused(closed: Bool) -> (String, List[Sent]) {
 
 @test
 fn a_refused_commit_rolls_back() {
-  assert refused(closed: False) == ("commit refused", [Began, ran("insert a"), RolledBack])
+  assert refused(Open) == ("commit refused", [Began, ran("insert a"), RolledBack])
 }
 
 @test
 fn a_refused_commit_keeps_its_error_when_the_rollback_fails_too() {
-  assert refused(closed: True) == ("commit refused", [Began, ran("insert a")])
+  assert refused(Closed) == ("commit refused", [Began, ran("insert a"), RolledBack])
+}
+
+@test
+fn a_defect_in_rollback_after_a_refused_commit_goes_on() {
+  (kind, after) = State.run(answering([]), || {
+    with TestSql, Refusing(on_rollback: Broken) {
+      Exit.attempt(|| Lib.transaction(|| ())) match {
+        Success(_)     -> None
+        Failure(cause) -> Some(cause.kind())
+      }
+    }
+  })
+  assert kind == Some(Die)
+  assert after.sent == [Began, RolledBack]
+}
+
+@test
+fn a_failed_rollback_replaces_the_body_failure() {
+  (message, after) = State.run(answering([]), || {
+    with TestSql, Refusing(on_rollback: Closed) {
+      Lib.transaction(|| fail Rejected(reason: "full"))
+    } escape {
+      Rejected(reason:)  -> reason
+      SqlError(message:) -> message
+    }
+  })
+  assert message == "no transaction is open"
+  assert after.sent == [Began, RolledBack]
 }
 
 @test
