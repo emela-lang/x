@@ -844,6 +844,16 @@ fn version() -> Int uses { State[Wires] } {
   wires.get().version
 }
 
+## Lets an interruption of this fiber take effect now.
+fn checkpoint() -> () uses { Async } {
+  with passed = Queue(capacity: 1) {
+    _ = passed.try_offer(())
+    passed.take() escape {
+      QueueClosed -> ()
+    }
+  }
+}
+
 ## Waits until the network is no longer at the version `seen`, which the caller read together with
 ## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
 ## all of them look again.
@@ -856,6 +866,9 @@ fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Wires], Asy
       }
     }
   }
+  # A wait that was answered returns even if its fiber was interrupted since. Such a fiber must not
+  # go on to take bytes or a connection, which would be lost with it.
+  checkpoint()
 }
 
 fn changed(changes: use Queue[()]) -> () uses { State[Wires] } {

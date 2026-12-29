@@ -6,6 +6,7 @@ import Std.Clock.{Clock, SystemClock, TestClock}
 import Std.Deferred.{Deferred}
 import Std.Exit.{Failure, Success}
 import Std.Instant.{Instant}
+import Std.Queue.{Queue, QueueClosed}
 import Std.State.{State}
 import Std.Task.{Task}
 import Lib
@@ -259,6 +260,50 @@ fn a_cut_after_the_peer_is_gone_changes_nothing() {
     client.cut()
     assert (before, writes()) == ("closed", "closed")
   })
+}
+
+# What `take` gives if its task is interrupted as soon as `arrive` has let it go on, and if it is
+# then called again unless that task got as far as to hand over what it took.
+fn taken_once[A, E, R](
+  take: fn() -> A fails E uses { R },
+  arrive: fn() -> () fails E uses { R },
+) -> Option[A]
+  fails E | QueueClosed
+  uses { Clock, Async, R } {
+  with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
+    with tasks = Task.Group {
+      tasks.start(|| {
+        _ = begun.try_offer(())
+        # An interrupted task does not get past `offer`.
+        taken.offer(take())
+      })
+      begun.take()
+      arrive()
+    }
+    if taken.size() == 1 { Some(taken.take()) } else { Task.timeout(5, take) }
+  }
+}
+
+@test
+fn a_task_interrupted_as_something_arrives_leaves_it() {
+  at_zero(|| {
+    Lib.with_test_network(100, || {
+      Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+        client = Lib.connect("127.0.0.1", 7000)
+        server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        some = taken_once(|| server.read(10), || client.write(text("some")))
+        assert some == Some(Some(text("some")))
+        line = taken_once(|| server.read_until(text("\n"), 10), || client.write(text("line\n")))
+        assert line == Some(Some(text("line")))
+        accepted = taken_once(|| listener.accept().map(|conn| conn.peer()), || {
+          _ = Lib.connect("127.0.0.1", 7000)
+          ()
+        })
+        assert accepted.or(None).is_some()
+      })
+    })
+  })
+  ()
 }
 
 @test
