@@ -386,3 +386,30 @@ fn multiline_escapes_and_a_quote_at_the_end() {
   assert failure("a = \"\\u000G\"") == ("expected 4 hexadecimal digits", 7)
   assert failure("a = 2000-01-01T12:00:00x01:00") == ("invalid date or time", 4)
 }
+
+@test
+fn an_implicit_parent_cannot_become_an_array_of_tables() {
+  assert failure("[a.b]\n[[a]]") == ("`a` is already defined", 6)
+}
+
+@test
+fn multiline_literals_normalize_line_breaks_but_stop_before_the_comma() {
+  assert a("['''x\r\ny''','''z''']") == Items([Text("x\ny"), Text("z")])
+  assert failure("a = '''x\r\ny\u{0}'''") == ("control character", 11)
+}
+
+@test
+fn dates_times_and_offsets_need_decimal_digits() {
+  assert failure("a = 2000-01-1-") == ("invalid date or time", 4)
+  assert failure("a = 12:0a:00") == ("invalid date or time", 4)
+  assert failure("a = 2000-01-01T00:00:00+01:0a") == ("invalid date or time", 4)
+  assert a("100e-1") == number(10)
+}
+
+@test
+fn zero_in_each_base_and_non_finite_numbers() {
+  assert ["0x0", "0o0", "0b0"].all(|s| a(s) == number(0))
+  assert ["inf", "+inf", "-inf", "nan", "+nan", "-nan"].all(|s| {
+    failure("a = #{s}") == ("inf and nan are not supported", 4)
+  })
+}

@@ -79,6 +79,7 @@ fn a_length_counts_code_points() {
   # One grapheme cluster of five code points: too long for a length of 1.
   family = "👨‍👩‍👧"
   assert Lib.broken(family, [Lib.max_length(1)]).length() == 1
+  assert Lib.broken(family, [Lib.max_length(4)]).map(Lib.message) == ["at most 4 characters"]
 }
 
 @test
@@ -87,6 +88,7 @@ fn items_are_counted() {
   assert Lib.broken([], rules).map(Lib.message) == ["at least 1 items"]
   assert Lib.broken([1], rules).is_empty()
   assert Lib.broken([1, 2], rules).is_empty()
+  assert Lib.broken([1, 2, 3], rules).map(Lib.message) == ["at most 2 items"]
 }
 
 @test

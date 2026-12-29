@@ -1,3 +1,5 @@
+import Std.Cause.{Die}
+import Std.Exit.{Success, Failure}
 import Lib
 import Lib.{Regex, Match, SyntaxError}
 
@@ -48,6 +50,26 @@ fn the_leftmost_match_is_found() {
   assert found("b|ab", "xab") == Some("ab")
   assert found("a|ab", "ab") == Some("a")
   assert found("ab|a", "ab") == Some("ab")
+}
+
+@test
+fn a_shorter_match_survives_when_the_preferred_branch_fails_late() {
+  pattern = Lib.literal("(abc)|(a)")
+  assert pattern.find("xabx")
+    == Some(Match(before: "x", text: "a", after: "bx", groups: [None, Some("a")]))
+  assert pattern.find("xabc")
+    == Some(Match(before: "x", text: "abc", after: "", groups: [Some("abc"), None]))
+}
+
+@test
+fn an_invalid_literal_names_the_pattern_in_the_defect() {
+  Exit.attempt(|| Lib.literal("ab(")) match {
+    Success(_) -> assert False
+    Failure(cause) -> {
+      assert cause.kind() == Die
+      assert cause.to_string().contains("ab(")
+    }
+  }
 }
 
 @test

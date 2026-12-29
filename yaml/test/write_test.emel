@@ -118,3 +118,10 @@ fn plain_text_and_binary_keep_their_scalar_type() {
   # The base64 text of these bytes would be a boolean without quotes.
   assert Lib.to_string(Binary(Bytes.hex("b6bb9e"))) == "\"true\"\n"
 }
+
+@test
+fn inline_values_in_a_mapping_keep_their_types_and_trailing_spaces() {
+  value = object([("a", Bool(False)), ("b", Items([])), ("c", Text("end "))])
+  assert Lib.to_string(value) == "a: false\nb: []\nc: \"end \"\n"
+  assert Lib.parse(Lib.to_string(value)) == value
+}

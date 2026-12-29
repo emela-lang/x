@@ -81,3 +81,19 @@ fn a_failure_keeps_only_the_kind_of_booleans_and_numbers() {
   }
   assert found.map(|e| e.actual) == [Bool(False), Dynamic.Number(Number.from_int(0))]
 }
+
+@test
+fn failures_keep_null_but_empty_objects_and_lists() {
+  input = Dynamic.Items(
+    [Dynamic.Null, Dynamic.object([("name", Text("secret"))]), Dynamic.Items([Text("secret")])],
+  )
+  found: List[DecodeError] = {
+    strings: Redacted[List[String]] = Decode.from_dynamic_all(input)
+    _ = strings
+    []
+  } escape {
+    DecodeErrors(errors:) -> errors
+  }
+  assert found.map(|e| e.actual) == [Dynamic.Null, Dynamic.object([]), Dynamic.Items([])]
+  assert found.map(|e| e.path) == [[Index(0)], [Index(1)], [Index(2)]]
+}
