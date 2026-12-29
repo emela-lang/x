@@ -54,6 +54,14 @@ fn a_hash_right_after_the_equals_sign_is_part_of_the_value() {
   assert parse("A= #️⃣123\nB=\t#abc") == [("A", ""), ("B", "")]
   assert parse("A= '#️⃣123'\nB= \"#abc\"") == [("A", "#️⃣123"), ("B", "#abc")]
   assert parse("A=#abc # c") == [("A", "#abc")]
+  assert parse("A=#\nB=##\nC=#= #x\nD=#\t#abc")
+    == [("A", "#"), ("B", "##"), ("C", "#="), ("D", "#")]
+}
+
+@test
+fn only_a_space_or_a_tab_starts_a_comment() {
+  assert parse("A= \t #abc") == [("A", "")]
+  assert parse("A=\u{3000}#abc\nB=x\u{a0}#y") == [("A", "#abc"), ("B", "x\u{a0}#y")]
 }
 
 @test
