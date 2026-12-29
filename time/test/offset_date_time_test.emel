@@ -113,6 +113,16 @@ fn ord_across_utc_midnight_on_the_first_date() {
 }
 
 @test
+fn offsets_can_reverse_dates_two_days_apart() {
+  # 23:58 on the next day in UTC.
+  a = at_offset(0, 86340000, -1439)
+  assert [1, 2, 3].map(|day| a.compare(at_offset(day, 0, 1439))) == [Greater, Greater, Less]
+  same = at_offset(2, 86220000, 1439)
+  assert same.since(a) == Duration.milliseconds(0)
+  assert a < same && same > a
+}
+
+@test
 fn arithmetic_keeps_the_offset() {
   start = parsed("2026-10-29T23:30:00+09:00").or(OffsetDateTime.from_instant(ms(0), jst()))
   assert start.add(Duration.hours(1)).to_string() == "2026-10-30T00:30:00.000+09:00"

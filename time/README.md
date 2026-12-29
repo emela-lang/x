@@ -46,7 +46,7 @@ fn due(s: String) -> Date fails ParseError {
 - `OffsetDateTime` の Eq は日時とオフセットの両方で比べる．`09:00+09:00` と `00:00Z` は同じ時点だが等しくない．同じ時点かは `to_instant` どうしを比べる．Ord は時点で比べ，同じ時点なら現地時刻で比べるので，Eq と食い違わない
 - `add_months` は月末に寄せる．`2026-01-31` の 1 か月後は `2026-02-28`．`Date.add_months` と `Date.add_years` は結果の年が `Int` に収まらないと `panic` する．`Date.days_since` は日数の差が `Int` に収まる範囲で使う
 - `Time.duration_to_string` は時，分，秒だけで書く（`PT36H`）．Duration は正確な長さで，1 日がいつも 24 時間とは限らず，1 か月の長さも決まらないため．`Time.parse_duration` は `D` を 24 時間として読み，年，月，週（`P1Y`，`P1M`，`P1W`）は失敗する
-- Std にも `Instant.parse` と `Duration.parse` があり，読める形が少し違う（0.29.0）．`+0900` や `+09` のオフセットは `Instant.parse` だけが読み，小数点の `,` と日（`P1D`）はこの Pome だけが読む．`Time.parse_duration` の数字は 10 桁までなので，`Time.duration_to_string` が 11 桁以上の時間を書いたもの（約 114 万年以上）は `Duration.parse` で読む
+- Std にも `Instant.parse` と `Duration.parse` があり，読める形が少し違う（0.29.0）．`+0900` や `+09` のオフセットは `Instant.parse` だけが読み，小数点の `,` と日（`P1D`）はこの Pome だけが読む．`Time.parse_duration` が読む日，時，分，秒の整数部分は，それぞれ 10 桁までなので，`Time.duration_to_string` が 11 桁以上の時間を書いたもの（約 114 万年以上）は `Duration.parse` で読む
 
 ## タイムゾーン
 
