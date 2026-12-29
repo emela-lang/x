@@ -24,12 +24,7 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
   # By code point: `String.chars` gives grapheme clusters, which join `\r\n` and a combining
   # character with the one before it.
   chars = s.code_points().filter_map(String.from_code_point)
-  # A byte order mark at the start is not part of the document (5.2).
-  first = chars match {
-    ["\u{feff}", ..more] -> content(Rest(chars: more, offset: 1, column: 0))
-    _                    -> content(Rest(chars:, offset: 0, column: 0))
-  }
-  start = skip_end_markers(first)
+  start = skip_end_markers(prefix(Rest(chars:, offset: 0, column: 0)))
   (value, after) = if is_marker(start, "-") {
     header = skip_inline(advance(start, 3))
     if at_line_end(header) {
@@ -52,6 +47,9 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
 ## are quoted even when the number is out of range. YAML without tags has no bytes, so Binary is
 ## written as a string of standard base64 (RFC 4648 section 4), which `parse` reads back as Text.
 ##
+## It writes any depth, but `parse` fails for more than 256 nested collections: such a document
+## is only for other readers.
+##
 ## Keys are implicit. Other readers may reject a key longer than 1,024 characters as written,
 ## including quotes and escapes.
 pub fn to_string(value: Dynamic) -> String {
@@ -62,6 +60,7 @@ pub fn decode[A: Decode](text: String) -> A fails SyntaxError | DecodeError {
   Decode.from_dynamic(parse(text))
 }
 
+## `value` as `to_string` writes it. `decode` cannot read more than 256 nested collections.
 pub fn encode[A: Encode](value: A) -> String {
   value.to_dynamic() |> to_string()
 }
@@ -87,14 +86,21 @@ fn document(start: Rest) -> (Dynamic, Rest) fails SyntaxError {
   }
 }
 
+# From the start of a line where a document can begin, its first content. A byte order mark at the
+# start of a line is not part of the document (5.2, 9.1.1), nor are comments.
+fn prefix(rest: Rest) -> Rest fails SyntaxError {
+  first = content(rest)
+  if first.column == 0 && first.chars.head() == Some("\u{feff}") {
+    prefix(Rest(chars: first.chars.drop(1), offset: first.offset + 1, column: 0))
+  } else {
+    first
+  }
+}
+
 # A stream can have any number of `...` lines before or after the document.
 fn skip_end_markers(rest: Rest) -> Rest fails SyntaxError {
   if is_marker(rest, ".") {
-    after = skip_inline(advance(rest, 3))
-    if !at_line_end(after) {
-      fail SyntaxError(message: "expected the end of the line", offset: after.offset)
-    }
-    skip_end_markers(next_content(after))
+    skip_end_markers(prefix(past_line_end(line_end(advance(rest, 3)))))
   } else {
     rest
   }
@@ -158,6 +164,16 @@ fn skip_inline(rest: Rest) -> Rest {
   }
 }
 
+# The end of the line of a node or a marker that ends at `rest`. Only spaces, tabs and a comment
+# can follow it, and a comment needs whitespace before it (6.6).
+fn line_end(rest: Rest) -> Rest fails SyntaxError {
+  end = if rest.chars.head() == Some("#") { rest } else { skip_inline(rest) }
+  if !at_line_end(end) {
+    fail SyntaxError(message: "expected the end of the line", offset: end.offset)
+  }
+  end
+}
+
 fn to_line_end(rest: Rest) -> Rest {
   if at_line_end(rest) { rest } else { to_line_end(advance(rest, 1)) }
 }
@@ -217,11 +233,7 @@ fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Res
     [">", ..] -> block_scalar(rest, parent, False)
     [c, ..] if c == "[" || c == "{" -> {
       (value, after) = flow_node(rest, depth)
-      end = skip_inline(after)
-      if !at_line_end(end) {
-        fail SyntaxError(message: "expected the end of the line", offset: end.offset)
-      }
-      (value, end)
+      (value, line_end(after))
     }
     _ -> {
       (scalar, after) = scalar(rest, False)
@@ -230,12 +242,10 @@ fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Res
         if !collections {
           fail SyntaxError(message: "a mapping cannot start here", offset: rest.offset)
         }
+        check_key(rest, after)
         mapping(rest, enter_collection(depth, rest), key(scalar), advance(colon, 1), Map.empty())
       } else {
-        end = skip_inline(after)
-        if !at_line_end(end) {
-          fail SyntaxError(message: "expected the end of the line", offset: end.offset)
-        }
+        end = line_end(after)
         (value(scalar, rest), end)
       }
     }
@@ -254,6 +264,13 @@ fn is_colon(chars: List[String]) -> Bool {
   chars match {
     [":", ..more] -> is_break(more)
     _             -> False
+  }
+}
+
+# A key of a block mapping cannot go over a line break (8.2.2). It is from `start` to `end`.
+fn check_key(start: Rest, end: Rest) -> () fails SyntaxError {
+  if end.offset - start.offset != end.column - start.column {
+    fail SyntaxError(message: "a key must be on one line", offset: start.offset)
   }
 }
 
@@ -546,6 +563,7 @@ fn key_at(at: Rest) -> (String, Rest) fails SyntaxError {
   if !is_colon(colon.chars) {
     fail SyntaxError(message: "expected `:`", offset: colon.offset)
   }
+  check_key(at, after)
   (key(scalar), advance(colon, 1))
 }
 
@@ -565,10 +583,7 @@ fn block_scalar(rest: Rest, parent: Int, literal: Bool) -> (Dynamic, Rest) fails
     )
     _ -> ()
   }
-  header = skip_inline(after_chomp)
-  if !at_line_end(header) {
-    fail SyntaxError(message: "expected the end of the line", offset: header.offset)
-  }
+  header = line_end(after_chomp)
   (lines, broken, end) = block_lines(header, parent, None, [])
   (Text(assemble(lines, broken, literal, chomp)), end)
 }
@@ -663,13 +678,22 @@ fn starts_with_space(line: String) -> Bool {
   line.starts_with(" ") || line.starts_with("\t")
 }
 
-# Whitespace, line breaks and comments inside a flow collection.
-fn skip_flow(rest: Rest) -> Rest {
-  rest.chars match {
-    [c, ..] if c == " " || c == "\t" -> skip_flow(advance(rest, 1))
-    ["#", ..] -> skip_flow(to_line_end(rest))
-    []        -> rest
-    _         -> if at_line_end(rest) { skip_flow(past_line_end(rest)) } else { rest }
+# Whitespace, line breaks and comments inside a flow collection. A `#` with no whitespace before it
+# is not a comment.
+fn skip_flow(rest: Rest) -> Rest fails SyntaxError {
+  if rest.chars.head() == Some("#") { rest } else { skip_flow_lines(rest) }
+}
+
+fn skip_flow_lines(rest: Rest) -> Rest fails SyntaxError {
+  end = skip_inline(rest)
+  if end.chars != [] && at_line_end(end) {
+    next = past_line_end(end)
+    if is_marker(next, "-") || is_marker(next, ".") {
+      fail SyntaxError(message: "document marker in a flow collection", offset: next.offset)
+    }
+    skip_flow_lines(next)
+  } else {
+    end
   }
 }
 

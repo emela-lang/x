@@ -157,6 +157,49 @@ fn skips_a_byte_order_mark_at_the_start() {
 }
 
 @test
+fn skips_a_byte_order_mark_where_a_document_can_begin() {
+  assert Lib.parse("...\n\u{feff}true") == Bool(True)
+  assert Lib.parse("...\n\u{feff}[1]") == Items([number(1)])
+  assert Lib.parse("...\n\u{feff}---\na: 1") == object([("a", number(1))])
+  assert Lib.parse("# c\n\u{feff}# c\n\n\u{feff}a: 1") == object([("a", number(1))])
+  assert Lib.parse("a: 1\n...\n\u{feff}") == object([("a", number(1))])
+  assert failure("...\n\u{feff}a: 1\na: 2") == ("repeated key: a", 10)
+  assert failure("a: 1\n...\n\u{feff}b: 1") == ("more than one document is not supported", 10)
+}
+
+@test
+fn refuses_document_markers_in_a_flow_collection() {
+  marker = "document marker in a flow collection"
+  assert failure("[\n--- ,\n...\n]") == (marker, 2)
+  assert failure("{\n... : x\n}") == (marker, 2)
+  assert failure("[a,\n# c\n---\n]") == (marker, 8)
+  assert Lib.parse("[\n ---, ...a\n]") == Items([Text("---"), Text("...a")])
+  assert Lib.parse("[\n---a\n]") == Items([Text("---a")])
+}
+
+@test
+fn refuses_a_key_over_several_lines() {
+  assert failure("\"a\nb\": 0") == ("a key must be on one line", 0)
+  assert failure("x: 1\n'a\n\nb' : 0") == ("a key must be on one line", 5)
+  assert failure("- - \"a\\\n b\": 0") == ("a key must be on one line", 4)
+  assert Lib.parse("\"a\\nb\": 0") == object([("a\nb", number(0))])
+  assert Lib.parse("{\"a\nb\": 0}") == object([("a b", number(0))])
+}
+
+@test
+fn a_comment_needs_whitespace_before_it() {
+  end = "expected the end of the line"
+  assert failure("a: \"x\"#c") == (end, 6)
+  assert failure("[a]#c") == (end, 3)
+  assert failure("|#c\n x") == (end, 1)
+  assert failure("[a, 'b'#c\n]") == ("expected `,` or `]`", 7)
+  assert failure("[a,#c\n]") == ("unexpected character: #", 3)
+  assert Lib.parse("a: \"x\"\t#c") == object([("a", Text("x"))])
+  assert Lib.parse("[a, #c\n#d\n'b' #e\n] #f") == Items([Text("a"), Text("b")])
+  assert Lib.parse("| #c\n x") == Text("x")
+}
+
+@test
 fn reads_thousands_of_lines() {
   each = List.range(0, 4000)
   assert Lib.parse(each.map(|i| "k#{i}: #{i}\n").join(""))

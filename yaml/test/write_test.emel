@@ -47,6 +47,23 @@ fn quotes_numbers_out_of_range() {
 }
 
 @test
+fn writes_any_depth_and_reads_256_levels_back() {
+  nested = |levels: Int| List.range(0, levels).fold(Text("x"), |v, n| {
+    if n % 2 == 0 { Items([v]) } else { object([("a", v)]) }
+  })
+  assert Lib.parse(Lib.to_string(nested(256))) == nested(256)
+  refused = {
+    Lib.parse(Lib.to_string(nested(257)))
+    ""
+  } escape {
+    Lib.SyntaxError(message:, ..) -> message
+  }
+  assert refused == "too many nested collections"
+  deep = List.range(0, 100_000).fold(Text("x"), |v, _| Items([v]))
+  assert Lib.to_string(deep).byte_size() == 200_002
+}
+
+@test
 fn writes_collections_in_block_style() {
   assert Lib.to_string(Items([])) == "[]\n"
   assert Lib.to_string(Fields(Map.empty())) == "{}\n"
@@ -57,6 +74,15 @@ fn writes_collections_in_block_style() {
   )
     == "1: {}\na:\n  b: 1\n  c:\n    - null\n"
   assert Lib.to_string(Items([object([("x", number(1)), ("y", number(2))])])) == "- x: 1\n  y: 2\n"
+  assert Lib.to_string(
+    object(
+      [
+        ("a", Items([Items([object([("b", Items([])), ("c", Items([number(1)]))])]), number(2)])),
+        ("d", number(3)),
+      ],
+    ),
+  )
+    == "a:\n  - - b: []\n      c:\n        - 1\n  - 2\nd: 3\n"
 }
 
 @test
