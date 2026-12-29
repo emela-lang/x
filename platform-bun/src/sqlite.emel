@@ -63,8 +63,13 @@ fn outcome_result(o: HostOutcome) -> String uses {}
 ##
 ## Values are as x/sql says for a database without boolean and JSON types: a BLOB is Binary, and
 ## a Binary parameter is bound as a BLOB. Integers come back with every digit; an integer
-## parameter beyond 2^53 loses digits on the way. An infinite real is a Number that reads as an
-## infinite Float. A statement given more or fewer parameters than it has `?` fails with SqlError.
+## parameter beyond 2^53 loses digits on the way. An infinite REAL reads as an infinite Float.
+## In a row kept as Dynamic, it is the finite Number `9e999` for positive infinity or `-9e999`
+## for negative infinity.
+##
+## A statement given more or fewer parameters than it has `?` fails with SqlError. SQLite does
+## not roll back changes to connection settings made by a PRAGMA such as `ignore_check_constraints`.
+## They stay in effect on that connection even if the batch or transaction fails.
 pub handler BunSqlite(db: Connection): Sql {
   init(path: String) {
     BunSqlite(db: sqlite_open(path))

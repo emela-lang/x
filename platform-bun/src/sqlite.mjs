@@ -56,14 +56,38 @@ function outcome(run) {
   }
 }
 
+// Read just the first words, skipping empty statements, whitespace and comments.
+function isPragma(text) {
+  const token = /[ \t-\r\uFEFF]+|--[^\n]*|\/\*[\s\S]*?\*\/|(;|[\w$\u0080-\uFFFF]+)/y;
+  function word() {
+    let match;
+    while ((match = token.exec(text))) {
+      if (match[1]) return match[1].toLowerCase();
+    }
+  }
+  let first = word();
+  while (first === ";") first = word();
+  if (first === "explain") {
+    first = word();
+    if (first === "query" && word() === "plan") first = word();
+  }
+  return first === "pragma";
+}
+
+function checkCount(expected, received) {
+  if (expected !== received) {
+    throw new Error(`SQLite query expected ${expected} values, received ${received}`);
+  }
+}
+
 // Called without arguments, bun:sqlite runs a statement with the values bound to it before, which
 // `db.query` keeps with the text; so the count is checked here, with the message bun:sqlite has for
 // a wrong count of one or more.
 function prepare(db, s) {
+  // A PRAGMA takes no parameters and can change the connection as soon as it is prepared.
+  if (s.params.length > 0 && isPragma(s.text)) checkCount(0, s.params.length);
   const statement = db.query(s.text);
-  if (statement.paramsCount !== s.params.length) {
-    throw new Error(`SQLite query expected ${statement.paramsCount} values, received ${s.params.length}`);
-  }
+  checkCount(statement.paramsCount, s.params.length);
   return [statement, s.params.map(param)];
 }
 const changes = (db, s) => {

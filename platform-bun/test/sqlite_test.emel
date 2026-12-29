@@ -3,6 +3,7 @@
 import Std.Bytes.{Bytes}
 import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Bool, Items, Binary}
 import Std.Dynamic.Number
+import Std.Json
 import Sql
 import Sql.{Sql, SqlError, Statement}
 import Sqlite.{BunSqlite, BunSqliteTransaction}
@@ -95,6 +96,114 @@ fn a_statement_needs_as_many_parameters_as_it_has() {
   assert message_of([Text("b"), Text("c")]) == "SQLite query expected 1 values, received 2"
 }
 
+@test
+fn all_does_not_reuse_a_previous_value() {
+  message = with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("insert into notes (body) values ('a')", [])
+    text = "select id, body from notes where body = ?"
+    first: List[Note] = Sql.all(text, [Text("a")])
+    assert first == [Note(id: 1, body: "a")]
+    again: List[Note] = Sql.all(text, [])
+    "#{again.length()} rows"
+  } escape {
+    SqlError(message:) -> message
+  }
+  assert message == "SQLite query expected 1 values, received 0"
+}
+
+@test
+fn a_query_needs_a_value_on_its_first_call() {
+  message = with BunSqlite(path: ":memory:") {
+    sql <- Sql
+    sql.query(Statement(text: "select ? as y", params: []))
+    ""
+  } escape {
+    SqlError(message:) -> message
+  }
+  assert message == "SQLite query expected 1 values, received 0"
+}
+
+@test
+fn a_statement_without_parameters_refuses_a_value() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    message = {
+      Sql.execute("insert into notes (body) values ('a')", [Text("bad")])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    (message, bodies())
+  }
+  assert after == ("SQLite query expected 0 values, received 1", [])
+}
+
+@test
+fn a_missing_value_rolls_back_the_batch() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    sql <- Sql
+    text = "insert into notes (body) values (?)"
+    message = {
+      sql.batch([Statement(text:, params: [Text("a")]), Statement(text:, params: [])])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    (message, bodies())
+  }
+  assert after == ("SQLite query expected 1 values, received 0", [])
+}
+
+fn check_after_pragma(prefix: String, run: fn(Statement) -> () fails SqlError uses { Sql }) -> ()
+  fails SqlError {
+  with BunSqlite(path: ":memory:") {
+    Sql.execute("create table t(x integer check (x > 0))", [])
+    message = {
+      run(Statement(text: "#{prefix}PrAgMa ignore_check_constraints=ON", params: [Text("bad")]))
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert message == "SQLite query expected 0 values, received 1"
+    later = {
+      Sql.execute("insert into t values (-1)", [])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert later == "CHECK constraint failed: x > 0"
+    assert Sql.execute("delete from t", []) == 0
+  }
+}
+
+@test
+fn execute_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma(" ; -- comment\n /* comment */ ; \u{b}", |s| {
+    Sql.execute(s.text, s.params)
+    ()
+  })
+}
+
+@test
+fn query_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma("EXPLAIN/**/", |s| {
+    sql <- Sql
+    sql.query(s)
+    ()
+  })
+}
+
+@test
+fn batch_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma("explain -- comment\n Query/* comment */PLAN ", |s| {
+    sql <- Sql
+    sql.batch([Statement(text: "insert into t values (42)", params: []), s])
+    ()
+  })
+}
+
 type Real(x: Float) derive Eq, Decode
 
 @test
@@ -104,6 +213,15 @@ fn an_infinite_real_is_read_as_a_float() {
     reals
   }
   assert found == [Real(x: -1.0 / 0.0), Real(x: 1.0 / 0.0)]
+}
+
+@test
+fn an_infinite_real_is_a_number_in_a_raw_row() {
+  rows = with BunSqlite(path: ":memory:") {
+    sql <- Sql
+    sql.query(Statement(text: "select 1e309 as x union all select -1e309 order by x", params: []))
+  }
+  assert Json.to_string(Items(rows)) == "[{\"x\":-9e999},{\"x\":9e999}]"
 }
 
 @test
@@ -128,6 +246,27 @@ fn a_batch_takes_effect_together_or_not_at_all() {
     (failed, counts, bodies())
   }
   assert after == ([], [1, 1], ["b", "c"])
+}
+
+@test
+fn a_connection_setting_survives_a_failed_batch() {
+  with BunSqlite(path: ":memory:") {
+    Sql.execute("create table t(x integer check (x > 0))", [])
+    sql <- Sql
+    message = {
+      sql.batch(
+        [
+          Statement(text: "PRAGMA ignore_check_constraints=ON", params: []),
+          Statement(text: "insert into missing values (42)", params: []),
+        ],
+      )
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert message == "no such table: missing"
+    assert Sql.execute("insert into t values (-1)", []) == 1
+  }
 }
 
 @test
