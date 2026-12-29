@@ -97,7 +97,7 @@ pub fn example(shape: Shape, prefix: String) -> String {
       Some(Text(text)) -> "#{kind}: #{text}"
       _                -> kind
     }
-    "# #{about}\n#{line}\n"
+    "# #{about.split("\n").join("\n# ")}\n#{line}\n"
   }).join("")
 }
 

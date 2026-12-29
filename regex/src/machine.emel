@@ -1,0 +1,119 @@
+# Runs a program over a text, following every way to match at the same time (a Pike VM). Each
+# instruction is reached at most once for each position, so the time is at most the length of the
+# text times the size of the program, for any pattern.
+
+import Std.Array
+import Std.Array.{Array}
+import Program.{Inst, One, Split, Jump, Save, AtStart, AtEnd, Accept}
+import Syntax
+
+# One way to match: the instruction it is at, and the positions it has saved, -1 where it has none.
+# Lists of threads are in order of priority.
+type Thread(pc: Int, saved: Array[Int])
+
+## Whether `program` matches somewhere in `text`.
+pub fn is_match(program: Array[Inst], text: List[Int]) -> Bool {
+  # No positions are kept, and the first match found decides.
+  run(program, text, 0, [], Array.repeat(-1, program.size()), Array.empty(), True, None) != None
+}
+
+## The positions saved by the leftmost match of `program` in `text`: `slots` of them, -1 where
+## nothing was saved.
+pub fn search(program: Array[Inst], text: List[Int], slots: Int) -> Option[Array[Int]] {
+  seen = Array.repeat(-1, program.size())
+  run(program, text, 0, [], seen, Array.repeat(-1, slots), False, None)
+}
+
+# `seen` holds, for each instruction, the last position at which it was reached. With `any`, the
+# first match found is enough, even if one of a higher priority may follow.
+fn run(
+  program: Array[Inst],
+  text: List[Int],
+  at: Int,
+  pending: List[Thread],
+  seen: Array[Int],
+  unsaved: Array[Int],
+  any: Bool,
+  best: Option[Array[Int]],
+) -> Option[Array[Int]] {
+  # A match that starts here comes after those that started before, and is not looked for once
+  # there is one.
+  starts = if best == None { pending.append([Thread(0, unsaved)]) } else { pending }
+  if starts.is_empty() || (any && best != None) {
+    best
+  } else {
+    (marked, threads) = follow(program, starts, at, text.is_empty(), seen, [])
+    (next, found) = read(program, threads, text.head(), [])
+    # The threads still running had priority over the one that matched before, so theirs wins.
+    now = if found == None { best } else { found }
+    text match {
+      []          -> now
+      [_, ..rest] -> run(program, rest, at + 1, next, marked, unsaved, any, now)
+    }
+  }
+}
+
+# The threads at `One` or `Accept` that those of `stack` reach without reading. `found` holds them
+# in reverse.
+fn follow(
+  program: Array[Inst],
+  stack: List[Thread],
+  at: Int,
+  end: Bool,
+  seen: Array[Int],
+  found: List[Thread],
+) -> (Array[Int], List[Thread]) {
+  stack match {
+    [] -> (seen, found.reverse())
+    [t, ..rest] -> if seen.get(t.pc) == Some(at) {
+      follow(program, rest, at, end, seen, found)
+    } else {
+      marked = seen.set(t.pc, at)
+      next = t.pc + 1
+      program.get(t.pc) match {
+        Some(Split(a, b)) -> {
+          both = [Thread(a, t.saved), Thread(b, t.saved), ..rest]
+          follow(program, both, at, end, marked, found)
+        }
+        Some(Jump(to)) -> follow(program, [Thread(to, t.saved), ..rest], at, end, marked, found)
+        Some(Save(slot)) -> {
+          saved = if slot < t.saved.size() { t.saved.set(slot, at) } else { t.saved }
+          follow(program, [Thread(next, saved), ..rest], at, end, marked, found)
+        }
+        Some(AtStart) -> {
+          left = if at == 0 { [Thread(next, t.saved), ..rest] } else { rest }
+          follow(program, left, at, end, marked, found)
+        }
+        Some(AtEnd) -> {
+          left = if end { [Thread(next, t.saved), ..rest] } else { rest }
+          follow(program, left, at, end, marked, found)
+        }
+        _              -> follow(program, rest, at, end, marked, [t, ..found])
+      }
+    }
+  }
+}
+
+# The threads after reading `c`, and what the first thread at `Accept` saved. That thread cuts off
+# the ones after it.
+fn read(
+  program: Array[Inst],
+  threads: List[Thread],
+  c: Option[Int],
+  next: List[Thread],
+) -> (List[Thread], Option[Array[Int]]) {
+  threads match {
+    [] -> (next.reverse(), None)
+    [t, ..rest] -> program.get(t.pc) match {
+      Some(Accept) -> (next.reverse(), Some(t.saved))
+      Some(One(ranges)) -> {
+        goes_on = c match {
+          Some(x) -> Syntax.in_ranges(x, ranges)
+          None    -> False
+        }
+        read(program, rest, c, if goes_on { [Thread(t.pc + 1, t.saved), ..next] } else { next })
+      }
+      _            -> read(program, rest, c, next)
+    }
+  }
+}

@@ -1,0 +1,315 @@
+# The arguments of a program, read into a type of the program.
+#
+# ```emela
+# import Std.Dynamic.{Decode}
+# import Std.Process.{Process, ExitCode, Stdout, EXIT_SUCCESS}
+# import Std.Shape.{Shaped}
+# import Cli
+# import Cli.{Command, option, positional}
+#
+# type Pack(files: List[String], output: Option[String], level: Int) derive Shaped, Decode
+#
+# const PACK: Command[Pack] = Cli.command(
+#   "pack",
+#   "Pack files into one archive",
+#   [
+#     positional("files", "The files to pack").required(),
+#     option("output", "Where to write the archive").short("o"),
+#     option("level", "From 1 (fast) to 9 (small)").short("l").default("6"),
+#   ],
+# )
+#
+# fn main() -> ExitCode {
+#   with Process {
+#     PACK.run(|pack| {
+#       stdout <- Stdout
+#       stdout.print_line("#{pack.files.length()} files at level #{pack.level}")
+#       EXIT_SUCCESS
+#     })
+#   }
+# }
+# ```
+#
+# The type says what the options are: their names, what their values are, which can be left out and
+# which can be given again. The parts say what a type cannot: the help texts, short names, defaults,
+# and which fields are positionals. The words are turned into a `Dynamic` that the `Decode` of the
+# type reads, so a program gets a value of its own type and no words.
+
+import Std.Dynamic.{Dynamic, Decode, DecodeErrors}
+import Std.Env.{Env}
+import Std.Process.{Args, Stdout, Stderr, ExitCode, EXIT_SUCCESS}
+import Std.Process
+import Std.Set
+import Std.Shape.{Shaped}
+import Fill
+import Help
+import Spec
+import Spec.{Node, Route, Note, Placed}
+import Words
+import Words.{Fault, AsksHelp, AsksVersion, Mistaken, Given}
+
+## The command line of a program, read as an `A`. Made by `command`.
+pub opaque type Command[A](
+  root: Node,
+  version_text: Option[String],
+  read: fn(Dynamic) -> A fails DecodeErrors,
+)
+
+## What `command` is told about one field or one variant of its type: made by `option`,
+## `positional` and `subcommand`.
+pub opaque type Part(note: Note)
+
+## Something wrong with the arguments. `argument` is where it is, as the help writes it (`--level`,
+## `<INPUT>`), a quoted word that has no place, or "" for a problem of no single argument.
+pub type Problem(argument: String, message: String) derive Eq, Show
+
+## The arguments are not those of the command. Never empty. The function given to `run` can fail
+## with it too, for what only the values together show.
+pub error InvalidArguments(problems: List[Problem])
+
+impl InvalidArguments: Show {
+  fn show(self) { self.problems.map(line).join("; ") }
+}
+
+fn line(problem: Problem) -> String {
+  if problem.argument == "" { problem.message } else { "#{problem.argument}: #{problem.message}" }
+}
+
+## The arguments ask for the help or the version, which is `text`, instead of a run.
+pub error TextRequested(text: String) derive Show
+
+# ---- Describing a command ----
+
+## The command line of the program `name`, read as an `A`: a record, whose fields are its options,
+## or an enum, whose variants are its subcommands. `about` is the start of the help. `parts` say
+## what the type does not, in the order of the help and of the positionals; fields without a part
+## follow as options in the order of the type.
+##
+## Panics if a part does not fit `A`: a name that is no field or variant, a short name given twice,
+## a default that is not a value of the field. Make a command as a `const`, and every run and every
+## test that uses it finds such a mistake.
+pub fn command[A: Decode + Shaped](name: String, about: String, parts: List[Part]) -> Command[A] {
+  proxy: Option[A] = None
+  read: fn(Dynamic) -> A fails DecodeErrors = Decode.from_dynamic_all
+  root = Spec.make(name, about, Shaped.shape(proxy), parts.map(|part| part.note))
+  Fill.check(Route(node: root, outer: []), |d| {
+    {
+      read(d)
+      []
+    } escape {
+      DecodeErrors(errors:) -> errors
+    }
+  })
+  Command(root:, version_text: None, read:)
+}
+
+## Adds the version of the program: `--version` and `-V` print the name and `text`.
+##
+## Panics for a second version or if the program has an option `--version`.
+pub fn version[A](command: Command[A], text: String) -> Command[A] {
+  if command.version_text != None {
+    panic("x/cli: `#{command.root.name}` is given a version twice")
+  }
+  if command.root.args.any(|arg| !arg.positional && arg.name == "version") {
+    panic("x/cli: `#{command.root.name}` has an option --version, so it cannot print a version")
+  } else {
+    Command(version_text: Some(text), ..command)
+  }
+}
+
+## Describes a field as an option, `--name` in kebab-case. A field that needs no more than its
+## name is an option without this. `field` is the name in the type, or its `@key`. If `help` is "",
+## the help is the note `description` of the shape of the field.
+pub fn option(field: String, help: String) -> Part {
+  Part(note: Note(text: help, ..Spec.silent(field)))
+}
+
+## Describes a field as a positional: its words stand without a name, in the order of the parts. A
+## List takes the words that the other positionals leave. Only required positionals can follow it.
+pub fn positional(field: String, help: String) -> Part {
+  Part(note: Note(text: help, role: Placed, ..Spec.silent(field)))
+}
+
+## Describes a variant as a subcommand, with the parts of its fields. `variant` is the name in the
+## type, or its `@tag`. The help of the program shows the first line of `about`.
+## A note for a variant of a fieldless enum selects subcommands for the whole enum.
+pub fn subcommand(variant: String, about: String, parts: List[Part]) -> Part {
+  role = Spec.Command(parts.map(|part| part.note))
+  Part(note: Note(text: about, role:, ..Spec.silent(variant)))
+}
+
+## Gives an option the short name `letter`: `-l 6`, `-l6`, and `-vl6` after a flag.
+pub fn short(part: Part, letter: String) -> Part {
+  once(part, "short name", part.note.letter == None)
+  Part(note: Note(letter: Some(letter), ..part.note))
+}
+
+## Names the value in the help: `--output <FILE>`. Without it the value is named after the field.
+pub fn value_name(part: Part, name: String) -> Part {
+  once(part, "value name", part.note.label == None)
+  if name.trim() == "" { panic("x/cli: `#{part.note.name}` has an empty value name") }
+  Part(note: Note(label: Some(name), ..part.note))
+}
+
+## The value when none is given, written as one word. For a List, that word holds one
+## element unless a separator was chosen. A flag takes `true` or `false`.
+pub fn default(part: Part, text: String) -> Part {
+  once(part, "default", part.note.fallback == None)
+  Part(note: Note(fallback: Some(text), ..part.note))
+}
+
+## Reads an environment variable when no value is given, before the default. Its text is read like
+## that of `default`, and an empty one counts as unset.
+pub fn env(part: Part, variable: String) -> Part {
+  once(part, "variable", part.note.variable == None)
+  if variable.trim() == "" { panic("x/cli: `#{part.note.name}` has an empty variable name") }
+  Part(note: Note(variable: Some(variable), ..part.note))
+}
+
+## Allows only these words. An enum without fields has its variants as choices without this.
+pub fn choices(part: Part, words: List[String]) -> Part {
+  once(part, "list of choices", part.note.allowed == [])
+  if words == [] { panic("x/cli: `#{part.note.name}` has no choices") }
+  _ = words.fold(from: Set.empty(), f: |seen, word| {
+    if seen.contains(word) {
+      panic("x/cli: `#{part.note.name}` has the choice #{inspect(word)} twice")
+    }
+    seen.insert(word)
+  })
+  Part(note: Note(allowed: words, ..part.note))
+}
+
+## Splits each word of a List at the literal separator, trimming the parts. The same rule
+## applies to a default and an environment variable. Without this, commas are ordinary data.
+pub fn separator(part: Part, text: String) -> Part {
+  once(part, "separator", part.note.separator == None)
+  if text == "" { panic("x/cli: `#{part.note.name}` has an empty separator") }
+  Part(note: Note(separator: Some(text), ..part.note))
+}
+
+## Asks for at least one element of a List.
+pub fn required(part: Part) -> Part {
+  Part(note: Note(needs_one: True, ..part.note))
+}
+
+## Makes an Int the number of times that its option is given: `-vvv` is 3.
+pub fn counted(part: Part) -> Part {
+  Part(note: Note(counts: True, ..part.note))
+}
+
+## Forwards every word after the preceding positionals, including options and `--`.
+## If the List is the only positional, forwarding starts with its first word.
+pub fn trailing(part: Part) -> Part {
+  Part(note: Note(takes_rest: True, ..part.note))
+}
+
+fn once(part: Part, what: String, is_first: Bool) -> () {
+  if !is_first {
+    panic("x/cli: `#{part.note.name}` is given a #{what} twice")
+  }
+}
+
+# ---- Reading ----
+
+# What the words of a command line come to. The route is the way to the command that they name.
+enum Outcome[A] {
+  Ready(A, Route)
+  Printed(String)
+  Refused(List[Problem], Route)
+}
+
+fn read_words[A, R](
+  command: Command[A],
+  words: List[String],
+  variables: fn(String) -> Option[String] uses { R },
+) -> Outcome[A] uses { R } {
+  has_version = command.version_text != None
+  Words.sort(command.root, has_version, words) match {
+    AsksHelp(route)         -> Printed(Help.text(route, has_version))
+    AsksVersion             -> Printed("#{command.root.name} #{command.version_text.or("")}")
+    Mistaken(route, faults) -> Refused(faults.map(problem), route)
+    Given(route, given) -> {
+      levels = Fill.fill(route, given, variables)
+      {
+        value = (command.read)(Fill.dynamic(levels))
+        Fill.faults(levels, []) match {
+          []     -> Ready(value, route)
+          faults -> Refused(faults.map(problem), route)
+        }
+      } escape {
+        DecodeErrors(errors:) -> Refused(Fill.faults(levels, errors).map(problem), route)
+      }
+    }
+  }
+}
+
+fn problem(fault: Fault) -> Problem {
+  Problem(argument: fault.argument, message: fault.message)
+}
+
+## Reads `words`, the arguments without the name of the program. Every problem is in the one
+## InvalidArguments, but a mistyped option hides what is wrong with the values. Variables of `env`
+## count as unset.
+pub fn parse[A](command: Command[A], words: List[String]) -> A
+  fails InvalidArguments | TextRequested {
+  parse_with_env(command, words, |_| None)
+}
+
+## `parse` with `variables` for the parts with `env`: the value of a variable, or None if it is
+## unset.
+pub fn parse_with_env[A, R](
+  command: Command[A],
+  words: List[String],
+  variables: fn(String) -> Option[String] uses { R },
+) -> A fails InvalidArguments | TextRequested uses { R } {
+  read_words(command, words, variables) match {
+    Ready(value, _)      -> value
+    Printed(text)        -> fail TextRequested(text:)
+    Refused(problems, _) -> fail InvalidArguments(problems:)
+  }
+}
+
+## Reads the arguments of the process and calls `f` with them. The exit code is that of `f`.
+##
+## Asked for the help or the version, prints it to standard output, and the exit code is 0. With
+## arguments that are wrong, or when `f` fails with InvalidArguments, prints the problems and the
+## usage line to standard error, and the exit code is 2.
+pub fn run[A, E, R](
+  command: Command[A],
+  f: fn(A) -> ExitCode fails InvalidArguments | E uses { R },
+) -> ExitCode fails E uses { Args, Env, Stdout, Stderr, R } {
+  args <- Args
+  env <- Env
+  stdout <- Stdout
+  read_words(command, args.list(), |name| env.get(name)) match {
+    Ready(value, route) -> f(value) escape {
+      InvalidArguments(problems:) -> refuse(problems, route)
+    }
+    Printed(text) -> {
+      stdout.print_line(text)
+      EXIT_SUCCESS
+    }
+    Refused(problems, route) -> refuse(problems, route)
+  }
+}
+
+fn refuse(problems: List[Problem], route: Route) -> ExitCode uses { Stderr } {
+  stderr <- Stderr
+  problems.each(|p| stderr.print_line("error: #{line(p)}"))
+  stderr.print_line("\n#{Help.usage(route)}\n")
+  stderr.print_line("Try '#{Help.command_name(route)} --help' for more information.")
+  Process.exit_code(2)
+}
+
+## The help that `--help` prints after the names in `subcommands`: `TOOL.help(["remote", "add"])`.
+##
+## Panics if there is no such subcommand.
+pub fn help[A](command: Command[A], subcommands: List[String]) -> String {
+  route = subcommands.fold(from: Route(node: command.root, outer: []), f: |route, name| {
+    route.subcommand(name) match {
+      Some(node) -> route.into(node)
+      None       -> panic("x/cli: `#{Help.command_name(route)}` has no subcommand #{name}")
+    }
+  })
+  Help.text(route, command.version_text != None)
+}

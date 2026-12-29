@@ -38,18 +38,28 @@ fn number(chars: List[String]) -> Option[Number.Number] {
   }
 }
 
-# `[0-9]+`, `0x[0-9a-fA-F]+` and `0o[0-7]+` with at most 63 bits, which Int64 holds.
+# `0x[0-9a-fA-F]+` and `0o[0-7]+` that Int64 holds.
 fn radix(digits: List[String], base: Int) -> Option[Number.Number] {
   values = digits.filter_map(|c| digit(c, base))
-  bits = if base == 16 { 4 } else { 3 }
-  if digits == [] || values.length() != digits.length() || values.length() * bits > 63 {
+  if digits == [] || values.length() != digits.length() {
     None
   } else {
-    Some(
-      Number.from_int64(
-        values.fold(0, |acc: Int64, d| acc * Int64.from_int(base) + Int64.from_int(d)),
-      ),
-    )
+    in_base(values, Int64.from_int(base), 0).map(Number.from_int64)
+  }
+}
+
+# `acc` followed by the digits `values` in `base`. `None` if it is beyond Int64.
+fn in_base(values: List[Int], base: Int64, acc: Int64) -> Option[Int64] {
+  values match {
+    [] -> Some(acc)
+    [value, ..rest] -> {
+      d = Int64.from_int(value)
+      if acc > (9223372036854775807 - d) / base {
+        None
+      } else {
+        in_base(rest, base, acc * base + d)
+      }
+    }
   }
 }
 

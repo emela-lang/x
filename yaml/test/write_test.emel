@@ -80,3 +80,25 @@ fn writes_by_code_point() {
     |s| Lib.parse(Lib.to_string(Text(s))) == Text(s),
   )
 }
+
+@test
+fn quotes_the_marker_of_the_end_of_a_document() {
+  assert Lib.to_string(Text("...")) == "\"...\"\n"
+  assert Lib.to_string(object([("... a", Null)])) == "\"... a\": null\n"
+  assert Lib.to_string(Text("...a")) == "...a\n"
+  assert ["...", "... a", "...a", ".."].all(|s| Lib.parse(Lib.to_string(Text(s))) == Text(s))
+}
+
+@test
+fn escapes_characters_that_are_not_printable() {
+  assert Lib.to_string(Text("\u{80}")) == "\"\\u0080\"\n"
+  assert Lib.to_string(Text("\u{9f}")) == "\"\\u009f\"\n"
+  assert Lib.to_string(Text("\u{fffe}")) == "\"\\ufffe\"\n"
+  assert Lib.to_string(Text("\u{ffff}")) == "\"\\uffff\"\n"
+  assert Lib.to_string(Text("\u{2028}")) == "\"\\u2028\"\n"
+  assert Lib.to_string(Text("\u{2029}")) == "\"\\u2029\"\n"
+  assert Lib.to_string(Text("\u{a0}\u{fffd}\u{10ffff}")) == "\u{a0}\u{fffd}\u{10ffff}\n"
+  assert ["\u{80}", "\u{9f}", "\u{fffe}", "\u{ffff}", "\u{2028}", "\u{2029}"].all(
+    |s| Lib.parse(Lib.to_string(Text(s))) == Text(s),
+  )
+}

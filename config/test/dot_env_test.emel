@@ -65,6 +65,21 @@ fn an_equals_sign_in_the_value_is_kept() {
 }
 
 @test
+fn a_value_can_be_long() {
+  long = List.range(0, 20000).map(|_| "x").join("")
+  assert parse("A=#{long} # c") == [("A", long)]
+  assert parse("A='#{long}'") == [("A", long)]
+  assert parse("A=\"#{long}\"") == [("A", long)]
+  assert parse("#{long}=1") == [(long, "1")]
+}
+
+@test
+fn a_combining_character_does_not_join_the_syntax_before_it() {
+  assert parse("A=\u{301}x\nB=\"\u{301}x\"\nC='\u{301}x'\nD=x #\u{301}x")
+    == [("A", "\u{301}x"), ("B", "\u{301}x"), ("C", "\u{301}x"), ("D", "x")]
+}
+
+@test
 fn a_line_that_does_not_read_tells_its_number_but_not_its_text() {
   assert error_of("A=1\nsecret") == (2, "no `=` after the key")
   assert error_of("1A=x") == (1, "the key is not a name of letters, digits and `_`")

@@ -1,0 +1,151 @@
+import Lib
+import Lib.{Regex, Match, SyntaxError}
+
+const VERSION: Regex = Lib.literal("^(\\d+)\\.(\\d+)(?:-(\\w+))?$")
+
+fn found(pattern: String, s: String) -> Option[String] {
+  Lib.find(Lib.literal(pattern), s) |> Option.map(|m| m.text)
+}
+
+fn groups(pattern: String, s: String) -> Option[List[Option[String]]] {
+  Lib.find(Lib.literal(pattern), s) |> Option.map(|m| m.groups)
+}
+
+fn no_offset(_re: Regex) -> Option[Int] {
+  None
+}
+
+# Where `pattern` is wrong, or `None` if it is a pattern.
+fn offset(pattern: String) -> Option[Int] {
+  no_offset(Lib.compile(pattern)) escape { SyntaxError(message: _, offset:) -> Some(offset) }
+}
+
+fn times(s: String, n: Int) -> String {
+  List.range(0, n).map(|_| s).join("")
+}
+
+@test
+fn a_const_holds_a_pattern() {
+  assert VERSION.is_match("1.20")
+  assert !VERSION.is_match("1.")
+  assert VERSION.find("1.20-rc")
+    == Some(
+      Match(before: "", text: "1.20-rc", after: "", groups: [Some("1"), Some("20"), Some("rc")]),
+    )
+  assert Lib.to_string(VERSION) == "^(\\d+)\\.(\\d+)(?:-(\\w+))?$"
+}
+
+@test
+fn a_match_splits_the_text() {
+  assert Lib.literal("a+").find("xaaay")
+    == Some(Match(before: "x", text: "aaa", after: "y", groups: []))
+  assert Lib.literal("b").find("xaaay") == None
+  assert Lib.literal("").find("ab") == Some(Match(before: "", text: "", after: "ab", groups: []))
+}
+
+@test
+fn the_leftmost_match_is_found() {
+  assert found("b|ab", "xab") == Some("ab")
+  assert found("a|ab", "ab") == Some("a")
+  assert found("ab|a", "ab") == Some("ab")
+}
+
+@test
+fn repeats_are_greedy_or_lazy() {
+  assert found("a*", "aaa") == Some("aaa")
+  assert found("a+?", "aaa") == Some("a")
+  assert found("<.+?>", "<a><b>") == Some("<a>")
+  assert found("a{2}", "aaaaa") == Some("aa")
+  assert found("a{2,}", "aaaaa") == Some("aaaaa")
+  assert found("a{2,3}", "aaaaa") == Some("aaa")
+  assert found("a{2,3}?", "aaaaa") == Some("aa")
+  assert found("a{2}", "a") == None
+  assert found("ba{0}", "baa") == Some("b")
+}
+
+@test
+fn a_repeat_of_nothing_ends() {
+  assert found("(a*)*", "aab") == Some("aa")
+  assert found("(?:|a)+", "aab") == Some("aa")
+  assert found("(?:a?){3}b", "aab") == Some("aab")
+}
+
+@test
+fn classes_and_escapes() {
+  assert found("[a-c]+", "xabcd") == Some("abc")
+  assert found("[^a-c]+", "abxyc") == Some("xy")
+  assert found("[\\d.-]+", "a-1.5b") == Some("-1.5")
+  assert found("[\\[-\\]]+", "a[\\]b") == Some("[\\]")
+  assert found("\\D\\W\\S", "1ab!") == None
+  assert found("\\D\\W\\S", "1a-!") == Some("a-!")
+  assert found("\\s+", "a \t\nb") == Some(" \t\n")
+  assert found("\\$\\{\\}", "a${}") == Some("${}")
+  assert found(".+", "ab\ncd") == Some("ab")
+}
+
+@test
+fn anchors_are_the_ends_of_the_text() {
+  assert found("^b", "a\nb") == None
+  assert found("a$", "a\nb") == None
+  assert found("^$", "") == Some("")
+  assert found("a|^b|c$", "xbc") == Some("c")
+}
+
+@test
+fn a_character_is_a_code_point() {
+  assert found("^.$", "👍") == Some("👍")
+  assert found("[ぁ-ん]+", "仕様をよむ") == Some("をよむ")
+  assert Lib.literal("👍").find("a👍b")
+    == Some(Match(before: "a", text: "👍", after: "b", groups: []))
+}
+
+@test
+fn a_group_keeps_what_it_matched_last() {
+  assert groups("(a|b)+", "ab") == Some([Some("b")])
+  assert groups("((a)|b)+", "ab") == Some([Some("b"), Some("a")])
+  assert groups("(a)|(b)", "b") == Some([None, Some("b")])
+}
+
+@test
+fn errors_say_where() {
+  assert offset("ab(c") == Some(2)
+  assert offset("ab)c") == Some(2)
+  assert offset("a[bc") == Some(1)
+  assert offset("a[]") == Some(1)
+  assert offset("*a") == Some(0)
+  assert offset("a**") == Some(2)
+  assert offset("^*") == Some(1)
+  assert offset("a{2") == Some(1)
+  assert offset("a{,2}") == Some(1)
+  assert offset("a{3,2}") == Some(1)
+  assert offset("a]") == Some(1)
+  assert offset("[b-a]") == Some(1)
+  assert offset("[a-\\d]") == Some(1)
+  assert offset("a\\") == Some(1)
+  assert offset("a\\q") == Some(1)
+  assert offset("a(b|c)") == None
+}
+
+@test
+fn what_is_not_supported_is_an_error() {
+  assert offset("(a)\\1") == Some(3)
+  assert offset("a(?=b)") == Some(1)
+  assert offset("(?<n>a)") == Some(0)
+  assert offset("\\bword") == Some(0)
+}
+
+@test
+fn large_patterns_are_errors() {
+  assert offset("a{1001}") == Some(1)
+  assert offset("a{99999999999999999999}") == Some(1)
+  assert offset("((a{1000}){1000}){1000}") == Some(0)
+  assert offset(times("(", 5000)) == Some(200)
+}
+
+@test
+fn patterns_that_make_backtracking_explode_end() {
+  many = times("a", 2000)
+  assert !Lib.literal("(a*)*b").is_match(many)
+  assert !Lib.literal("^(a|a)+$").is_match(many.append("b"))
+  assert Lib.literal("(?:a?){40}a{40}").is_match(many)
+}
