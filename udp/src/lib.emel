@@ -4,7 +4,7 @@
 # import Udp
 # import Udp.{SystemUdp}
 #
-# with SystemUdp {
+# with SystemUdp() {
 #   Udp.with_socket("0.0.0.0", 2368, Udp.options().with_receive_buffer(4_194_304), |sock| {
 #     datagram = sock.receive()
 #     sock.send(datagram.data, datagram.from)
@@ -34,7 +34,8 @@ pub const MAX_SIZE: Int = 65_507
 
 ## An IP address and a port. `host` is a numeric address: IPv4 as `192.0.2.1`, IPv6 as `::1`,
 ## and an IPv6 address of one link with its interface, as `fe80::1%en0`. Equality compares the
-## strings. Use `resolve` to normalize a numeric address before comparing it with a sender.
+## strings. A zone of digits is the number of the interface. Use `resolve` to normalize a numeric
+## address before comparing it with a sender.
 pub type Address(host: String, port: Int) derive Eq, Ord, Show
 
 ## One datagram, whole: it is never cut short. `data` may be empty.
@@ -143,7 +144,8 @@ pub fn with_group(options: Options, group: String, through: String) -> Options {
   }
 }
 
-## Sends multicast through the network where this machine has the address `through`.
+## Sends multicast through the network where this machine has the address `through`. If that fails,
+## the error has `through` as its `host`.
 pub fn with_multicast_from(options: Options, through: String) -> Options {
   Options(multicast_from: through, ..options)
 }
@@ -286,7 +288,8 @@ fn host_start_bind(
 @external(c, "./udp.c", "emela_x_udp_wait_bound")
 suspend fn host_wait_bound(registry: Registry, slot: Int) -> () uses { ProcessHost }
 
-## 0 when the socket is bound: its address is in `host_taken_host` and `host_taken_port`.
+## 0 when the socket is bound: its address is in `host_taken_host` and `host_taken_port`. The code
+## of an error is negative if it is about the interface for multicast.
 @external(js, "./udp.mjs", "opened")
 @external(c, "./udp.c", "emela_x_udp_opened")
 fn host_opened(registry: Registry, slot: Int) -> Int uses { ProcessHost }
@@ -477,7 +480,12 @@ fn open(registry: Registry, owner: Int64, host: String, port: Int, options: Opti
   )
   with _pending = Pending(registry:, slot:) {
     host_wait_bound(registry, slot)
-    raise_open(host_opened(registry, slot), "bind", host, port)
+    code = host_opened(registry, slot)
+    if code < 0 {
+      raise_open(-code, "set multicast interface", options.multicast_from, port)
+    } else {
+      raise_open(code, "bind", host, port)
+    }
     bound = Address(host: host_taken_host(registry), port: host_taken_port(registry))
     options.groups.each(|(group, through)| {
       code = host_join(registry, slot, group, through)
@@ -531,8 +539,7 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
     validate_name(host, port)
     name = local_name(socket, host)
     answer = host_resolve(self.registry, socket.slot, socket.serial, name) |> String.split("|")
-    # The name of an interface may contain a `|`.
-    rest = String.join(answer.drop(1), "|")
+    rest = answer.get(1).or("")
     answer.head() match {
       Some("found")   -> resume(Address(host: normalized(rest), port:))
       Some("missing") -> fail HostNotFound(host:)
@@ -578,7 +585,7 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
 
 ## A datagram on its way in a test network. `index` counts the datagrams sent in the network,
 ## from 0.
-pub type Passing(index: Int, from: Address, to: Address, data: Bytes) derive Eq, Show
+pub type Passing(index: Int64, from: Address, to: Address, data: Bytes) derive Eq, Show
 
 ## What a test network does with a datagram.
 pub enum Fate {
@@ -640,14 +647,18 @@ pub fn with_test_network[A, E, R](
 ) -> A
   fails E
   uses { Async, R } {
-  empty = Network(
-    places: Map.empty(),
-    held: Map.empty(),
-    sent: 0,
-    opened: 0,
-    waiting: 0,
-    version: 0,
-  )
+  with_test_network_from(0, fate, body)
+}
+
+# The first datagram has the index `sent`.
+fn with_test_network_from[A, E, R](
+  sent: Int64,
+  fate: fn(Passing) -> Fate fails {} uses {},
+  body: fn() -> A fails E uses { Udp, R },
+) -> A
+  fails E
+  uses { Async, R } {
+  empty = Network(places: Map.empty(), held: Map.empty(), sent:, opened: 0, waiting: 0, version: 0)
   (value, _) = State.run(empty, || {
     with changes = Queue(capacity: 1_000_000) {
       with TestUdp(changes:, fate:) { body() }
@@ -805,15 +816,21 @@ fn ipv6_words(host: String) -> List[Int] {
 
 # The number of an interface, or its name: up to 15 bytes, which the systems restrict little.
 fn zone_name(zone: String) -> Bool {
-  bytes = Bytes.encode_utf8(zone).to_list()
-  size = bytes.length()
+  size = zone.byte_size()
+  points = zone.code_points()
   if size == 0 || size > 15 {
     False
-  } else if bytes.all(|b| b >= 48 && b <= 57) {
+  } else if points.all(|c| c >= 48 && c <= 57) {
     !zone.starts_with("0") && (size < 10 || (size == 10 && zone <= "4294967295"))
   } else {
     # No white space or control character, `/` or `:`.
-    bytes.all(|b| b > 32 && b != 127 && b != 47 && b != 58)
+    points.all(|c| {
+      c > 32
+        && (c < 127 || c > 159)
+        && c != 47
+        && c != 58
+        && String.from_code_point(c).or("").trim() != ""
+    })
   }
 }
 
@@ -1059,7 +1076,7 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
       socket.bound
     }
     fate = self.fate
-    chosen = fate(Passing(index: Int64.to_int(network.get().sent), from:, to:, data:))
+    chosen = fate(Passing(index: network.get().sent, from:, to:, data:))
     delivery = if is_group(to.host) && !place.options.multicast_loopback { Lost } else { chosen }
     network.update(|n| pass(n, to, Datagram(data:, from:), delivery))
     changed(self.changes)
@@ -1081,4 +1098,18 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     }
     resume(())
   }
+}
+
+@test
+fn the_index_can_be_larger_than_an_int() {
+  fate = |p: Passing| {
+    assert p.data == Bytes.encode_utf8(p.index.to_string())
+    Lost
+  }
+  with_test_network_from(2_147_483_647, fate, || {
+    sock = bind("127.0.0.1", 0)
+    ["2147483647", "2147483648"].each(|s| {
+      sock.send(Bytes.encode_utf8(s), sock.address())
+    })
+  })
 }

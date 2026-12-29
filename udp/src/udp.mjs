@@ -94,23 +94,38 @@ function familyOf(host) {
 /** What `named` gives for the number of an interface that does not exist. */
 const NO_SUCH_INDEX = Symbol();
 
+function interfaces() {
+  try {
+    return os.networkInterfaces();
+  } catch {
+    // Not allowed here: no zone is known then.
+    return {};
+  }
+}
+
 /** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number.
- * Gives `host` with the name, NO_SUCH_INDEX, or undefined when there is no such name. */
+ * Gives `host` with the name, NO_SUCH_INDEX, or undefined when there is no such name. Digits are
+ * always a number, even if they are also the name of an interface. */
 function named(host) {
   const at = host.indexOf("%");
   if (at === -1 || process.platform === "win32") return host;
   const zone = host.slice(at + 1);
-  let all = {};
-  try {
-    all = os.networkInterfaces();
-  } catch {
-    // Not allowed here: no zone is known then.
-  }
-  if (Object.hasOwn(all, zone)) return host;
-  const index = /^[0-9]+$/.test(zone) ? Number(zone) : 0;
-  if (index === 0 || index > 0xffffffff) return undefined;
+  const all = interfaces();
+  if (!/^[0-9]+$/.test(zone)) return Object.hasOwn(all, zone) ? host : undefined;
+  const index = Number(zone);
   const found = Object.keys(all).find((name) => all[name].some((a) => a.scopeid === index));
   return found === undefined ? NO_SUCH_INDEX : host.slice(0, at + 1) + found;
+}
+
+/** `host`, whose zone is the name of an interface, as this library gives it: with the number
+ * instead of a name that could be read as something else. The same rule is in udp.c. */
+function zoned(host) {
+  const at = host.indexOf("%");
+  if (at === -1 || /^(?=.*[^0-9])[\w.-]+$/.test(host.slice(at + 1))) return host;
+  const all = interfaces();
+  const zone = host.slice(at + 1);
+  const index = Object.hasOwn(all, zone) ? all[zone].find((a) => a.scopeid > 0)?.scopeid : undefined;
+  return index === undefined ? host : host.slice(0, at + 1) + index;
 }
 
 const find = (registry, slot, serial) => {
@@ -146,7 +161,8 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
   const through = named(from);
   if (!family || typeof at !== "string" || typeof through !== "string") {
     s.settled = true;
-    s.result = family && (at === NO_SUCH_INDEX || through === NO_SUCH_INDEX) ? UNAVAILABLE : INVALID;
+    if (!family || typeof at !== "string") s.result = at === NO_SUCH_INDEX ? UNAVAILABLE : INVALID;
+    else s.result = through === NO_SUCH_INDEX ? -UNAVAILABLE : -INVALID;
     return slot;
   }
   s.socket = dgram.createSocket({ type: s.six ? "udp6" : "udp4", reuseAddr: shared, lookup });
@@ -176,7 +192,14 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
       s.limit = resize(s.socket, receiveBuffer);
       if (s.socket.getSendBufferSize() < SEND_BUFFER) s.socket.setSendBufferSize(SEND_BUFFER);
       if (broadcast) s.socket.setBroadcast(true);
-      if (from !== "") s.socket.setMulticastInterface(through);
+      if (from !== "") {
+        try {
+          s.socket.setMulticastInterface(through);
+        } catch (e) {
+          s.settle(-code(e));
+          return;
+        }
+      }
       s.socket.setMulticastTTL(hops);
       s.socket.setMulticastLoopback(loopback);
       s.settle(OK);
@@ -282,7 +305,7 @@ export function abandon(registry, slot) {
 /** An address as `resolve` and the test network write it: IPv4 on an IPv6 socket as IPv4, and no
  * IPv4 notation in any other IPv6 address (`::0.1.0.2` is `::1:2`). */
 function plain(address) {
-  // The whole address must match: the name of an interface after `%` may have dots too.
+  if (address.includes("%")) return zoned(address);
   const parts = /^::(ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
   if (parts === null) return address;
   if (parts[1] !== undefined) return address.slice(7);
@@ -379,7 +402,7 @@ export function resolve(registry, slot, serial, host) {
   if (family === 4) return `found|${host}`;
   if (family === 6 && s.six) {
     const at = named(host);
-    if (at !== undefined) return `found|${at === NO_SUCH_INDEX ? host : at}`;
+    if (at !== undefined) return `found|${at === NO_SUCH_INDEX ? host : zoned(at)}`;
   }
   if (host.includes(":") || host.includes("%")) return "missing|";
   return new Promise((done) => {

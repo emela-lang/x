@@ -364,6 +364,23 @@ fn invalid_literals_are_not_accepted_as_addresses() {
 }
 
 @test
+fn send_rejects_leading_zeros() {
+  on_both(|| {
+    sock = Lib.bind("::", 0)
+    sock.send(Bytes.empty(), Address(host: "127.0.0.1", port: sock.address().port))
+    ["010.0.0.1", "::ffff:010.0.0.1", "127.0.0.01", "127.0.0.1\u{0}x"].each(|host| {
+      refused = {
+        sock.send(Bytes.empty(), Address(host:, port: 9))
+        False
+      } escape {
+        InvalidAddress(host: bad, port: 9) -> bad == host
+      }
+      assert refused
+    })
+  })
+}
+
+@test
 fn the_same_datagram_limit_applies_on_ipv6() {
   on_both(|| {
     Lib.with_socket("::1", 0, Lib.options(), |sock| {
@@ -422,6 +439,14 @@ fn numeric_ipv6_and_localhost_use_the_socket_family() {
       }
       assert wrong
     })
+  })
+}
+
+@test
+fn localhost_on_a_mapped_socket_is_ipv4() {
+  on_both(|| {
+    sock = Lib.bind("::ffff:127.0.0.1", 0)
+    assert sock.resolve("localhost", 9) == Address(host: "127.0.0.1", port: 9)
   })
 }
 

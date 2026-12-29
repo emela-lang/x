@@ -226,14 +226,30 @@ fn a_socket_bound_to_a_mapped_address_cannot_reach_ipv6() {
 fn a_zone_may_be_any_name_of_an_interface() {
   Lib.with_test_network(|_| Arrives, || {
     sock = Lib.bind("::", 0)
-    ["en0", "test_if", "lab+nic", "lab|nic", "eth0.255", "ⓔ0", "4"].each(|zone| {
+    ["en0", "test_if", "lab+nic", "lab|nic", "eth0.255", "ⓔ0", "ⓔⓔⓔⓔⓔ", "4"].each(|zone| {
       to = Address(host: "fe80::1%#{zone}", port: 9)
       assert sock.resolve(to.host, 9) == to
       sock.send(text("ok"), to)
     })
-    ["", "a b", "a/b", "a:b", "a%b", "01", "4294967296", "sixteen-letters0"].each(|zone| {
+    ["", "a b", "a/b", "a:b", "a%b", "01", "4294967296", "sixteen-letters0", "ⓔⓔⓔⓔⓔx"].each(|zone| {
       unknown = {
         sock.resolve("fe80::1%#{zone}", 9)
+        False
+      } escape {
+        Lib.HostNotFound(..) -> True
+      }
+      assert unknown
+    })
+  })
+}
+
+@test
+fn zones_exclude_white_space_and_controls() {
+  Lib.with_test_network(|_| Arrives, || {
+    sock = Lib.bind("::", 0)
+    ["\u{1f}", "\u{7f}", "\u{85}", "\u{90}", "\u{9f}", "\u{a0}", "\u{2007}", "\u{3000}"].each(|ch| {
+      unknown = {
+        _ = sock.resolve("fe80::1%a#{ch}b", 9)
         False
       } escape {
         Lib.HostNotFound(..) -> True
@@ -332,7 +348,7 @@ fn ipv6_groups_ignore_zones() {
 fn many_late_datagrams_due_together_keep_send_order() {
   with SystemClock {
     total = 10_000
-    Lib.with_test_network(|p| Late(count: total - p.index), || {
+    Lib.with_test_network(|p| Late(count: total - Int64.to_int(p.index)), || {
       sock = Lib.bind("127.0.0.1", 0)
       expected = List.range(0, total + 1).map(|n| text("#{n}"))
       got = Task.timeout(1500, || {

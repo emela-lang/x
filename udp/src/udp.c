@@ -153,12 +153,33 @@ static bool emela_x_udp_is_number(const char *zone) {
   return zone[strspn(zone, "0123456789")] == '\0';
 }
 
+/* Whether an address that this library gives can have `name` as its zone: any other name of an
+ * interface could be read as something else. The same rule is in udp.mjs. */
+static bool emela_x_udp_is_zone(const char *name) {
+  return !emela_x_udp_is_number(name) &&
+         name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")] == '\0';
+}
+
+/* inet_pton, which on macOS also reads `010.0.0.1`. */
+static bool emela_x_udp_pton(int family, const char *address, void *to) {
+  if (strchr(address, '.') != NULL) {
+    const char *colon = strrchr(address, ':');
+    const char *part = colon == NULL ? address : colon + 1;
+    while (part != NULL) {
+      if (part[0] == '0' && part[1] >= '0' && part[1] <= '9') return false;
+      const char *dot = strchr(part, '.');
+      part = dot == NULL ? NULL : dot + 1;
+    }
+  }
+  return inet_pton(family, address, to) == 1;
+}
+
 /* Reads the numeric address `host` for a socket that is IPv6 when `six`. False if it is none. */
 static bool emela_x_udp_parse(const char *host, int32_t port, bool six, struct sockaddr_storage *to,
                       socklen_t *size) {
   memset(to, 0, sizeof *to);
   struct in_addr four;
-  if (inet_pton(AF_INET, host, &four) == 1) {
+  if (emela_x_udp_pton(AF_INET, host, &four)) {
     if (six) {
       struct sockaddr_in6 *a = (struct sockaddr_in6 *)to;
       a->sin6_family = AF_INET6;
@@ -184,15 +205,13 @@ static bool emela_x_udp_parse(const char *host, int32_t port, bool six, struct s
   memcpy(address, host, length);
   address[length] = '\0';
   struct sockaddr_in6 *a = (struct sockaddr_in6 *)to;
-  if (inet_pton(AF_INET6, address, &a->sin6_addr) != 1) return false;
+  if (!emela_x_udp_pton(AF_INET6, address, &a->sin6_addr)) return false;
   if (zone != NULL) {
-    a->sin6_scope_id = if_nametoindex(zone + 1);
-    if (a->sin6_scope_id == 0) {
-      /* strtoul would also take a sign, which can only be part of a name. */
-      unsigned long index = emela_x_udp_is_number(zone + 1) ? strtoul(zone + 1, NULL, 10) : 0;
-      if (index == 0 || index > UINT32_MAX) return false;
-      a->sin6_scope_id = (uint32_t)index;
-    }
+    /* Digits are always a number, even if they are also the name of an interface. */
+    unsigned long index = emela_x_udp_is_number(zone + 1) ? strtoul(zone + 1, NULL, 10)
+                                                          : if_nametoindex(zone + 1);
+    if (index == 0 || index > UINT32_MAX) return false;
+    a->sin6_scope_id = (uint32_t)index;
   }
   a->sin6_family = AF_INET6;
   a->sin6_port = htons((uint16_t)port);
@@ -238,7 +257,7 @@ static int32_t emela_x_udp_format(const struct sockaddr_storage *from, char *out
   if (a->sin6_scope_id != 0) {
     char name[IF_NAMESIZE];
     size_t used = strlen(out);
-    if (if_indextoname(a->sin6_scope_id, name) != NULL) {
+    if (if_indextoname(a->sin6_scope_id, name) != NULL && emela_x_udp_is_zone(name)) {
       snprintf(out + used, HOST_SIZE - used, "%%%s", name);
     } else {
       snprintf(out + used, HOST_SIZE - used, "%%%u", (unsigned)a->sin6_scope_id);
@@ -400,11 +419,11 @@ static int emela_x_udp_open(udp_socket *s, const char *host, int32_t port,
     if (from[0] != '\0') {
       struct sockaddr_storage through;
       socklen_t ignored;
-      if (!emela_x_udp_parse(from, 0, true, &through, &ignored)) return INVALID;
+      if (!emela_x_udp_parse(from, 0, true, &through, &ignored)) return -INVALID;
       unsigned index = ((struct sockaddr_in6 *)&through)->sin6_scope_id;
       if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &index, sizeof index) != 0) {
         int e = errno;
-        return emela_x_udp_no_interface(&through, e) ? UNAVAILABLE : emela_x_udp_code(e);
+        return emela_x_udp_no_interface(&through, e) ? -UNAVAILABLE : -emela_x_udp_code(e);
       }
     }
   } else {
@@ -418,9 +437,9 @@ static int emela_x_udp_open(udp_socket *s, const char *host, int32_t port,
     }
     if (from[0] != '\0') {
       struct in_addr through;
-      if (inet_pton(AF_INET, from, &through) != 1) return INVALID;
+      if (inet_pton(AF_INET, from, &through) != 1) return -INVALID;
       if (setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_IF, &through, sizeof through) != 0) {
-        return emela_x_udp_code(errno);
+        return -emela_x_udp_code(errno);
       }
     }
   }
@@ -742,8 +761,7 @@ void emela_x_udp_resolve(void *registry, int32_t slot, int64_t serial, const cha
   }
   if (emela_x_udp_parse(host, 0, s->six, &at, &size)) {
     char named[HOST_SIZE];
-    const char *zone = strchr(host, '%');
-    if (zone != NULL && emela_x_udp_is_number(zone + 1)) {
+    if (strchr(host, '%') != NULL) {
       emela_x_udp_format(&at, named);
       host = named;
     }

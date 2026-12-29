@@ -32,9 +32,14 @@ fn a_missing_multicast_interface_is_unavailable() {
   on_system(|| {
     options = Lib.options().with_multicast_from("::%4000000000")
     unavailable = Lib.with_socket("::", 0, options, |_| False) escape {
-      AddressUnavailable(..) -> True
+      AddressUnavailable(host:, port:) -> host == "::%4000000000" && port == 0
     }
     assert unavailable
+    bad = Lib.options().with_multicast_from("::%nosuchname")
+    invalid = Lib.with_socket("::", 0, bad, |_| False) escape {
+      Lib.InvalidAddress(host:, port:) -> host == "::%nosuchname" && port == 0
+    }
+    assert invalid
   })
 }
 
