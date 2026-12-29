@@ -5,6 +5,7 @@ import Std.Cause.{Cause}
 import Std.Clock.{Clock, SystemClock}
 import Std.Deferred.{Deferred}
 import Std.Exit.{Failure, Success}
+import Std.State.{State}
 import Std.Task.{Task}
 import Lib
 import Lib.{
@@ -326,16 +327,26 @@ fn a_timeout_of_a_read_loses_nothing() {
         if n % 3 == 0 { clock.sleep(1) }
         conn.write(text("\n"))
       }),
-      |conn| loop next(lines: []) {
-        if List.length(lines) == total {
-          lines.reverse()
-        } else {
-          Task.timeout(1, || conn.read_line(10)) match {
-            Some(Some(line)) -> next([line, ..lines])
-            Some(None)       -> lines.reverse()
-            None             -> next(lines)
-          }
-        }
+      |conn| {
+        (_, lines) = State.run(
+          [],
+          || loop next() {
+            lines <- State[List[String]]
+            # The time may run out just as a line is read, and the timeout gives None: so it is noted
+            # inside.
+            more = Task.timeout(1, || {
+              conn.read_line(10) match {
+                Some(line) -> {
+                  lines.update(|before| before.append([line]))
+                  True
+                }
+                None -> False
+              }
+            })
+            if more.or(True) && lines.get().length() < total { next() }
+          },
+        )
+        lines
       },
     )
     assert got == List.range(0, total).map(|n| "#{n}")

@@ -240,7 +240,7 @@ export function startListen(registry, host, port, backlog, keepAlive) {
   l.server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true, ...keep(keepAlive) });
   l.server.on("connection", (socket) => {
     // Node accepts whatever arrives, so the limit of the line is kept here.
-    if (l.ready.length >= backlog) l.ready = l.ready.filter((s) => endsOf(s) !== undefined);
+    if (l.ready.length >= backlog) l.ready = l.ready.filter((s) => clientOf(s) !== undefined);
     if (l.closed || l.ready.length >= backlog) {
       socket.destroy();
       return;
@@ -299,19 +299,16 @@ export const portOf = (registry, slot, far) => endOf(registry.slots[slot], far).
 
 // ---- Accepting ----
 
-/** The addresses of both ends of a socket in the line, or undefined when its client is gone. No
- * event tells that a client gave up while the socket is paused. */
-function endsOf(socket) {
+/** The address of the client of a socket in the line, or undefined when the client is gone. No event
+ * tells that a client gave up while the socket is paused. */
+function clientOf(socket) {
   const handle = socket._handle;
   if (typeof handle?.getpeername === "function") {
-    // Node remembers the address of the peer once it told it, so this asks the handle.
-    const [here, there] = [{}, {}];
-    if (handle.getsockname(here) === 0 && handle.getpeername(there) === 0) return { here, there };
+    // Node remembers the address once it told it, so this asks the handle.
+    const there = {};
+    if (handle.getpeername(there) === 0) return there;
   } else if (!socket.destroyed && socket.remoteAddress !== undefined) {
-    return {
-      here: { address: socket.localAddress, port: socket.localPort },
-      there: { address: socket.remoteAddress, port: socket.remotePort },
-    };
+    return { address: socket.remoteAddress, port: socket.remotePort };
   }
   socket.destroy();
   return undefined;
@@ -322,12 +319,16 @@ export function takeConnection(registry, slot, serial) {
   if (l === undefined) return -2;
   while (l.ready.length > 0) {
     const socket = l.ready.shift();
-    const ends = endsOf(socket);
-    if (ends === undefined) continue;
+    const there = clientOf(socket);
+    const here = { address: socket.localAddress, port: socket.localPort };
+    if (there === undefined || here.address === undefined) {
+      socket.destroy();
+      continue;
+    }
     const c = connection(registry, socket);
     socket.removeAllListeners("error");
-    c.here = end(ends.here);
-    c.there = end(ends.there);
+    c.here = end(here);
+    c.there = end(there);
     watch(c);
     return place(registry, c);
   }

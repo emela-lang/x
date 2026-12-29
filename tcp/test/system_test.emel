@@ -138,7 +138,7 @@ fn clients_that_are_gone_before_accept_are_no_error() {
       last.write(text("here"))
       word = loop next(left: 10) {
         first = accepted(listener).closing(|conn| {
-          conn.read(10) escape {
+          conn.read_exact(4) escape {
             ConnectionClosed(..) -> None
           }
         })
