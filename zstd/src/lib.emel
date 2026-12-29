@@ -241,6 +241,22 @@ fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: History) -> History
   }
 }
 
+@test
+fn little_frames_come_in_large_pieces() {
+  one = Bytes.hex("28b52ffd200109000061")
+  data = Bytes.concat(List.range(0, 32768).map(|_| one))
+  all = frames(data, 0, 32768, 32768, History.empty())
+  pieces = loop count(at: 0, number: 0) {
+    if at == all.size() {
+      number
+    } else {
+      (piece, start) = all.piece(at)
+      count(start + piece.size(), number + 1)
+    }
+  }
+  assert pieces == 2
+}
+
 # What the header of a frame says (3.1.1.1), and the offset of the first block.
 type Header(size: Option[Int], window: Int, has_checksum: Bool, end: Int)
 

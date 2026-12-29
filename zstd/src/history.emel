@@ -3,7 +3,8 @@
 # Little blocks are put together, so that many of them take little more space than their bytes.
 # They wait until they come to 16 KiB, or until a block of that size comes after them, and are
 # then copied into one piece. On the way there, every 256 blocks are copied into one group. So a
-# byte is copied twice at most, and 16 KiB of the history come in two pieces at most.
+# byte is copied twice at most, and 16 KiB of the history come in two pieces at most. Only the end
+# of it comes in more: up to 63 groups and 255 blocks wait there.
 
 import Std.Bytes
 import Std.Bytes.{Bytes}
@@ -46,9 +47,8 @@ pub fn add(h: History, block: Bytes) -> History {
     h = settled(h)
     History(length: end, from: end, pieces: join(h.pieces, leaf(h.length, block)), ..h)
   } else {
-    blocks = join(h.blocks, leaf(h.length, block))
-    h = grouped(History(length: end, blocks:, ..h))
-    if end - h.from >= WHOLE { settled(h) } else { h }
+    h = History(length: end, blocks: join(h.blocks, leaf(h.length, block)), ..h)
+    if end - h.from >= WHOLE { settled(h) } else { grouped(h) }
   }
 }
 
@@ -153,8 +153,8 @@ fn sizes(rounds: Int, runs: List[(Int, Int)]) -> List[Int] {
   })
 }
 
-# Adds blocks of these sizes, with the bytes 0 to 255 again and again. Also gives the size of the
-# last piece after each one, all together: the bytes copied to make it, or the block.
+# Adds blocks of these sizes, with the bytes 0 to 255 again and again. Also gives how many bytes
+# were copied. A block puts together what waits once at most, itself too unless it is large.
 fn made_of(sizes: List[Int]) -> (History, Int) {
   every = Bytes.concat(List.range(0, 256).filter_map(|n| Bytes.from_list([n])))
   bytes = Bytes.concat(List.range(0, 300).map(|_| every))
@@ -162,9 +162,22 @@ fn made_of(sizes: List[Int]) -> (History, Int) {
     (h, total) = acc
     at = h.size()
     next = h.add(bytes.slice(at % 256, at % 256 + size))
-    (last, _) = next.piece(at)
-    (next, total + last.size())
+    before = if at == 0 { 0 } else { size_at(h, at - 1) }
+    copied = if size < WHOLE {
+      last = size_at(next, at)
+      if last == size { 0 } else { last }
+    } else if at > 0 && size_at(next, at - 1) != before {
+      size_at(next, at - 1)
+    } else {
+      0
+    }
+    (next, total + copied)
   })
+}
+
+fn size_at(h: History, position: Int) -> Int {
+  (data, _) = h.piece(position)
+  data.size()
 }
 
 fn number_of_leaves(h: History) -> Int {
@@ -174,18 +187,19 @@ fn number_of_leaves(h: History) -> Int {
 @test
 fn a_byte_is_copied_twice_at_most() {
   [
-    (1, [(32768, 1)]),
+    ((1, [(32768, 1)]), 2 * (63 * 256 + 16384)),
     # What is large by itself is not copied for what comes after it.
-    (1, [(1, 16384), (255, 1)]),
-    (8, [(1, 16384), (255, 1)]),
-    (8, [(1, 16383), (2, 1)]),
-    (40, [(1, 100), (1, 5000), (1, 1)]),
-    (2, [(300, 1), (1, 40000)]),
-  ].each(|case| {
+    ((1, [(1, 16384), (255, 1)]), 0),
+    ((8, [(1, 16384), (255, 1)]), 7 * 255),
+    ((8, [(1, 16383), (2, 1)]), 2 * 16384 + 6 * 16385),
+    # The block that makes 256 also makes 16 KiB.
+    ((1, [(511, 1), (1, 15873), (1, 1)]), 256 + 16384),
+    ((2, [(300, 1), (1, 40000)]), 2 * (256 + 300)),
+  ].each(|(case, expected)| {
     (rounds, runs) = case
-    (h, total) = made_of(sizes(rounds, runs))
+    (h, copied) = made_of(sizes(rounds, runs))
     assert h.size() == sizes(rounds, runs).fold(from: 0, f: |sum, size| sum + size)
-    assert (case, total <= 3 * h.size()) == (case, True)
+    assert (case, copied) == (case, expected)
   })
 }
 
