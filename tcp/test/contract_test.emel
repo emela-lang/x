@@ -171,6 +171,21 @@ fn a_line_has_a_limit() {
 }
 
 @test
+fn a_new_delimiter_starts_at_the_first_unread_byte() {
+  on_both(|| {
+    pair(|conn| conn.write(text("ab:cd\n")), |conn| {
+      long = conn.read_line(2) escape {
+        LineTooLong(..) -> None
+      }
+      assert long == None
+      assert conn.read_until(text(":"), 2) == Some(text("ab"))
+      assert conn.read_line(2) == Some("cd")
+    })
+    ()
+  })
+}
+
+@test
 fn finishing_ends_one_direction_only() {
   on_both(|| {
     (request, answer) = pair(

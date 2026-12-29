@@ -207,6 +207,47 @@ fn a_reset_lets_a_waiting_client_into_the_backlog() {
   }
 }
 
+fn write_and_close(unread: Int) {
+  Lib.with_test_network(1, || {
+    listener = Lib.listen("localhost", 7000)
+    block = Bytes.concat(List.range(0, 64).map(|_| text("0123456789abcdef")))
+    data = Bytes.append(Bytes.concat(List.range(0, 64).map(|_| block)), text("x"))
+    [65_535, 65_536, 65_537].each(|size| {
+      sender = Lib.connect("localhost", 7000)
+      reader = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      # With a byte already there, even the shortest write waits for room.
+      prefix = if unread > 0 && size == 65_535 { text("!") } else { Bytes.empty() }
+      if !Bytes.is_empty(prefix) { sender.write(prefix) }
+      bytes = data.slice(0, size)
+      expected = Bytes.append(prefix, bytes.slice(0, size - unread))
+      (sent, _) = Task.both(
+        || {
+          sender.write(bytes)
+          True
+        } escape {
+          ConnectionClosed(..) -> False
+        },
+        || {
+          assert reader.read_exact(Bytes.size(expected)) == Some(expected)
+          reader.close()
+        },
+      )
+      assert sent == (unread == 0)
+      sender.close()
+    })
+  })
+}
+
+@test
+fn a_write_succeeds_after_a_full_read_and_close() {
+  write_and_close(0)
+}
+
+@test
+fn a_write_fails_after_a_partial_read_and_close() {
+  write_and_close(1)
+}
+
 @test
 fn a_cut_keeps_a_full_window_full() {
   with SystemClock {

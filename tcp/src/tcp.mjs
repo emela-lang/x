@@ -305,7 +305,14 @@ export const portOf = (registry, slot, far) => endOf(registry.slots[slot], far).
 /** Whether the client of a socket in the line is still there. No event tells that it gave up
  * while the socket is paused. */
 function present(socket) {
-  if (!socket.destroyed && socket.remoteAddress !== undefined) return true;
+  if (!socket.destroyed) {
+    // Node caches remoteAddress. Ask the handle again in case the client reset since the last check.
+    const handle = socket._handle;
+    const connected = typeof handle?.getpeername === "function"
+      ? handle.getpeername({}) === 0
+      : socket.remoteAddress !== undefined;
+    if (connected) return true;
+  }
   socket.destroy();
   return false;
 }
@@ -476,8 +483,8 @@ function search(c, delimiter) {
   const size = c.end - c.start;
   if (delimiter.length === 1) {
     const at = c.buffer.subarray(c.start, c.end).indexOf(delimiter[0], c.scanned);
-    if (at >= 0) return at;
-    return (c.scanned = size);
+    c.scanned = at >= 0 ? at : size;
+    return c.scanned;
   }
   while (c.matched < delimiter.length && c.scanned < size) {
     const byte = c.buffer[c.start + c.scanned++];

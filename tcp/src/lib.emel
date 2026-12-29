@@ -4,7 +4,7 @@
 # import Tcp
 # import Tcp.{SystemTcp}
 #
-# with SystemTcp {
+# with SystemTcp() {
 #   Tcp.with_listener("0.0.0.0", 7000, Tcp.options(), |listener| {
 #     listener.serve(100, |conn| echo(conn), |conn, cause| report(conn, cause))
 #   })
@@ -769,6 +769,8 @@ type Side(
   other: Int64,
   arrived: Bytes,
   ended: Bool,
+  # Whether the peer had read everything when it closed.
+  drained: Bool,
   broken: Bool,
   finished: Bool,
   cut: Bool,
@@ -937,8 +939,10 @@ fn ip_words(side: String, last: Bool) -> List[Int] fails BadIp {
     []
   } else {
     parts = side.split(":")
+    count = List.length(parts)
+    if count > 8 { fail BadIp }
     parts.enumerate().flat_map(|(i, part)| {
-      if last && i + 1 == List.length(parts) && part.contains(".") {
+      if last && i + 1 == count && part.contains(".") {
         octets(part) match {
           [a, b, c, d] -> [256 * a + b, 256 * c + d]
           _            -> fail BadIp
@@ -994,6 +998,17 @@ fn ipv6(host: String) -> String fails BadIp {
       }
     }
   }
+}
+
+@test
+fn ipv6_counts_an_embedded_ipv4_as_two_words() {
+  assert numeric_address("1:2:3:4:5:6:192.0.2.1") == Some("1:2:3:4:5:6:c000:201")
+  assert numeric_address("1:2:3:4:5:6:7:192.0.2.1") == None
+  assert numeric_address("1:2:3:4:5::192.0.2.1") == Some("1:2:3:4:5:0:c000:201")
+  assert numeric_address("1:2:3:4:5:6::192.0.2.1") == None
+  assert numeric_address("::ffff:192.0.2.1") == Some("192.0.2.1")
+  assert numeric_address("192.0.2.1::") == None
+  assert numeric_address("1:2:3:4:5:6:7:8:9") == None
 }
 
 fn numeric_address(host: String) -> Option[String] {
@@ -1121,22 +1136,24 @@ fn test_read_until(
 }
 
 ## Waits while the other end has too much to read. Fails when nothing can be written any more.
-fn wait_room(changes: use Queue[()], conn: Connection) -> Side
+fn wait_room(changes: use Queue[()], conn: Connection, written: Bool) -> Side
   fails ConnectionClosed
   uses { State[Wires], Async } {
   seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
-  other = side_of(side.other)
-  if side.finished || side.broken || (other.is_none() && !side.cut) {
-    fail ConnectionClosed(peer: conn.there)
+  if side.finished || side.broken { fail ConnectionClosed(peer: conn.there) }
+  (waiting, demand) = side_of(side.other) match {
+    _ where side.cut                   -> (side.void, 0)
+    Some(other)                        -> (Bytes.size(other.arrived), other.demand)
+    # The peer can read the whole write and close before the writer runs again.
+    None where written && side.drained -> (0, 0)
+    None                               -> fail ConnectionClosed(peer: conn.there)
   }
-  waiting = if side.cut { side.void } else { other.map(|o| Bytes.size(o.arrived)) |> Option.or(0) }
-  demand = if side.cut { 0 } else { other.map(|o| o.demand).or(0) }
   if waiting < Int.max(TEST_WINDOW, demand) {
     side
   } else {
     wait_change(changes, seen)
-    wait_room(changes, conn)
+    wait_room(changes, conn, written)
   }
 }
 
@@ -1208,7 +1225,10 @@ fn leave(serial: Int64) -> () uses { State[Wires] } {
     None -> ()
     Some(side) -> {
       wires.update(|w| Wires(sides: w.sides.remove(serial), ..w))
-      if !side.cut { change_side(side.other, |other| Side(ended: True, ..other)) }
+      if !side.cut {
+        drained = Bytes.is_empty(side.arrived)
+        change_side(side.other, |other| Side(ended: True, drained:, ..other))
+      }
     }
   }
 }
@@ -1296,6 +1316,7 @@ handler TestTcp(
       other: n + 1,
       arrived: Bytes.empty(),
       ended: False,
+      drained: False,
       broken: False,
       finished: False,
       cut: False,
@@ -1376,7 +1397,7 @@ handler TestTcp(
     check_owner(conn.owner, 0, "connection")
     with line = Sending(serial: conn.serial, changes: self.changes) {
       _ = wait_turn(self.changes, conn, line.ticket())
-      side = wait_room(self.changes, conn)
+      side = wait_room(self.changes, conn, False)
       if side.cut {
         put_side(Side(void: side.void.checked_add(Bytes.size(data)).or(TEST_WINDOW), ..side))
       } else {
@@ -1384,7 +1405,7 @@ handler TestTcp(
       }
       changed(self.changes)
       # As with a system, a write that does not fit returns when the rest does.
-      if Bytes.size(data) > 0 { _ = wait_room(self.changes, conn) }
+      if Bytes.size(data) > 0 { _ = wait_room(self.changes, conn, True) }
     }
     resume(())
   }
