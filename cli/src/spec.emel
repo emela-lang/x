@@ -402,8 +402,9 @@ fn description(shape: Shape) -> String {
   }
 }
 
+# The spaces around it mean nothing, as where `Fill` reads it.
 fn is_true(fallback: Option[String]) -> Bool {
-  Value.read(Truth, fallback.or("no")) == Bool(True) escape {
+  Value.read(Truth, fallback.or("no").trim()) == Bool(True) escape {
     Unreadable(..) -> False
   }
 }
@@ -487,8 +488,18 @@ fn crowded(owner: String, args: List[Arg]) -> Option[String] {
     [a, b, ..] -> Some(
       "`#{owner}.#{a.note.name}` and `#{owner}.#{b.note.name}` are both Lists of positionals; only one can take the words that are left",
     )
-    [a] where a.note.takes_rest && positionals.last().map(|arg| arg.name) != Some(a.name) -> Some(
+    # By the name of the field: `args` and `args_` have the same name on the command line.
+    [a] where a.note.takes_rest
+      && positionals.last().map(|arg| arg.note.name) != Some(a.note.name) -> Some(
       "`#{owner}.#{a.note.name}` takes the rest of the words, so it must be the last positional",
+    )
+    # Which words an optional positional leaves to a required one is known only at the end of the
+    # line. That is too late to tell the options of this program from those of the rest.
+    [a] where a.note.takes_rest -> pairs(positionals).find(|(b, c)| !b.required && c.required).map(
+      |(
+        b,
+        c,
+      )| "`#{owner}.#{b.note.name}` is optional before `#{owner}.#{c.note.name}`, so it is open where the rest of the words `#{owner}.#{a.note.name}` starts; make it an option",
     )
     [_] -> pairs(positionals).find(|(a, b)| a.takes == Many && !b.required).map(
       |(

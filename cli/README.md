@@ -110,10 +110,13 @@ Options:
 - `help` を `""` にしたフィールドと `parts` にないフィールドは，`Shape` の `description` を説明にする．`Option` の中や `List` の要素の注記も見る
 - 位置引数の `List` は 1 つまで．ほかの位置引数の分を残して取るので，`<SRC>... <DST>` の形も書ける．`List` の後に省ける位置引数を置くと，どちらに渡すかが決まらないため panic する
 - `<COMMAND> [ARGS]...` の `ARGS` に `trailing()` を付けると，`run box -- -v` の `box` に続く `["--", "-v"]` をそのまま渡す．位置引数が `ARGS` だけなら，最初の位置引数から先を渡す．その前の `--` は区切りとして消費する
+- `trailing()` があるとき，省ける位置引数を必須の位置引数より前に置くと panic する．`[PREFIX] <COMMAND> [ARGS]...` では，`run box` の `box` がどちらなのかが行の終わりまで決まらず，そこから後の語を渡し始められない．`PREFIX` はオプションにする
 - `version(command, text)` は，コマンドに `--version` と `-V` を足す
 - WASM では，`env` の変数は wasmtime に渡したものだけが見える（`wasmtime run -S p3=y --env PACK_LEVEL main.wasm`）．`emela run --target wasm` は渡さない
 
 `parts` が型に合わないとき（ない名前，重なった名前，値として読めない `default` など）は，`command` が panic する．`const` に置いたコマンドは最初に使うときに作られるので，どんな引数で起動しても，それを使うどのテストでも見つかる．
+
+`Duration` のように `Decode` が読む値の `default` は，その値だけを入れて，プログラムの型の `Decode` で確かめる．record の `Decode` を手で書き，先に読むフィールドがないところで失敗するようにした場合は，後のフィールドの `default` までは確かめられない．その誤りは，既定値を使うときに，ほかの誤りと同じように出る．
 
 ```
 defect: while evaluating const PACK: x/cli: `Pack` has no field `levle`; its fields are files, output, level, verbose
@@ -207,7 +210,7 @@ Global options:
   -v, --verbose  Print every step [repeatable]
 ```
 
-- 外側のオプション（ここでは `--verbose`）は，サブコマンドの前にも後にも書ける．内側に同じ名前があれば，内側のものになる
+- 外側のオプション（ここでは `--verbose`）は，サブコマンドの前にも後にも書ける．内側に同じ名前があれば，サブコマンドの後では内側のものになる．外側のものは前に書く
 - バリアントには名前付きのフィールドか，record か enum を 1 つ持たせる．enum を持たせると，もう一段内側のサブコマンドになる
 - フィールドの型を `Option[Action]` にすると，サブコマンドを省ける．`Command[Action]` のように，enum だけを読むこともできる
 - フィールドのない `enum Order { Start, Stop }` も，`subcommand("Start", "Start it", [])` を 1 つ書けば，`start` と `stop` の両方がサブコマンドになる．フィールドを持つ別の enum がサブコマンドになっている場合，`Order` は選択肢のままになる
@@ -272,6 +275,7 @@ Try 'pack --help' for more information.
 ```
 
 - 知らないオプションや値の抜けたオプションがあれば，それだけを全部知らせる．続く語が何の値なのか決まらず，その先の誤りは当てにならないため
+- 手で書いた `Decode` が，値どうしの関係を調べて失敗したときの誤りは，`argument` を `""` にして最後に出す．ほかの誤りのせいで値がそろわず失敗したときは，元の誤りだけを出す
 - 名前や選択肢の打ち間違いには，近いものを 1 つ勧める
 - 環境変数の値はメッセージに入れない．`Shape` に `writeOnly` の注記がある型（x/redacted の `Redacted` など）なら，その引数として読んだ値も入れず，ヘルプでは既定値を隠す．値を待っているときに次の語がオプションの形なら，その場で読み取りを止める
 
@@ -323,12 +327,12 @@ emela test --target wasm
 emela test --target native
 ```
 
-- 上に書いた規則と，ヘルプ，誤り，panic の全文を比べる．147 件を JS，WASM，native で通している
+- 上に書いた規則と，ヘルプ，誤り，panic の全文を比べる．153 件を JS，WASM，native で通している
 - Python 3.13 の `argparse` と共通するオプションと位置引数の組を，乱数で 10 万件作った．native で，読み取った値と誤りになるかどうかが全件一致した．`argparse` では名前の省略を切り，1 回だけのオプションを重ねた場合は誤りとした．サブコマンド，`trailing`，ヘルプはこの比較に含めていない
 
 ## 必要な emela
 
-emela 0.29.2 以降．
+emela 0.29.2 以降．0.30 からは，例の `with Process {` を `with Process() {` と書く（0.29.3 でも書ける）．
 
 ## 依存して使う
 

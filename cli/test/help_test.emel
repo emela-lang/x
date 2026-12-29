@@ -334,6 +334,21 @@ fn an_inner_option_hides_the_one_around_it() {
     )
 }
 
+type Letter(name: String, token: String, action: Send) derive Shaped, Decode
+
+enum Send { Post(name: String, to: String) } derive Shaped, Decode
+
+@test
+fn a_required_option_that_an_inner_one_hides_stands_before_the_subcommand() {
+  letter: Command[Letter] = Lib.command("letter", "", [])
+  assert letter.help(["post"]).split("\n").head()
+    == Some("Usage: letter --name <NAME> post --token <TOKEN> --name <NAME> --to <TO>")
+  assert letter.help([]).split("\n").head()
+    == Some("Usage: letter --name <NAME> --token <TOKEN> <COMMAND>")
+  read = letter.parse(["--name", "a", "post", "--token", "t", "--name", "b", "--to", "c"])
+  assert read.name == "a"
+}
+
 @test
 fn a_list_of_commands_has_the_first_line_of_each() {
   assert OUTER.help([]).split("\n").drop(5).take(3)

@@ -87,7 +87,8 @@ pub error TextRequested(text: String) derive Show
 ##
 ## Panics if a part does not fit `A`: a name that is no field or variant, a short name given twice,
 ## a default that is not a value of the field. Make a command as a `const`, and every run and every
-## test that uses it finds such a mistake.
+## test that uses it finds such a mistake. A default that only the `Decode` of `A` can judge, such as
+## that of a Duration, is not judged if the `Decode` stops at an earlier field that has no value.
 pub fn command[A: Decode + Shaped](name: String, about: String, parts: List[Part]) -> Command[A] {
   proxy: Option[A] = None
   read: fn(Dynamic) -> A fails DecodeErrors = Decode.from_dynamic_all
@@ -198,7 +199,8 @@ pub fn counted(part: Part) -> Part {
 }
 
 ## Forwards every word after the preceding positionals, including options and `--`.
-## If the List is the only positional, forwarding starts with its first word.
+## If the List is the only positional, forwarding starts with its first word. An optional positional
+## cannot stand before a required one then.
 pub fn trailing(part: Part) -> Part {
   Part(note: Note(takes_rest: True, ..part.note))
 }

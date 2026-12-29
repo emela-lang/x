@@ -130,7 +130,12 @@ fn numeral(word: String) -> Option[Number.Number] {
     [46, ..after] -> digits(after, [])
     _             -> ([], after_whole)
   }
-  if whole == [] && fraction == [] || characters.length() > NUMERAL {
+  # Only an exponent can follow. Without this `1..2` would lose its empty fraction and be 1.2.
+  is_read = rest match {
+    []      -> True
+    [c, ..] -> c == 101 || c == 69
+  }
+  if !is_read || whole == [] && fraction == [] || characters.length() > NUMERAL {
     None
   } else {
     point = if fraction == [] { "" } else { ".#{text(fraction)}" }

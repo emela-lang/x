@@ -1,12 +1,13 @@
 # How words become a value.
 import Std.Array
 import Std.Array.{Array}
+import Std.Duration.{Duration}
 import Std.Dynamic.{Decode}
 import Std.Set
 import Std.Set.{Set}
 import Std.Shape.{Shaped}
 import Lib
-import Lib.{Command, option, positional, subcommand}
+import Lib.{Command, InvalidArguments, TextRequested, option, positional, subcommand}
 import Programs.{
   answer,
   packing,
@@ -298,6 +299,31 @@ fn a_trailing_list_takes_options_too() {
   assert RUN.parse(["box"]) == Run(image: "box", verbose: False, command: [])
 }
 
+type Shell(command: String, place: Option[String], args: List[String]) derive Eq, Shaped, Decode
+
+@test
+fn an_optional_positional_can_stand_before_a_trailing_list() {
+  shell: Command[Shell] = Lib.command(
+    "shell",
+    "",
+    [positional("command", ""), positional("place", ""), positional("args", "").trailing()],
+  )
+  assert shell.parse(["ls"]) == Shell(command: "ls", place: None, args: [])
+  assert shell.parse(["ls", "here", "--help", "--"])
+    == Shell(command: "ls", place: Some("here"), args: ["--help", "--"])
+  # The option is still one of `shell`, as the place is not given yet.
+  assert answer_of(shell, ["ls", "--help"]).starts_with("Usage: shell <COMMAND> [PLACE] [ARGS]...")
+}
+
+fn answer_of[A](command: Command[A], words: List[String]) -> String {
+  Lib.parse(command, words) match {
+    _ -> "read"
+  } escape {
+    InvalidArguments(problems:) -> "#{InvalidArguments(problems:)}"
+    TextRequested(text:)        -> text
+  }
+}
+
 # ---- Subcommands ----
 
 @test
@@ -398,6 +424,29 @@ fn a_tag_replaces_the_name_of_a_variant() {
   assert answer(DEPLOY, ["dry-run", "--place", "production"])
     == "--place: expected prod or staging, got \"production\""
 }
+
+type Colored(color: Bool) derive Eq, Shaped, Decode
+
+@test
+fn a_default_of_true_among_spaces_can_be_switched_off() {
+  ["true", " true ", "\u{3000}yes", "on\n", " 1"].each(|text| {
+    command: Command[Colored] = Lib.command("colored", "", [option("color", "").default(text)])
+    assert command.parse([]) == Colored(color: True)
+    assert command.parse(["--no-color"]) == Colored(color: False)
+  })
+}
+
+@test
+fn many_flags_and_many_mistakes_are_read_in_one_go() {
+  flags = String.concat(List.range(0, 20000).map(|_| "v"))
+  assert TOOL.parse(["-#{flags}", "clean"]).verbose == 20000
+  waits: Command[Waits] = Lib.command("waits", "", [option("wait", "").separator(",")])
+  answer = answer_of(waits, ["--wait=#{List.range(0, 5000).map(|n| "x#{n}").join(",")}"])
+  assert answer.split("; ").length() == 5000
+  assert answer.ends_with("--wait: expected a duration such as 1h30m, got \"x4999\"")
+}
+
+type Waits(wait: List[Duration]) derive Shaped, Decode
 
 @test
 fn a_choice_is_a_variant_in_kebab_case() {

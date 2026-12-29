@@ -301,9 +301,50 @@ fn a_word_is_for_one_positional() {
     == "`Pack.output` is optional after the List `Pack.files`; put it before the List or make it an option"
   assert pack([positional("files", "").trailing(), positional("output", "")])
     == "`Pack.files` takes the rest of the words, so it must be the last positional"
+  assert mistake(|| {
+    command: Command[Alike] = Lib.command(
+      "alike",
+      "",
+      [positional("args", "").trailing(), positional("args_", "")],
+    )
+    command
+  })
+    == "`Alike.args` takes the rest of the words, so it must be the last positional"
 }
 
 type Copies(from: List[String], to: List[String]) derive Shaped, Decode
+
+# Two fields with one name on the command line.
+type Alike(args: List[String], args_: String) derive Shaped, Decode
+
+type Wrapped(prefix: Option[String], cmd: String, args: List[String]) derive Shaped, Decode
+
+fn wrapped(parts: List[Part]) -> String {
+  mistake(|| {
+    command: Command[Wrapped] = Lib.command("wrapped", "", parts)
+    command
+  })
+}
+
+@test
+fn the_rest_of_the_words_starts_at_one_place() {
+  assert wrapped(
+    [positional("prefix", ""), positional("cmd", ""), positional("args", "").trailing()],
+  )
+    == "`Wrapped.prefix` is optional before `Wrapped.cmd`, so it is open where the rest of the words `Wrapped.args` starts; make it an option"
+  assert wrapped(
+    [
+      positional("cmd", "").default("sh"),
+      positional("args", "").required().trailing(),
+      option("prefix", ""),
+    ],
+  )
+    == "`Wrapped.cmd` is optional before `Wrapped.args`, so it is open where the rest of the words `Wrapped.args` starts; make it an option"
+  assert wrapped(
+    [positional("cmd", ""), positional("prefix", ""), positional("args", "").trailing()],
+  )
+    == "none"
+}
 
 # ---- Properties that do not fit ----
 
