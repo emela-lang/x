@@ -334,6 +334,42 @@ fn an_inner_option_hides_the_one_around_it() {
     )
 }
 
+type Page(no_color: Bool, size: Bool, action: Draw) derive Shaped, Decode
+
+enum Draw { Paint(color: Bool, no_size: Bool) } derive Shaped, Decode
+
+const PAGE: Command[Page] = Lib.command(
+  "page",
+  "",
+  [
+    option("size", "Outer").default("true"),
+    option("no_color", "Outer"),
+    subcommand("Paint", "", [option("color", "Inner").default("true"), option("no_size", "Inner")]),
+  ],
+)
+
+@test
+fn an_inner_no_option_hides_that_of_the_one_around_it() {
+  assert PAGE.help(["paint"])
+    == text(
+      [
+        "Usage: page paint [OPTIONS]",
+        "",
+        "Options:",
+        "      --[no-]color  Inner [default: true]",
+        "      --no-size     Inner",
+        "  -h, --help        Print help",
+        "",
+        "Global options:",
+        "      --size  Outer [default: true]",
+      ],
+    )
+  read = PAGE.parse(["paint", "--no-color", "--no-size"])
+  assert (read.no_color, read.size) == (False, True)
+  Paint(color:, no_size:) = read.action
+  assert (color, no_size) == (False, True)
+}
+
 type Letter(name: String, token: String, action: Send) derive Shaped, Decode
 
 enum Send { Post(name: String, to: String) } derive Shaped, Decode

@@ -195,7 +195,8 @@ pub fn faults(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
 
 # The faults of a Decode written by the program, which can fail for the arguments of a command
 # together. It can also fail because `fill` left a value out, of the command or of a subcommand in
-# it. Then the fault of that value says more.
+# it, and nothing here tells which it was. So it is left out when there is such a value, whose
+# fault is reported.
 fn together(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
   errors.filter(|e| {
     is_of_one = levels.any(|level| level.values.any(|f| below(f.arg.path, e.path) != None))
@@ -206,11 +207,12 @@ fn together(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
 
 # The faults of the words of `f` among `errors`.
 fn of_errors(f: Filled, errors: List[DecodeError]) -> List[Fault] {
-  if errors.is_empty() {
-    []
-  } else {
-    texts = Array.from_list(f.texts)
-    errors.filter_map(|e| of_error(f, texts, e))
+  errors.filter(|e| below(f.arg.path, e.path) != None) match {
+    [] -> []
+    own -> {
+      texts = Array.from_list(f.texts)
+      own.filter_map(|e| of_error(f, texts, e))
+    }
   }
 }
 

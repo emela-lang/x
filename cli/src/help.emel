@@ -52,6 +52,14 @@ pub fn usage(route: Route) -> String {
   node = route.node
   (required, others) = route.nodes().flat_map(options_of).partition(|arg| arg.required)
   (names, early) = names_with_options(route.nodes())
+  later = if early.is_empty() {
+    required
+  } else {
+    required.filter(|arg| {
+      key = Spec.key(arg)
+      !early.any(|k| k == key)
+    })
+  }
   positionals = node.args.filter(|arg| arg.positional)
   command = (node.commands.is_empty(), node.may_omit) match {
     (True, _)      -> []
@@ -61,7 +69,7 @@ pub fn usage(route: Route) -> String {
   words = [
     [names.join(" ")],
     if others.is_empty() { [] } else { ["[OPTIONS]"] },
-    required.filter(|arg| !early.any(|key| key == Spec.key(arg))).map(required_option),
+    later.map(required_option),
     positionals.map(Spec.shown),
     command,
   ].flatten()
@@ -109,14 +117,20 @@ fn option_row(arg: Arg, letter: Option[String]) -> (String, String) {
 }
 
 # The rows of the options of the commands around. One of `inner` with the same name hides an
-# option, and one with the same letter hides its letter.
+# option, or only its `--no-name`, and one with the same letter hides its letter.
 fn outer_rows(outer: List[Arg], inner: List[Arg]) -> List[(String, String)] {
   outer match {
     [] -> []
     [arg, ..rest] -> {
       rows = outer_rows(rest, [arg, ..inner])
       letter = if inner.any(|i| i.note.letter == arg.note.letter) { None } else { arg.note.letter }
-      if inner.any(|i| i.name == arg.name) { rows } else { [option_row(arg, letter), ..rows] }
+      taken = inner.flat_map(Spec.names_of)
+      if taken.any(|name| name == arg.name) {
+        rows
+      } else {
+        negatable = arg.negatable && !taken.any(|name| name == "no-#{arg.name}")
+        [option_row(Arg(negatable:, ..arg), letter), ..rows]
+      }
     }
   }
 }
