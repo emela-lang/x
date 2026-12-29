@@ -22,13 +22,13 @@ fn reject_foreign(listener: Listener) {
 
 @test
 fn serve_rejects_an_expired_listener() {
-  stale = with SystemTcp { Lib.listen("127.0.0.1", 0) }
-  with SystemClock, SystemTcp { reject_foreign(stale) }
+  stale = with SystemTcp() { Lib.listen("127.0.0.1", 0) }
+  with SystemClock, SystemTcp() { reject_foreign(stale) }
 }
 
 @test
 fn serve_rejects_a_system_listener_on_a_test_network() {
-  with SystemClock, SystemTcp {
+  with SystemClock, SystemTcp() {
     listener = Lib.listen("127.0.0.1", 0)
     Lib.with_test_network(1, || reject_foreign(listener))
   }
@@ -37,7 +37,7 @@ fn serve_rejects_a_system_listener_on_a_test_network() {
 @test
 fn serve_rejects_a_test_listener_on_the_system() {
   listener = Lib.with_test_network(1, || Lib.listen("127.0.0.1", 0))
-  with SystemClock, SystemTcp { reject_foreign(listener) }
+  with SystemClock, SystemTcp() { reject_foreign(listener) }
 }
 
 fn stopped() {
@@ -49,7 +49,7 @@ fn stopped() {
 @test
 fn serve_returns_normally_on_its_own_stopped_listener() {
   with SystemClock {
-    with SystemTcp { stopped() }
+    with SystemTcp() { stopped() }
     Lib.with_test_network(1, stopped)
   }
 }
@@ -87,7 +87,7 @@ fn overflow(eof: Bool) {
 
 @test
 fn overflow_before_eof_on_the_system() {
-  with SystemClock, SystemTcp { overflow(False) }
+  with SystemClock, SystemTcp() { overflow(False) }
 }
 
 @test
@@ -97,7 +97,7 @@ fn overflow_before_eof_on_a_test_network() {
 
 @test
 fn overflow_at_eof_on_the_system() {
-  with SystemClock, SystemTcp { overflow(True) }
+  with SystemClock, SystemTcp() { overflow(True) }
 }
 
 @test
@@ -128,7 +128,7 @@ fn split_delimiter() {
 @test
 fn a_possible_prefix_waits_and_an_incomplete_prefix_at_eof_is_preserved() {
   with SystemClock {
-    with SystemTcp { split_delimiter() }
+    with SystemTcp() { split_delimiter() }
     Lib.with_test_network(1, split_delimiter)
   }
 }
@@ -156,7 +156,7 @@ fn overlap() {
 @test
 fn overlapping_delimiter_prefixes_can_start_before_or_at_the_limit() {
   with SystemClock {
-    with SystemTcp { overlap() }
+    with SystemTcp() { overlap() }
     Lib.with_test_network(1, overlap)
   }
 }

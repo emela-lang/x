@@ -14,7 +14,7 @@ error NobodyCame derive Show
 fn pair[A, E, R](body: fn(Connection, Connection) -> A fails E uses { Clock, TcpStream, R }) -> A
   fails NobodyCame | Lib.HostNotFound | Lib.ConnectionRefused | Lib.Unreachable | Lib.PermissionDenied | Lib.InvalidAddress | Lib.AddressInUse | Lib.AddressUnavailable | TcpFailure | E
   uses { Async, ProcessHost, R } {
-  with SystemClock, SystemTcp {
+  with SystemClock, SystemTcp() {
     Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
       at = listener.address()
       Lib.with_connection(at.host, at.port, Lib.options(), |client| {
@@ -50,7 +50,7 @@ fn spend(n: Int) -> () uses { Step } {
 fn after[A, E, R](n: Int, body: fn() -> A fails E uses { R }) -> A
   fails E
   uses { Step, Async, R } {
-  with tasks = Task.Group {
+  with tasks = Task.Group() {
     tasks.start(|| {
       spend(n)
       body()
@@ -100,7 +100,7 @@ fn writes_do_not_mix_while_other_fibers_run() {
           List.range(0, rounds).each(
             |n| after(970 + n, || {
               # The other writer is the next to run, wherever the switch comes.
-              with tasks = Task.Group {
+              with tasks = Task.Group() {
                 other = tasks.start(|| client.write(small))
                 client.write(large)
                 other.join()
@@ -142,7 +142,7 @@ fn writes_do_not_mix_while_other_fibers_run() {
 fn interrupted_after[E, R](n: Int, body: fn() -> () fails E uses { R }) -> ()
   fails E
   uses { Step, Async, R } {
-  with begun = Deferred, tasks = Task.Group {
+  with begun = Deferred(), tasks = Task.Group() {
     tasks.start(|| {
       spend(n)
       begun.complete(())
@@ -212,7 +212,7 @@ fn noticed[A, E, R](
 ) -> Option[A]
   fails E
   uses { Clock, Step, Async, R } {
-  with begun = Deferred, tasks = Task.Group {
+  with begun = Deferred(), tasks = Task.Group() {
     waiting = tasks.start(|| {
       Task.timeout(300, || {
         spend(n)

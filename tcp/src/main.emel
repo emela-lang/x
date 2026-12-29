@@ -7,7 +7,7 @@ import Lib
 import Lib.{SystemTcp}
 
 fn main() {
-  with Process, SystemTcp {
+  with Process(), SystemTcp() {
     console <- Console
     Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
       at = listener.address()

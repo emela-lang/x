@@ -42,7 +42,7 @@ fn on_both[E](
   fails E
   uses { Async, ProcessHost } {
   with SystemClock {
-    with SystemTcp { body() }
+    with SystemTcp() { body() }
     Lib.with_test_network(5, body)
     Lib.with_test_network(100_000, body)
   }
@@ -55,7 +55,7 @@ fn on_both_large[E](
   fails E
   uses { Async, ProcessHost } {
   with SystemClock {
-    with SystemTcp { body() }
+    with SystemTcp() { body() }
     Lib.with_test_network(10_000, body)
   }
 }
@@ -375,14 +375,14 @@ fn a_write_waits_for_a_peer_that_does_not_read() {
     clock <- Clock
     # More than the buffers of both ends hold.
     large = repeat("0123456789abcdef", 1_000_000)
-    with given_up = Deferred {
+    with given_up = Deferred() {
       pair(
         |conn| {
           assert Task.timeout(50, || conn.write(large)) == None
           # The interrupted write goes on in the background, whole. The next one has not begun, and
           # leaves the line.
           assert Task.timeout(50, || conn.write(text("never"))) == None
-          with group = Task.Group {
+          with group = Task.Group() {
             last = group.start(|| conn.write(text("end")))
             clock.sleep(5)
             ending = group.start(|| conn.finish())
@@ -468,8 +468,8 @@ fn two_reads_at_once_are_a_defect() {
 
 @test
 fn a_connection_of_another_handler_is_a_defect() {
-  with SystemTcp {
-    stale = with SystemTcp { Lib.listen("127.0.0.1", 0) }
+  with SystemTcp() {
+    stale = with SystemTcp() { Lib.listen("127.0.0.1", 0) }
     Exit.attempt(|| stale.accept()) match {
       Success(_) -> panic("accepted from a stale listener")
       Failure(cause) -> {
@@ -525,7 +525,7 @@ fn host_validation_precedes_name_lookup() {
 
 @test
 fn a_name_that_is_too_long_is_not_found() {
-  with SystemTcp {
+  with SystemTcp() {
     long = List.range(0, 300).map(|_| "a").join("")
     missing = Lib.with_connection(long, 9, Lib.options(), |_| "") escape {
       Lib.HostNotFound(host:) -> host
@@ -536,7 +536,7 @@ fn a_name_that_is_too_long_is_not_found() {
 
 @test
 fn the_number_of_a_missing_interface_is_an_unavailable_address() {
-  with SystemTcp {
+  with SystemTcp() {
     missing = "fe80::1%4000000000"
     here = Lib.with_listener(missing, 0, Lib.options(), |_| "") escape {
       Lib.AddressUnavailable(host:, ..) -> host
@@ -577,7 +577,7 @@ fn localhost_tries_both_families_in_order() {
 fn delimiters_cross_writes_and_overflow_takes_nothing() {
   on_both(|| {
     delimiter = text("END")
-    with seen = Deferred {
+    with seen = Deferred() {
       pair(
         |sender| {
           sender.write(text("abcEN"))
@@ -667,7 +667,7 @@ fn a_cancelled_accept_and_a_closed_handle_leave_the_next_connection_alone() {
 
 @test
 fn a_system_handle_cannot_act_on_a_test_network_or_the_other_way_round() {
-  with SystemTcp {
+  with SystemTcp() {
     real = Lib.listen("127.0.0.1", 0)
     client = Lib.connect(real.address().host, real.address().port)
     (fake, test_client) = Lib.with_test_network(1, || {

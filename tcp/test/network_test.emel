@@ -118,7 +118,7 @@ fn a_test_listener_avoids_fixed_ports_and_matches_the_right_ip_family() {
 
 @test
 fn serve_closes_before_reporting_a_failure() {
-  with SystemClock, reporting = Deferred, done = Deferred {
+  with SystemClock, reporting = Deferred(), done = Deferred() {
     Lib.with_test_network(1, || {
       listener = Lib.listen("localhost", 7000)
       client = Lib.connect("localhost", 7000)
@@ -271,7 +271,7 @@ fn taken_once[A, E, R](
   fails E | QueueClosed
   uses { Clock, Async, R } {
   with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
-    with tasks = Task.Group {
+    with tasks = Task.Group() {
       tasks.start(|| {
         _ = begun.try_offer(())
         # An interrupted task does not get past `offer`.

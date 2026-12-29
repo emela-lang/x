@@ -2,7 +2,7 @@
 
 `hello\n` の 6 バイトを送り，`echo: hello\n` の 12 バイトを受け取る．この例は同じプログラムの中で TCP の待ち受けと接続を行う．ポートに 0 を指定するので，空いている番号を OS が選ぶ．
 
-このディレクトリで次のどちらかを実行すると，`echo: hello` と表示して終了する．Emela 0.29.2 と，JS には Node.js，native には C コンパイラが要る．
+このディレクトリで次のどちらかを実行すると，`echo: hello` と表示して終了する．Emela 0.29.3 以降と，JS には Node.js，native には C コンパイラが要る．
 
 ```sh
 emela run --target js
@@ -21,7 +21,7 @@ import Tcp
 import Tcp.{SystemTcp}
 
 fn main() {
-  with Process, SystemTcp {
+  with Process(), SystemTcp() {
     console <- Console
     Tcp.with_listener("127.0.0.1", 0, Tcp.options(), |listener| {
       at = listener.address()
@@ -54,7 +54,7 @@ fn main() {
 
 ## 待ち受けと接続
 
-`with SystemTcp` は 3 つの effect を提供する．接続を開く側は `TcpConnect`，待ち受ける側は `TcpListen` を使う．どちらで開いた接続にも `TcpStream` を使う．たとえば 4 バイトの要求を読んで返事を書く関数には `uses { TcpStream }` だけでよい．
+`with SystemTcp()` は 3 つの effect を提供する．接続を開く側は `TcpConnect`，待ち受ける側は `TcpListen` を使う．どちらで開いた接続にも `TcpStream` を使う．たとえば 4 バイトの要求を読んで返事を書く関数には `uses { TcpStream }` だけでよい．
 
 | 関数 | 動作 |
 |---|---|
@@ -75,7 +75,7 @@ fn main() {
 
 `stop()` の後，処理中の接続がすべて終わると `serve` が返る．終了に期限を設けるときは `Task.timeout` などで `serve` を中断すると，処理中の接続も閉じる．
 
-`Listener` と `Connection` は不透明な型で，比較したり，接続の一覧を `List` や `Map` に保存したりできる．`with_listener`，`with_connection`，`closing` は失敗や中断でも後始末をする．手で `accept` したときはすぐに `closing` で囲む．`with SystemTcp` を抜けると，残っている接続と待ち受けをすべて閉じる．別の `SystemTcp` から操作するのはプログラムの誤りである．
+`Listener` と `Connection` は不透明な型で，比較したり，接続の一覧を `List` や `Map` に保存したりできる．`with_listener`，`with_connection`，`closing` は失敗や中断でも後始末をする．手で `accept` したときはすぐに `closing` で囲む．`with SystemTcp()` を抜けると，残っている接続と待ち受けをすべて閉じる．別の `SystemTcp` から操作するのはプログラムの誤りである．
 
 ### アドレスと設定
 
@@ -122,7 +122,7 @@ TCP はバイトの列を運ぶ．1 回の `write` が数回の `read` に分か
 
 ## ネットワークを使わないテスト
 
-`with SystemTcp { … }` の代わりに `Tcp.with_test_network(2, || { … })` で囲むと，同じプログラムの中で待ち受けと接続を試せる．この場合 `read(10)` は一度に最大 2 バイトを返す．`read_exact(5)` は 5 バイトを待つ．テスト用の受信待ちは通常 65,536 バイトで書き手を止める．もっと長いデータを読み手が待っているときは，必要な量まで通す．
+`with SystemTcp() { … }` の代わりに `Tcp.with_test_network(2, || { … })` で囲むと，同じプログラムの中で待ち受けと接続を試せる．この場合 `read(10)` は一度に最大 2 バイトを返す．`read_exact(5)` は 5 バイトを待つ．テスト用の受信待ちは通常 65,536 バイトで書き手を止める．もっと長いデータを読み手が待っているときは，必要な量まで通す．
 
 `localhost` を除くホスト名は `127.0.0.1` として扱い，末尾が `.invalid` の名前は `HostNotFound` にする．`conn.reset()` はリセット，`conn.cut()` は双方に知らせず通信が止まる場合を再現する．`TestClock` と組み合わせれば，実時間を待たずに期限切れを試せる．
 

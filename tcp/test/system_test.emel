@@ -30,7 +30,7 @@ fn on_system[E](
 ) -> ()
   fails E
   uses { Async, ProcessHost } {
-  with SystemClock, SystemTcp { body() }
+  with SystemClock, SystemTcp() { body() }
 }
 
 @test

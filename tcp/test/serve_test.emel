@@ -38,7 +38,7 @@ fn on_both[E](
   uses { Async, ProcessHost } {
   none = Seen(open: 0, most: 0, served: 0, failures: [])
   with SystemClock {
-    with SystemTcp { State.run(none, body) }
+    with SystemTcp() { State.run(none, body) }
     State.run(none, || Lib.with_test_network(5, body))
   }
   ()
@@ -187,7 +187,7 @@ fn a_deadline_closes_what_is_still_open() {
     Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
       at = listener.address()
       Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
-        with tasks = Task.Group {
+        with tasks = Task.Group() {
           server = tasks.start(|| listener.serve(10, count, report))
           conn.write(text("one\n"))
           assert conn.read_line(100) == Some("one")
