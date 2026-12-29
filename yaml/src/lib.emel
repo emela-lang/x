@@ -6,11 +6,16 @@ import Write
 ## `offset` counts code points from the start of the input.
 pub error SyntaxError(message: String, offset: Int)
 
+const MAX_DEPTH: Int = 256
+
 ## Reads one YAML document into a Dynamic. It reads the part of YAML 1.2 that configuration files
 ## use: block mappings and sequences, flow `[...]` and `{...}`, plain, `'...'` and `"..."`
 ## scalars, literal `|` and folded `>` block scalars, and comments. A plain scalar is typed by the
 ## core schema (`null`, `true`, `12`, `1.5e3`, `0x1f`), where a `0x` or `0o` number beyond Int64
-## is Text; a key is always the text as written.
+## is Text. A key is always the text as written.
+##
+## Mappings and sequences can nest up to 256 levels, counting the outermost collection as one.
+## Beyond that, SyntaxError points to the start of the collection that exceeds the limit.
 ##
 ## These fail with SyntaxError: anchors and aliases, tags, directives, complex keys (`?`), more
 ## than one document, a plain scalar over several lines, an indentation indicator on a block
@@ -20,16 +25,17 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
   # character with the one before it.
   chars = s.code_points().filter_map(String.from_code_point)
   # A byte order mark at the start is not part of the document (5.2).
-  start = chars match {
+  first = chars match {
     ["\u{feff}", ..more] -> content(Rest(chars: more, offset: 1, column: 0))
     _                    -> content(Rest(chars:, offset: 0, column: 0))
   }
+  start = skip_end_markers(first)
   (value, after) = if is_marker(start, "-") {
     header = skip_inline(advance(start, 3))
     if at_line_end(header) {
       document(next_content(header))
     } else {
-      (value, end) = node(header, -1, False)
+      (value, end) = node(header, -1, False, 0)
       (value, next_content(end))
     }
   } else if start.column == 0 && start.chars.head() == Some("%") {
@@ -42,9 +48,12 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
 }
 
 ## A YAML document of `value` in block style, ending with a newline. A string is written plain
-## when it reads back as the same string, and in double quotes otherwise. YAML without tags has
-## no bytes, so Binary is written as a string of standard base64 (RFC 4648 section 4), which
-## `parse` reads back as Text.
+## when safe, and in double quotes otherwise. String values that match numbers in the core schema
+## are quoted even when the number is out of range. YAML without tags has no bytes, so Binary is
+## written as a string of standard base64 (RFC 4648 section 4), which `parse` reads back as Text.
+##
+## Keys are implicit. Other readers may reject a key longer than 1,024 characters as written,
+## including quotes and escapes.
 pub fn to_string(value: Dynamic) -> String {
   Write.write(value)
 }
@@ -73,28 +82,30 @@ fn document(start: Rest) -> (Dynamic, Rest) fails SyntaxError {
   if start.chars == [] || is_marker(start, "-") || is_marker(start, ".") {
     (Null, start)
   } else {
-    (value, end) = node(start, -1, True)
+    (value, end) = node(start, -1, True, 0)
     (value, next_content(end))
+  }
+}
+
+# A stream can have any number of `...` lines before or after the document.
+fn skip_end_markers(rest: Rest) -> Rest fails SyntaxError {
+  if is_marker(rest, ".") {
+    after = skip_inline(advance(rest, 3))
+    if !at_line_end(after) {
+      fail SyntaxError(message: "expected the end of the line", offset: after.offset)
+    }
+    skip_end_markers(next_content(after))
+  } else {
+    rest
   }
 }
 
 # After the document, at the first content of a line or the end of input.
 fn finish(rest: Rest) -> () fails SyntaxError {
-  if is_marker(rest, "-") {
-    fail SyntaxError(message: "more than one document is not supported", offset: rest.offset)
-  } else if is_marker(rest, ".") {
-    after = skip_inline(advance(rest, 3))
-    if !at_line_end(after) {
-      fail SyntaxError(message: "expected the end of the line", offset: after.offset)
-    }
-    tail = next_content(after)
-    if is_marker(tail, ".") {
-      # A document can end with more than one `...`.
-      finish(tail)
-    } else if tail.chars != [] {
+  if is_marker(rest, "-") || is_marker(rest, ".") {
+    tail = skip_end_markers(rest)
+    if tail.chars != [] {
       fail SyntaxError(message: "more than one document is not supported", offset: tail.offset)
-    } else {
-      ()
     }
   } else if rest.chars != [] {
     fail SyntaxError(message: "expected the end of input", offset: rest.offset)
@@ -175,16 +186,25 @@ fn content(rest: Rest) -> Rest fails SyntaxError {
   }
 }
 
+# Counts enclosing collections, whether block or flow. A scalar does not add a level.
+fn enter_collection(depth: Int, at: Rest) -> Int fails SyntaxError {
+  if depth >= MAX_DEPTH {
+    fail SyntaxError(message: "too many nested collections", offset: at.offset)
+  }
+  depth + 1
+}
+
 # The node at `rest`, the first content of its line or after `- ` or `key: `. Its parent node is
 # indented by `parent`. A block mapping or sequence can start here only when `collections`.
 # Returns the rest at the end of the node's last line.
-fn node(rest: Rest, parent: Int, collections: Bool) -> (Dynamic, Rest) fails SyntaxError {
+fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Rest)
+  fails SyntaxError {
   rest.chars match {
     ["-", ..more] if is_break(more) -> {
       if !collections {
         fail SyntaxError(message: "a sequence cannot start here", offset: rest.offset)
       }
-      sequence(rest, [])
+      sequence(rest, enter_collection(depth, rest), [])
     }
     ["?", ..more] if is_break(more) -> fail SyntaxError(
       message: "complex keys are not supported",
@@ -196,7 +216,7 @@ fn node(rest: Rest, parent: Int, collections: Bool) -> (Dynamic, Rest) fails Syn
     ["|", ..] -> block_scalar(rest, parent, True)
     [">", ..] -> block_scalar(rest, parent, False)
     [c, ..] if c == "[" || c == "{" -> {
-      (value, after) = flow_node(rest)
+      (value, after) = flow_node(rest, depth)
       end = skip_inline(after)
       if !at_line_end(end) {
         fail SyntaxError(message: "expected the end of the line", offset: end.offset)
@@ -210,7 +230,7 @@ fn node(rest: Rest, parent: Int, collections: Bool) -> (Dynamic, Rest) fails Syn
         if !collections {
           fail SyntaxError(message: "a mapping cannot start here", offset: rest.offset)
         }
-        mapping(rest, rest.column, key(scalar), advance(colon, 1), Map.empty())
+        mapping(rest, enter_collection(depth, rest), key(scalar), advance(colon, 1), Map.empty())
       } else {
         end = skip_inline(after)
         if !at_line_end(end) {
@@ -360,7 +380,7 @@ fn double_quoted(rest: Rest, reversed: List[String], spaces: Int) -> (String, Re
 
 # Folds the line break at `rest` in a quoted scalar: into a space, or into a line feed for each
 # empty line after it. Leading whitespace of the next line is dropped.
-fn fold(rest: Rest, reversed: List[String]) -> (List[String], Rest) {
+fn fold(rest: Rest, reversed: List[String]) -> (List[String], Rest) fails SyntaxError {
   (count, next) = empty_lines(skip_spaces(past_line_end(rest)), 0)
   if count == 0 {
     ([" ", ..reversed], next)
@@ -373,9 +393,11 @@ fn breaks(n: Int, reversed: List[String]) -> List[String] {
   if n == 0 { reversed } else { breaks(n - 1, ["\n", ..reversed]) }
 }
 
-fn empty_lines(rest: Rest, n: Int) -> (Int, Rest) {
+fn empty_lines(rest: Rest, n: Int) -> (Int, Rest) fails SyntaxError {
   if rest.chars != [] && at_line_end(rest) {
     empty_lines(skip_spaces(past_line_end(rest)), n + 1)
+  } else if is_marker(rest, "-") || is_marker(rest, ".") {
+    fail SyntaxError(message: "document marker in a quoted scalar", offset: rest.offset)
   } else {
     (n, rest)
   }
@@ -436,9 +458,9 @@ fn hex(c: String) -> Option[Int] {
 }
 
 # A block sequence whose `-` is at `rest`. `reversed` holds the items read so far.
-fn sequence(rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest) fails SyntaxError {
+fn sequence(rest: Rest, depth: Int, reversed: List[Dynamic]) -> (Dynamic, Rest) fails SyntaxError {
   indent = rest.column
-  (item, end) = entry(advance(rest, 1), indent, False)
+  (item, end) = entry(advance(rest, 1), indent, False, depth)
   items = [item, ..reversed]
   next = next_content(end)
   if next.chars == [] || next.column < indent || is_marker(next, "-") || is_marker(next, ".") {
@@ -446,7 +468,7 @@ fn sequence(rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest) fails Syntax
   } else if next.column > indent {
     fail SyntaxError(message: "unexpected indentation", offset: next.offset)
   } else if next.chars.head() == Some("-") && is_break(next.chars.drop(1)) {
-    sequence(next, items)
+    sequence(next, depth, items)
   } else {
     # A key after a sequence that is the value of a key at the same column.
     (Items(items.reverse()), end)
@@ -456,7 +478,7 @@ fn sequence(rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest) fails Syntax
 # The value after `- ` or `key:` of an entry indented by `indent`. On the same line, an item of
 # a sequence can be a mapping or a sequence, and the value of a key cannot. On the following
 # lines, the value is indented more, or for a key, it can also be a sequence at the same column.
-fn entry(rest: Rest, indent: Int, is_key: Bool) -> (Dynamic, Rest) fails SyntaxError {
+fn entry(rest: Rest, indent: Int, is_key: Bool, depth: Int) -> (Dynamic, Rest) fails SyntaxError {
   start = skip_inline(rest)
   if at_line_end(start) {
     next = next_content(start)
@@ -470,18 +492,18 @@ fn entry(rest: Rest, indent: Int, is_key: Bool) -> (Dynamic, Rest) fails SyntaxE
     if next.chars == [] || is_marker(next, "-") || is_marker(next, ".") || !nested {
       (Null, start)
     } else {
-      node(next, indent, True)
+      node(next, indent, True, depth)
     }
   } else {
-    node(start, indent, !is_key)
+    node(start, indent, !is_key, depth)
   }
 }
 
-# A block mapping at column `indent`, after the `:` of its key `key` at `at`. It calls itself for
+# A block mapping after the `:` of its key `key` at `at`. It calls itself for
 # the next key, for the reason `content` does.
 fn mapping(
   at: Rest,
-  indent: Int,
+  depth: Int,
   key: String,
   after_colon: Rest,
   fields: Map[String, Dynamic],
@@ -489,7 +511,8 @@ fn mapping(
   if fields.contains(key) {
     fail SyntaxError(message: "repeated key: #{key}", offset: at.offset)
   }
-  (value, end) = entry(after_colon, indent, True)
+  indent = at.column
+  (value, end) = entry(after_colon, indent, True, depth)
   added = fields.insert(key, value)
   next = next_content(end)
   if next.chars == [] || next.column < indent || is_marker(next, "-") || is_marker(next, ".") {
@@ -498,7 +521,7 @@ fn mapping(
     fail SyntaxError(message: "unexpected indentation", offset: next.offset)
   } else {
     (following, after) = key_at(next)
-    mapping(next, indent, following, after, added)
+    mapping(next, depth, following, after, added)
   }
 }
 
@@ -650,10 +673,14 @@ fn skip_flow(rest: Rest) -> Rest {
   }
 }
 
-fn flow_node(rest: Rest) -> (Dynamic, Rest) fails SyntaxError {
+fn flow_node(rest: Rest, depth: Int) -> (Dynamic, Rest) fails SyntaxError {
   rest.chars match {
-    ["[", ..] -> flow_sequence(skip_flow(advance(rest, 1)), [])
-    ["{", ..] -> flow_mapping(skip_flow(advance(rest, 1)), Map.empty())
+    ["[", ..] -> flow_sequence(enter_collection(depth, rest), skip_flow(advance(rest, 1)), [])
+    ["{", ..] -> flow_mapping(
+      enter_collection(depth, rest),
+      skip_flow(advance(rest, 1)),
+      Map.empty(),
+    )
     ["&", ..] -> fail SyntaxError(message: "anchors are not supported", offset: rest.offset)
     ["*", ..] -> fail SyntaxError(message: "aliases are not supported", offset: rest.offset)
     ["!", ..] -> fail SyntaxError(message: "tags are not supported", offset: rest.offset)
@@ -669,15 +696,16 @@ fn flow_node(rest: Rest) -> (Dynamic, Rest) fails SyntaxError {
 }
 
 # Inside `[`, at an item or `]`.
-fn flow_sequence(rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest) fails SyntaxError {
+fn flow_sequence(depth: Int, rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest)
+  fails SyntaxError {
   rest.chars match {
     ["]", ..] -> (Items(reversed.reverse()), advance(rest, 1))
     []        -> fail SyntaxError(message: "unexpected end of input", offset: rest.offset)
     _ -> {
-      (item, after) = flow_node(rest)
+      (item, after) = flow_node(rest, depth)
       next = skip_flow(after)
       next.chars match {
-        [",", ..] -> flow_sequence(skip_flow(advance(next, 1)), [item, ..reversed])
+        [",", ..] -> flow_sequence(depth, skip_flow(advance(next, 1)), [item, ..reversed])
         ["]", ..] -> (Items([item, ..reversed].reverse()), advance(next, 1))
         []        -> fail SyntaxError(message: "unexpected end of input", offset: next.offset)
         [":", ..] -> fail SyntaxError(
@@ -691,7 +719,8 @@ fn flow_sequence(rest: Rest, reversed: List[Dynamic]) -> (Dynamic, Rest) fails S
 }
 
 # Inside `{`, at a key or `}`. A key without `:` has the value null.
-fn flow_mapping(rest: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest) fails SyntaxError {
+fn flow_mapping(depth: Int, rest: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest)
+  fails SyntaxError {
   rest.chars match {
     ["}", ..] -> (Fields(fields), advance(rest, 1))
     []        -> fail SyntaxError(message: "unexpected end of input", offset: rest.offset)
@@ -711,7 +740,7 @@ fn flow_mapping(rest: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest) fai
           start = skip_flow(advance(colon, 1))
           start.chars match {
             [c, ..] if c == "," || c == "}" -> (Null, start)
-            _                               -> flow_node(start)
+            _                               -> flow_node(start, depth)
           }
         }
         _ -> (Null, colon)
@@ -719,7 +748,7 @@ fn flow_mapping(rest: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest) fai
       next = skip_flow(after_value)
       added = fields.insert(name, value)
       next.chars match {
-        [",", ..] -> flow_mapping(skip_flow(advance(next, 1)), added)
+        [",", ..] -> flow_mapping(depth, skip_flow(advance(next, 1)), added)
         ["}", ..] -> (Fields(added), advance(next, 1))
         []        -> fail SyntaxError(message: "unexpected end of input", offset: next.offset)
         _         -> fail SyntaxError(message: "expected `,` or `}`", offset: next.offset)

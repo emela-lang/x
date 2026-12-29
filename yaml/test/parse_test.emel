@@ -67,6 +67,18 @@ fn reads_empty_lines_after_an_escaped_line_break() {
 }
 
 @test
+fn rejects_document_markers_in_quoted_scalars() {
+  message = "document marker in a quoted scalar"
+  assert failure("a: \"x\n---\nb\"") == (message, 6)
+  assert failure("'a\r\n... b'") == (message, 4)
+  assert failure("\"a\\\n...\tb\"") == (message, 4)
+  assert failure("\"a\\\n\n---\n  b\"") == (message, 5)
+  assert failure("'a\n \n...\nb'") == (message, 5)
+  assert Lib.parse("'a\n  --- b'") == Text("a --- b")
+  assert Lib.parse("\"a\n...b\"") == Text("a ...b")
+}
+
+@test
 fn reads_block_mappings() {
   assert Lib.parse("a: 1\nb: x\n") == object([("a", number(1)), ("b", Text("x"))])
   assert Lib.parse("a:\n  b:\n    c: 1\n  d: 2\ne:")
@@ -129,6 +141,14 @@ fn reads_document_markers() {
 }
 
 @test
+fn skips_end_markers_before_the_document() {
+  assert Lib.parse("...\n---\na: 1\n") == object([("a", number(1))])
+  assert Lib.parse("... # end\n# comment\n...\na: 1") == object([("a", number(1))])
+  assert failure("---\n...\n---\na: 1\n") == ("more than one document is not supported", 8)
+  assert failure("... extra") == ("expected the end of the line", 4)
+}
+
+@test
 fn skips_a_byte_order_mark_at_the_start() {
   assert Lib.parse("\u{feff}a: 1\nb: 2\n") == object([("a", number(1)), ("b", number(2))])
   assert Lib.parse("\u{feff}---\n- 1\n") == Items([number(1)])
@@ -153,6 +173,29 @@ fn failure(s: String) -> (String, Int) {
   } escape {
     SyntaxError(message:, offset:) -> (message, offset)
   }
+}
+
+@test
+fn limits_flow_nesting() {
+  pairs = List.range(0, 128)
+  before = pairs.map(|_| "[{a: ").join("")
+  after = pairs.map(|_| "}]").join("")
+  assert Lib.parse("#{before}0#{after}") != Null
+  assert failure("#{before}[]#{after}") == ("too many nested collections", 640)
+  assert failure("#{before}{}#{after}") == ("too many nested collections", 640)
+}
+
+@test
+fn limits_block_nesting() {
+  levels = List.range(0, 256)
+  items = levels.map(|_| "- ").join("")
+  assert Lib.parse("#{items}0") != Null
+  assert failure("#{items}- 0") == ("too many nested collections", 512)
+  assert failure("#{items}[]") == ("too many nested collections", 512)
+  keys = levels.map(|i| "#{List.range(0, i).map(|_| " ").join("")}a:\n").join("")
+  indent = levels.map(|_| " ").join("")
+  assert Lib.parse("#{keys}#{indent}0") != Null
+  assert failure("#{keys}#{indent}a: 0") == ("too many nested collections", keys.byte_size() + 256)
 }
 
 @test
