@@ -66,3 +66,19 @@ fn a_match_can_start_at_the_start_of_the_window() {
   content = Bytes.concat([text("cb"), repeated("a", 1151), text("baa")])
   assert Lib.decompress(data, limit: 1156) == content
 }
+
+# The match with no literals uses the second offset, 4 at the start of each frame and 1 after
+# the match.
+@test
+fn a_frame_starts_with_the_initial_offsets() {
+  data = frame([raw("abcdefgh", False), compressed("00 01 54 000000 01")])
+  assert Lib.decompress(data.append(data), limit: 22) == text("abcdefghefgabcdefghefg")
+}
+
+@test
+fn many_one_byte_blocks() {
+  pair = rle("a", 1, False).append(raw("b", False))
+  blocks = Bytes.concat(List.range(0, 16384).map(|_| pair))
+  data = frame([blocks, compressed("00 01 54 000000 01")])
+  assert Lib.decompress(data, limit: 32771) == repeated("ab", 16384).append(text("aba"))
+}

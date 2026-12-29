@@ -118,7 +118,8 @@ fn compress_literals(
     streams = if size < 256 { 1 } else { 4 }
     segment = (size + streams - 1) / streams
     parts = List.range(0, streams).map(|i| {
-      Huffman.write(e, literals, i * segment, Int.min((i + 1) * segment, size))
+      from = i * segment
+      Huffman.write(e, literals, from, from + Int.min(segment, size - from))
     })
     sizes = if streams == 1 {
       Bytes.empty()

@@ -74,7 +74,9 @@ pub fn decode(
       fail Damaged(message: "a block gives more than #{most} bytes")
     }
     (block, tree) = decode_literals(data, literals, memory.tree, size)
-    copied = copy(sequences, history, history.size(), 0, 0, 0, 0, size - literals.size, block)
+    behind = history.size()
+    rest = size - literals.size
+    copied = copy(sequences, history, behind, 0, 0, 0, 0, rest, Bytes.empty(), 0, block)
     (Bits.array_to_bytes(copied, size), Memory(tree:, recent: sequences.recent, ..tables))
   }
 }
@@ -86,10 +88,10 @@ pub fn decode(
 type Literals(kind: Int, size: Int, streams: Int, from: Int, to: Int)
 
 fn literals_header(data: Bytes, from: Int, to: Int) -> Literals fails Damaged {
-  head = Bits.words(data, from, Int.min(from + 5, to))
+  head = Bits.words(data, from, from + Int.min(5, to - from))
   kind = Bits.read(head, 0, 2)
   format = Bits.read(head, 2, 2)
-  literals = if kind < 2 {
+  (header, size, streams, bytes) = if kind < 2 {
     # The header has 8, 16 or 24 bits, of which 3 or 4 come before the size.
     (bits, size) = if format == 1 {
       (16, Bits.read(head, 4, 12))
@@ -98,8 +100,7 @@ fn literals_header(data: Bytes, from: Int, to: Int) -> Literals fails Damaged {
     } else {
       (8, Bits.read(head, 3, 5))
     }
-    start = from + bits / 8
-    Literals(kind:, size:, streams: 1, from: start, to: start + (if kind == 0 { size } else { 1 }))
+    (bits / 8, size, 1, if kind == 0 { size } else { 1 })
   } else {
     # Two sizes of the same width: of the literals, and of the bytes that hold them.
     width = if format == 3 {
@@ -109,19 +110,18 @@ fn literals_header(data: Bytes, from: Int, to: Int) -> Literals fails Damaged {
     } else {
       10
     }
-    start = from + (4 + 2 * width) / 8
-    Literals(
-      kind:,
-      size: Bits.read(head, 4, width),
-      streams: if format == 0 { 1 } else { 4 },
-      from: start,
-      to: start + Bits.read(head, 4 + width, width),
+    (
+      (4 + 2 * width) / 8,
+      Bits.read(head, 4, width),
+      if format == 0 { 1 } else { 4 },
+      Bits.read(head, 4 + width, width),
     )
   }
-  if literals.to >= to {
+  if bytes >= to - from - header {
     fail Damaged(message: "the literals of a block go on after its end")
   }
-  literals
+  start = from + header
+  Literals(kind:, size:, streams:, from: start, to: start + bytes)
 }
 
 # A block of `size` bytes with the literals at its end, and the tree that the next block can use.
@@ -399,7 +399,8 @@ fn long(words: Array[Int], at: Int, n: Int) -> Int {
 # Puts the block together (3.1.1.4). Up to `stop`, byte `i` is the one `shift` further on in the
 # block, or in the history when that is before the block. Step 2k then copies the literals of
 # sequence k, of which the next one is at `literal`, and step 2k + 1 its match. The literals after
-# the last sequence are in their place already. `behind` is the size of the history.
+# the last sequence are in their place already. `behind` is the size of the history, and `piece` the
+# part of it that was read last, which starts at `start`.
 fn copy(
   s: Sequences,
   history: History,
@@ -409,22 +410,35 @@ fn copy(
   stop: Int,
   shift: Int,
   literal: Int,
+  piece: Bytes,
+  start: Int,
   block: Array[Int],
 ) -> Array[Int] {
   if i < stop {
     from = i + shift
-    byte = if from >= 0 { block.get(from).or(0) } else { history.byte(behind + from) }
-    copy(s, history, behind, step, i + 1, stop, shift, literal, block.set(i, byte))
+    at = behind + from - start
+    if from >= 0 {
+      byte = block.get(from).or(0)
+      copy(s, history, behind, step, i + 1, stop, shift, literal, piece, start, block.set(i, byte))
+    } else if at >= 0 && at < piece.size() {
+      byte = piece.get(at).or(0)
+      copy(s, history, behind, step, i + 1, stop, shift, literal, piece, start, block.set(i, byte))
+    } else {
+      (piece, start) = history.piece(behind + from)
+      copy(s, history, behind, step, i, stop, shift, literal, piece, start, block)
+    }
   } else {
     k = step / 2
     if k >= s.runs.size() {
       block
     } else if step % 2 == 0 {
       run = s.runs.get(k).or(0)
-      copy(s, history, behind, step + 1, i, i + run, literal - i, literal + run, block)
+      to = i + run
+      copy(s, history, behind, step + 1, i, to, literal - i, literal + run, piece, start, block)
     } else {
-      length = s.lengths.get(k).or(0)
-      copy(s, history, behind, step + 1, i, i + length, 0 - s.offsets.get(k).or(0), literal, block)
+      to = i + s.lengths.get(k).or(0)
+      shift = 0 - s.offsets.get(k).or(0)
+      copy(s, history, behind, step + 1, i, to, shift, literal, piece, start, block)
     }
   }
 }

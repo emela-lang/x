@@ -118,7 +118,8 @@ const PIECE: Int = 1024
 pub fn array_to_bytes(xs: Array[Int], size: Int) -> Bytes {
   Bytes.concat(
     List.range(0, (size + PIECE - 1) / PIECE).map(|i| {
-      to_bytes(xs.slice(i * PIECE, Int.min((i + 1) * PIECE, size)).to_list())
+      from = i * PIECE
+      to_bytes(xs.slice(from, from + Int.min(PIECE, size - from)).to_list())
     }),
   )
 }
@@ -131,7 +132,7 @@ pub fn stream(units: Array[Int], count: Int, rest: Int, bits: Int) -> Bytes {
   end = if bits < 8 { [last] } else { [Int.bit_and(last, 0xFF), last / 0x100] }
   pieces = List.range(0, (count + PIECE - 1) / PIECE).map(|i| {
     from = i * PIECE
-    to_bytes(split(units, from, Int.min(from + PIECE, count) - 1, []))
+    to_bytes(split(units, from, from + Int.min(PIECE, count - from) - 1, []))
   })
   Bytes.concat(pieces.append([to_bytes(end)]))
 }

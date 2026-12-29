@@ -209,3 +209,36 @@ fn even_an_empty_result_exceeds_a_negative_limit() {
   assert outcome(skip, limit: 0) == "0 bytes"
   assert outcome(skip, limit: -1) == "error: TooLarge(limit: -1)"
 }
+
+@test
+fn a_short_tail_after_a_skippable_frame() {
+  skip = hex("502a4d18 03000000 616263")
+  assert outcome(skip.append(hex("ff")), limit: 1) == "error: NotZstd(offset: 11)"
+  wrong = ["28", "28b52ffd 0058 0b0000", "28b52ffd 0058 090000", "28b52ffd 2400 010000"].filter(
+    |tail| outcome(skip.append(hex(tail)), limit: 1) != "error: Truncated(offset: 11)",
+  )
+  assert wrong == []
+}
+
+@test
+fn a_frame_cannot_reuse_a_huffman_tree() {
+  first = frame([compressed("12c000 8010 02 00")])
+  again = frame([compressed("134000 02 00")])
+  assert outcome(first, limit: 2) == "1 bytes"
+  assert outcome(first.append(again), limit: 2)
+    == "error: Malformed(message: \"a block uses the Huffman tree of a block before it, but there is none\", offset: 22)"
+}
+
+@test
+fn a_frame_cannot_reuse_sequence_tables() {
+  before = raw("abcdefgh", False)
+  first = frame([before, compressed("00 01 54 000000 01")])
+  assert outcome(first, limit: 22) == "11 bytes"
+  # Ask for the table of the runs, the offsets and the lengths in turn.
+  wrong = ["c0", "30", "0c"].filter(|mode| {
+    again = frame([before, compressed("00 01 #{mode} 01")])
+    outcome(first.append(again), limit: 22)
+      != "error: Malformed(message: \"a block uses the table of a block before it, but there is none\", offset: 44)"
+  })
+  assert wrong == []
+}

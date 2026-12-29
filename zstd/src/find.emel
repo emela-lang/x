@@ -82,11 +82,11 @@ fn link(
   if at >= to {
     (words, links, heads)
   } else {
-    byte = byte_of(data, at + 3)
+    byte = if data.size() - at > 3 { byte_of(data, at + 3) } else { 0 }
     word = three + byte * 0x1000000
     after = three / 0x100 + byte * 0x10000
     place = Int.bit_and(at, words.size() - 1)
-    if at == start || at + 3 >= to {
+    if at == start || to - at <= 3 {
       link(data, start, to, at + 1, after, word, words.set(place, word), links, heads)
     } else {
       # The multiplier is odd and close to 2^32 divided by the golden ratio, which spreads the bits.
@@ -111,7 +111,7 @@ fn link(
 ## The number of bytes, up to `end`, that are the same from `a` and from `b` on, where `a` < `b`.
 pub fn common(x: Index, a: Int, b: Int, end: Int) -> Int {
   loop go(n: 0) {
-    if b + n >= end {
+    if n >= end - b {
       end - b
     } else {
       difference = Int.bit_xor(word(x, a + n), word(x, b + n))
@@ -192,8 +192,8 @@ fn parse(
   offsets: Array[Int],
   lengths: Array[Int],
 ) -> Sequences {
-  is_last = at + 4 > end
-  if held.length > 0 && (is_last || at > held.at + effort.waits || held.length >= effort.enough) {
+  is_last = end - at < 4
+  if held.length > 0 && (is_last || at - held.at > effort.waits || held.length >= effort.enough) {
     # The match can start earlier when the bytes before it are the same too.
     back = common_before(x, held.at - held.offset, held.at, anchor)
     next = held.at + held.length
@@ -225,7 +225,8 @@ fn parse(
     } else {
       # Where nothing has been found for long, the next match is likely far away.
       step = if found.length > 0 { 1 } else { 1 + (at - anchor) / effort.patience }
-      parse(x, effort, end, at + step, anchor, found, first, second, count, runs, offsets, lengths)
+      next = at + Int.min(step, end - at)
+      parse(x, effort, end, next, anchor, found, first, second, count, runs, offsets, lengths)
     }
   }
 }
@@ -290,4 +291,13 @@ fn follow(
       }
     }
   }
+}
+
+# With one byte left, the next word would start past the largest Int, at slot 2 of the index.
+@test
+fn a_match_stops_at_the_last_byte() {
+  end = 0x7FFFFFFF
+  x = empty(256)
+  index = Index(words: x.words.set(2, 1), ..x)
+  assert common(index, end - 2, end - 1, end) == 1
 }

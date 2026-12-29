@@ -120,6 +120,11 @@ fn write_header(size: Int) -> Bytes {
   Bytes.concat([MAGIC, head, to_little_endian(number, width)])
 }
 
+# The end of up to `n` bytes at `at`.
+fn up_to(at: Int, n: Int, size: Int) -> Int {
+  at + Int.min(n, size - at)
+}
+
 # The blocks from `at` on, the last one first.
 fn write_blocks(
   data: Bytes,
@@ -131,10 +136,10 @@ fn write_blocks(
   acc: List[Bytes],
 ) -> List[Bytes] {
   if at == indexed && at < data.size() {
-    to = Int.min(at + SEGMENT, data.size())
+    to = up_to(at, SEGMENT, data.size())
     write_blocks(data, effort, at, to, Find.advance(index, data, to), recent, acc)
   } else {
-    to = Int.min(at + MOST_BLOCK, data.size())
+    to = up_to(at, MOST_BLOCK, data.size())
     (kind, content, recent) = write_block(data, effort, at, to, index, recent)
     last = if to == data.size() { 1 } else { 0 }
     size = if kind == 2 { content.size() } else { to - at }
@@ -186,11 +191,17 @@ pub fn decompress(data: Bytes, limit: Int) -> Bytes
   }
 }
 
+# The end of the next `n` bytes of the frame at `start`.
+fn checked_end(at: Int, n: Int, size: Int, start: Int) -> Int fails Truncated {
+  if n > size - at { fail Truncated(offset: start) }
+  at + n
+}
+
 # The contents of the frames from `at` on, the last one first. `left` is what is left of `limit`.
 fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List[Bytes]
   fails NotZstd | Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
-  magic = data.slice(at, at + 4)
-  if magic.is_empty() && at > 0 {
+  magic = data.slice(at, up_to(at, 4, data.size()))
+  if at == data.size() && at > 0 {
     acc
   } else if magic == MAGIC.slice(0, magic.size()) {
     if magic.size() < 4 {
@@ -200,11 +211,12 @@ fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List
     frames(data, end, limit, left - content.size(), [content, ..acc])
   } else if magic.get(0).or(0) / 16 == 5
     && magic.slice(1, 4) == SKIPPABLE.slice(0, magic.size() - 1) {
+    body = checked_end(at, 8, data.size(), at)
     size = little_endian(data, at + 4, 4)
-    if size < 0 || size > data.size() - at - 8 {
+    if size < 0 || size > data.size() - body {
       fail Truncated(offset: at)
     }
-    frames(data, at + 8 + size, limit, left, acc)
+    frames(data, body + size, limit, left, acc)
   } else {
     fail NotZstd(offset: at)
   }
@@ -220,12 +232,10 @@ fn header(data: Bytes, start: Int, limit: Int, left: Int) -> Header
   is_single = Int.bit_and(descriptor, 0x20) != 0
   id_bytes = [0, 1, 2, 4].get(Int.bit_and(descriptor, 3)).or(0)
   size_bytes = [if is_single { 1 } else { 0 }, 2, 4, 8].get(descriptor / 64).or(0)
-  id_at = at + (if is_single { 1 } else { 2 })
+  prefix = if is_single { 1 } else { 2 }
+  end = checked_end(at, prefix + id_bytes + size_bytes, data.size(), start)
+  id_at = at + prefix
   size_at = id_at + id_bytes
-  end = size_at + size_bytes
-  if end > data.size() {
-    fail Truncated(offset: start)
-  }
   if Int.bit_and(descriptor, 8) != 0 {
     fail Malformed(message: "the header has a reserved bit set", offset: at)
   }
@@ -238,7 +248,7 @@ fn header(data: Bytes, start: Int, limit: Int, left: Int) -> Header
   } else {
     low = little_endian(data, size_at, Int.min(size_bytes, 4))
     size = if size_bytes == 2 { low + 256 } else { low }
-    if size < 0 || size > left || little_endian(data, size_at + 4, size_bytes - 4) != 0 {
+    if size < 0 || size > left || (size_bytes == 8 && little_endian(data, size_at + 4, 4) != 0) {
       fail TooLarge(limit:)
     }
     Some(size)
@@ -277,13 +287,11 @@ fn frame(data: Bytes, start: Int, limit: Int, left: Int) -> (Bytes, Int)
   }
   content = history.to_bytes()
   if header.has_checksum {
-    if end + 4 > data.size() {
-      fail Truncated(offset: start)
-    }
+    after = checked_end(end, 4, data.size(), start)
     if little_endian(data, end, 4) != Xxh64.low_bits(content) {
       fail ChecksumMismatch(offset: start)
     }
-    (content, end + 4)
+    (content, after)
   } else {
     (content, end)
   }
@@ -300,14 +308,11 @@ fn blocks(
   history: History,
   memory: Memory,
 ) -> (History, Int) fails Truncated | Malformed | TooLarge {
-  body = at + 3
+  body = checked_end(at, 3, data.size(), start)
   head = little_endian(data, at, 3)
   kind = Int.bit_and(head / 2, 3)
   size = head / 8
-  end = body + (if kind == 1 { 1 } else { size })
-  if end > data.size() {
-    fail Truncated(offset: start)
-  }
+  end = checked_end(body, if kind == 1 { 1 } else { size }, data.size(), start)
   most = Int.min(header.window, MOST_BLOCK)
   if size > most {
     fail Malformed(message: "a block has more than #{most} bytes", offset: at)
@@ -346,9 +351,32 @@ fn repeat(byte: Bytes, count: Int) -> Bytes {
 }
 
 # The number in the `size` bytes (up to 4) at `at`, the lowest byte first. The bits are taken as
-# they are, so 4 bytes can give a number below 0. Bytes that `data` does not have are zeros.
+# they are, so 4 bytes can give a number below 0.
 fn little_endian(data: Bytes, at: Int, size: Int) -> Int {
   loop add(i: size - 1, sum: 0) {
     if i < 0 { sum } else { add(i - 1, sum * 256 + data.get(at + i).or(0)) }
   }
+}
+
+@test
+fn a_cut_off_rle_block_at_the_limit() {
+  size = 0x7FFFFFFF
+  start = size - 9
+  assert (checked_end(size, 1, size, start) escape { Truncated(offset:) -> offset }) == start
+  assert checked_end(size - 1, 1, size, start) == size
+}
+
+@test
+fn the_last_segment_and_block() {
+  size = 0x7FFFFFFF
+  assert up_to(size - SEGMENT + 1, SEGMENT, size) == size
+  assert up_to(size - MOST_BLOCK + 1, MOST_BLOCK, size) == size
+}
+
+@test
+fn magic_and_checksum_at_the_limit() {
+  size = 0x7FFFFFFF
+  assert up_to(size - 1, 4, size) == size
+  assert (checked_end(size - 3, 4, size, 12) escape { Truncated(offset:) -> offset }) == 12
+  assert checked_end(size - 4, 4, size, 12) == size
 }

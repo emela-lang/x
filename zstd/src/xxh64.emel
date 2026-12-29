@@ -79,8 +79,12 @@ fn merge(joined: Long, lane: Long) -> Long {
   joined.xor(int(0).round(lane)).times(p1()).add(p4())
 }
 
+fn short(i: Int, width: Int, size: Int) -> Bool {
+  width > size - i
+}
+
 fn eights(b: Bytes, i: Int, acc: Long) -> Long {
-  if i + 8 > b.size() {
+  if short(i, 8, b.size()) {
     fours(b, i, acc)
   } else {
     eights(b, i + 8, acc.xor(int(0).round(read(b, i))).rotate(27).times(p1()).add(p4()))
@@ -88,7 +92,7 @@ fn eights(b: Bytes, i: Int, acc: Long) -> Long {
 }
 
 fn fours(b: Bytes, i: Int, acc: Long) -> Long {
-  if i + 4 > b.size() {
+  if short(i, 4, b.size()) {
     ones(b, i, acc)
   } else {
     ones(b, i + 4, acc.xor(int(half(b, i)).times(p1())).rotate(23).times(p2()).add(p3()))
@@ -189,4 +193,14 @@ fn low_bits_of_known_hashes() {
     low_bits(content) != high * 65536 + low
   })
   assert wrong == []
+}
+
+@test
+fn the_last_words_at_the_limit() {
+  size = 0x7FFFFFFF
+  assert short(2147483640, 8, 2147483640)
+  assert short(size - 7, 8, size)
+  assert short(size - 3, 4, size)
+  assert !short(size - 8, 8, size)
+  assert !short(size - 4, 4, size)
 }

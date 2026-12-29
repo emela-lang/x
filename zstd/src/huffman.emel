@@ -25,10 +25,11 @@ pub fn read(words: Array[Int], from: Int, to: Int) -> (Decoder, Int) fails Damag
   # come as they are, in 4 bits each, and it says how many they are.
   head = Bits.read(words, from * 8, 8)
   count = Int.max(head - 127, 0)
-  end = from + 1 + (if head < 128 { head } else { (count + 1) / 2 })
-  if end > to {
+  size = if head < 128 { head } else { (count + 1) / 2 }
+  if size >= to - from {
     fail Damaged(message: "the description of a Huffman tree is cut off")
   }
+  end = from + 1 + size
   weights = if head < 128 {
     read_weights(words, from + 1, end)
   } else {
@@ -212,7 +213,7 @@ fn literals(
     acc
   } else {
     next = stream + 1
-    end = Int.min(stop + segment, acc.size())
+    end = stop + Int.min(segment, acc.size() - stop)
     literals(cells, log, words, starts, ends, segment, next, ends.get(next).or(0), at, end, acc)
   }
 }
