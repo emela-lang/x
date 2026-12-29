@@ -16,7 +16,8 @@
 # The file has one `KEY=VALUE` on each line:
 #
 # - blank lines and lines starting with `#` are skipped, and `export ` before the key is dropped
-# - an unquoted value is trimmed, and ends before a ` #` comment
+# - an unquoted value is trimmed. A `#` after a space or a tab starts a comment. A `#` right
+#   after `=` is part of the value
 # - in `"..."`, `\n`, `\r`, `\t`, `\"` and `\\` are escapes; `'...'` is taken as written. A comment
 #   may follow the closing quote. A quoted value stays on one line
 # - a key set twice takes the later value. `${NAME}` is not expanded
@@ -127,8 +128,7 @@ fn value(chars: List[String]) -> String fails Invalid {
         None -> fail Invalid(reason: "the `'` is not closed")
       }
     }
-    ["#", ..] -> ""
-    unquoted  -> before_comment(unquoted, []).join("").trim()
+    _ -> before_comment(chars, []).join("").trim()
   }
 }
 

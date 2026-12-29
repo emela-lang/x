@@ -49,6 +49,14 @@ fn a_comment_after_an_unquoted_value_is_dropped() {
 }
 
 @test
+fn a_hash_right_after_the_equals_sign_is_part_of_the_value() {
+  assert parse("A=#️⃣123\nB=#abc") == [("A", "#️⃣123"), ("B", "#abc")]
+  assert parse("A= #️⃣123\nB=\t#abc") == [("A", ""), ("B", "")]
+  assert parse("A= '#️⃣123'\nB= \"#abc\"") == [("A", "#️⃣123"), ("B", "#abc")]
+  assert parse("A=#abc # c") == [("A", "#abc")]
+}
+
+@test
 fn a_double_quoted_value_reads_escapes() {
   assert parse("A=\"x # y\"  # c\nB=\"line\\nnext \\\"q\\\" \\\\\"")
     == [("A", "x # y"), ("B", "line\nnext \"q\" \\")]
@@ -71,6 +79,27 @@ fn a_value_can_be_long() {
   assert parse("A='#{long}'") == [("A", long)]
   assert parse("A=\"#{long}\"") == [("A", long)]
   assert parse("#{long}=1") == [(long, "1")]
+}
+
+@test
+fn a_double_quoted_value_can_have_many_escapes() {
+  parts = List.range(0, 10000)
+  escaped = parts.map(|_| "\\n\\\"").join("")
+  expected = parts.map(|_| "\n\"").join("")
+  assert parse("A=\"#{escaped}\"") == [("A", expected)]
+}
+
+@test
+fn a_long_unclosed_quote_tells_its_line() {
+  long = List.range(0, 20000).map(|_| "x").join("")
+  assert error_of("A=1\nB=\"#{long}") == (2, "the `\"` is not closed")
+  assert error_of("A=1\nB='#{long}") == (2, "the `'` is not closed")
+}
+
+@test
+fn a_long_key_without_an_equals_sign_tells_its_line() {
+  long = List.range(0, 20000).map(|_| "x").join("")
+  assert error_of("A=1\n#{long}") == (2, "no `=` after the key")
 }
 
 @test

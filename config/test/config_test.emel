@@ -4,6 +4,7 @@ import Std.Dynamic.Number
 import Std.Shape.{Shape, Shaped, Field, Record}
 import Redacted.{Redacted}
 import Lib.{ConfigError, Problem, TestEnv}
+import DotEnv.{DotEnvError}
 
 type AppConfig(
   port: Int,
@@ -162,10 +163,29 @@ fn the_example_lists_every_variable() {
     == "# Int: the port to listen on\nAPP_PORT=\n# Bool\nAPP_DEBUG=\n# String\nAPP_DATABASE_URL=\n# String (optional)\n# APP_LOG_LEVEL=\n# List[String]\nAPP_ORIGINS=\n"
 }
 
+fn mode_example(description: String) -> String {
+  text: Option[String] = None
+  mode = Shaped.shape(text).description(description)
+  Lib.example(Record(name: "C", fields: [Field(name: "mode", shape: mode)]), "")
+}
+
 @test
 fn the_example_comments_every_line_of_a_description() {
-  text: Option[String] = None
-  mode = Shaped.shape(text).description("one of:\nMODE=dev\nMODE=prod")
-  assert Lib.example(Record(name: "C", fields: [Field(name: "mode", shape: mode)]), "")
+  assert mode_example("one of:\nMODE=dev\nMODE=prod")
     == "# String: one of:\n# MODE=dev\n# MODE=prod\nMODE=\n"
+}
+
+@test
+fn a_description_does_not_set_another_variable() {
+  example = mode_example("one of:\nA=dev\nA=prod")
+  pairs = DotEnv.parse(".env.example", example) escape {
+    DotEnvError(path: _, line:, reason:) -> panic("line #{line}: #{reason}")
+  }
+  assert pairs == [("MODE", "")]
+}
+
+@test
+fn the_example_reads_crlf_and_cr_as_line_breaks() {
+  assert mode_example("one of:\r\nA=dev\r\rA=prod")
+    == "# String: one of:\n# A=dev\n# \n# A=prod\nMODE=\n"
 }
