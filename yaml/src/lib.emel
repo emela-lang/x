@@ -9,7 +9,8 @@ pub error SyntaxError(message: String, offset: Int)
 ## Reads one YAML document into a Dynamic. It reads the part of YAML 1.2 that configuration files
 ## use: block mappings and sequences, flow `[...]` and `{...}`, plain, `'...'` and `"..."`
 ## scalars, literal `|` and folded `>` block scalars, and comments. A plain scalar is typed by the
-## core schema (`null`, `true`, `12`, `1.5e3`, `0x1f`); a key is always the text as written.
+## core schema (`null`, `true`, `12`, `1.5e3`, `0x1f`), where a `0x` or `0o` number beyond Int64
+## is Text; a key is always the text as written.
 ##
 ## These fail with SyntaxError: anchors and aliases, tags, directives, complex keys (`?`), more
 ## than one document, a plain scalar over several lines, an indentation indicator on a block
@@ -18,20 +19,25 @@ pub fn parse(s: String) -> Dynamic fails SyntaxError {
   # By code point: `String.chars` gives grapheme clusters, which join `\r\n` and a combining
   # character with the one before it.
   chars = s.code_points().filter_map(String.from_code_point)
-  start = content(Rest(chars:, offset: 0, column: 0))
+  # A byte order mark at the start is not part of the document (5.2).
+  start = chars match {
+    ["\u{feff}", ..more] -> content(Rest(chars: more, offset: 1, column: 0))
+    _                    -> content(Rest(chars:, offset: 0, column: 0))
+  }
   (value, after) = if is_marker(start, "-") {
     header = skip_inline(advance(start, 3))
     if at_line_end(header) {
       document(next_content(header))
     } else {
-      node(header, -1, False)
+      (value, end) = node(header, -1, False)
+      (value, next_content(end))
     }
   } else if start.column == 0 && start.chars.head() == Some("%") {
     fail SyntaxError(message: "directives are not supported", offset: start.offset)
   } else {
     document(start)
   }
-  finish(next_content(after))
+  finish(after)
   value
 }
 
@@ -60,12 +66,15 @@ enum Scalar {
   Quoted(String)
 }
 
-# The node of a document at `start`, the first content of a line or the end of input.
+# The node of a document at `start`, the first content of a line or the end of input. Returns the
+# first content after the document or the end of input, which is `start` for a document without a
+# node.
 fn document(start: Rest) -> (Dynamic, Rest) fails SyntaxError {
   if start.chars == [] || is_marker(start, "-") || is_marker(start, ".") {
     (Null, start)
   } else {
-    node(start, -1, True)
+    (value, end) = node(start, -1, True)
+    (value, next_content(end))
   }
 }
 
@@ -79,8 +88,13 @@ fn finish(rest: Rest) -> () fails SyntaxError {
       fail SyntaxError(message: "expected the end of the line", offset: after.offset)
     }
     tail = next_content(after)
-    if tail.chars != [] {
+    if is_marker(tail, ".") {
+      # A document can end with more than one `...`.
+      finish(tail)
+    } else if tail.chars != [] {
       fail SyntaxError(message: "more than one document is not supported", offset: tail.offset)
+    } else {
+      ()
     }
   } else if rest.chars != [] {
     fail SyntaxError(message: "expected the end of input", offset: rest.offset)
@@ -143,7 +157,8 @@ fn next_content(rest: Rest) -> Rest fails SyntaxError {
 }
 
 # From the start of a line, the first content of this or a following line, skipping blank lines
-# and comments. Its column is the indentation.
+# and comments. Its column is the indentation. It calls itself and not `next_content`: only a tail
+# call to the function itself is sure not to use the stack, and there can be any number of lines.
 fn content(rest: Rest) -> Rest fails SyntaxError {
   rest.chars match {
     [" ", ..] -> content(advance(rest, 1))
@@ -154,9 +169,9 @@ fn content(rest: Rest) -> Rest fails SyntaxError {
       }
       content(after)
     }
-    ["#", ..] -> next_content(to_line_end(rest))
+    ["#", ..] -> content(past_line_end(to_line_end(rest)))
     []        -> rest
-    _         -> if at_line_end(rest) { next_content(rest) } else { rest }
+    _         -> if at_line_end(rest) { content(past_line_end(rest)) } else { rest }
   }
 }
 
@@ -243,7 +258,7 @@ fn value(scalar: Scalar, at: Rest) -> Dynamic fails SyntaxError {
 fn scalar(rest: Rest, flow: Bool) -> (Scalar, Rest) fails SyntaxError {
   rest.chars match {
     ["\"", ..] -> {
-      (s, after) = double_quoted(advance(rest, 1), [])
+      (s, after) = double_quoted(advance(rest, 1), [], 0)
       (Quoted(s), after)
     }
     ["'", ..] -> {
@@ -313,27 +328,31 @@ fn single_quoted(rest: Rest, reversed: List[String]) -> (String, Rest) fails Syn
   }
 }
 
-# After the opening `"`.
-fn double_quoted(rest: Rest, reversed: List[String]) -> (String, Rest) fails SyntaxError {
+# After the opening `"`. `spaces` is how many characters at the head of `reversed` are spaces and
+# tabs written as they are. A line break drops them, but not the ones written as escapes.
+fn double_quoted(rest: Rest, reversed: List[String], spaces: Int) -> (String, Rest)
+  fails SyntaxError {
   rest.chars match {
     ["\"", ..] -> (reversed.reverse().join(""), advance(rest, 1))
     ["\\", ..more] -> {
       after_slash = advance(rest, 1)
       if at_line_end(after_slash) {
         # An escaped line break joins the lines without a space.
-        double_quoted(skip_spaces(past_line_end(after_slash)), reversed)
+        (count, next) = empty_lines(skip_spaces(past_line_end(after_slash)), 0)
+        double_quoted(next, breaks(count, reversed), 0)
       } else {
         (c, after) = escaped(after_slash)
-        double_quoted(after, [c, ..reversed])
+        double_quoted(after, [c, ..reversed], 0)
       }
     }
     []         -> fail SyntaxError(message: "unterminated string", offset: rest.offset)
     [c, ..] -> {
       if at_line_end(rest) {
-        (folded, after) = fold(rest, drop_spaces(reversed))
-        double_quoted(after, folded)
+        (folded, after) = fold(rest, reversed.drop(spaces))
+        double_quoted(after, folded, 0)
       } else {
-        double_quoted(advance(rest, 1), [c, ..reversed])
+        count = if c == " " || c == "\t" { spaces + 1 } else { 0 }
+        double_quoted(advance(rest, 1), [c, ..reversed], count)
       }
     }
   }
@@ -458,7 +477,8 @@ fn entry(rest: Rest, indent: Int, is_key: Bool) -> (Dynamic, Rest) fails SyntaxE
   }
 }
 
-# A block mapping at column `indent`, after the `:` of its key `key` at `at`.
+# A block mapping at column `indent`, after the `:` of its key `key` at `at`. It calls itself for
+# the next key, for the reason `content` does.
 fn mapping(
   at: Rest,
   indent: Int,
@@ -477,11 +497,13 @@ fn mapping(
   } else if next.column > indent {
     fail SyntaxError(message: "unexpected indentation", offset: next.offset)
   } else {
-    next_key(next, added)
+    (following, after) = key_at(next)
+    mapping(next, indent, following, after, added)
   }
 }
 
-fn next_key(at: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest) fails SyntaxError {
+# The key at `at`, the first content of a line, and the rest after its `:`.
+fn key_at(at: Rest) -> (String, Rest) fails SyntaxError {
   (scalar, after) = at.chars match {
     ["-", ..more] if is_break(more) -> fail SyntaxError(
       message: "expected a key",
@@ -501,7 +523,7 @@ fn next_key(at: Rest, fields: Map[String, Dynamic]) -> (Dynamic, Rest) fails Syn
   if !is_colon(colon.chars) {
     fail SyntaxError(message: "expected `:`", offset: colon.offset)
   }
-  mapping(at, at.column, key(scalar), advance(colon, 1), fields)
+  (key(scalar), advance(colon, 1))
 }
 
 # A literal (`|`) or folded (`>`) block scalar whose indicator is at `rest`. Its lines are

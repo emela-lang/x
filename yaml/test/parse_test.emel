@@ -23,6 +23,13 @@ fn reads_scalars_by_the_core_schema() {
   assert Lib.parse("+3") == number(3)
   assert Lib.parse("0x1F") == number(31)
   assert Lib.parse("0o17") == number(15)
+  assert Lib.parse("0x0000000000000001F") == number(31)
+  assert Lib.parse("0o0000000000000000000017") == number(15)
+  assert Lib.parse("0x7FFFFFFFFFFFFFFF") == Dynamic.Number(Number.from_int64(9223372036854775807))
+  assert Lib.parse("0x8000000000000000") == Text("0x8000000000000000")
+  assert Lib.parse("0o777777777777777777777")
+    == Dynamic.Number(Number.from_int64(9223372036854775807))
+  assert Lib.parse("0o1000000000000000000000") == Text("0o1000000000000000000000")
   assert Lib.parse("1.5e3") == number(1500)
   assert Lib.parse(".5") == Dynamic.Number(Number.parse("0.5"))
   assert Lib.parse("2.") == number(2)
@@ -43,6 +50,20 @@ fn reads_quoted_scalars() {
   assert Lib.parse("\"a\n  b\n\n  c\"") == Text("a b\nc")
   assert Lib.parse("'a  \n  b'") == Text("a b")
   assert Lib.parse("\"a\\\n   b\"") == Text("ab")
+}
+
+@test
+fn keeps_escaped_whitespace_at_the_end_of_a_line() {
+  assert Lib.parse("\"a\\t\n  b\"") == Text("a\t b")
+  assert Lib.parse("\"a\\t  \n  b\"") == Text("a\t b")
+  assert Lib.parse("\"a\\ \n\n  b\"") == Text("a \nb")
+  assert Lib.parse("\"a \t\n  b\"") == Text("a b")
+}
+
+@test
+fn reads_empty_lines_after_an_escaped_line_break() {
+  assert Lib.parse("\"a \\\n\n  b\"") == Text("a \nb")
+  assert Lib.parse("\"a\\\n \n\n  b\"") == Text("a\n\nb")
 }
 
 @test
@@ -100,7 +121,29 @@ fn reads_document_markers() {
   assert Lib.parse("---\na: 1\n...\n") == object([("a", number(1))])
   assert Lib.parse("--- 1") == number(1)
   assert Lib.parse("---\n") == Null
+  assert Lib.parse("...\n") == Null
+  assert Lib.parse("# a\n...\n") == Null
+  assert Lib.parse("---\n...\n") == Null
+  assert Lib.parse("a: 1\n...\n# end\n...\n") == object([("a", number(1))])
   assert Lib.parse("a: 1\r\nb: 2\r\n") == object([("a", number(1)), ("b", number(2))])
+}
+
+@test
+fn skips_a_byte_order_mark_at_the_start() {
+  assert Lib.parse("\u{feff}a: 1\nb: 2\n") == object([("a", number(1)), ("b", number(2))])
+  assert Lib.parse("\u{feff}---\n- 1\n") == Items([number(1)])
+  assert Lib.parse("\u{feff}") == Null
+  assert failure("\u{feff}a: *x") == ("aliases are not supported", 4)
+}
+
+@test
+fn reads_thousands_of_lines() {
+  each = List.range(0, 4000)
+  assert Lib.parse(each.map(|i| "k#{i}: #{i}\n").join(""))
+    == object(each.map(|i| ("k#{i}", number(i))))
+  assert Lib.parse("#{each.map(|_| "\n").join("")}a: 1") == object([("a", number(1))])
+  assert Lib.parse("#{each.map(|_| "# c\n").join("")}a: 1") == object([("a", number(1))])
+  assert Lib.parse("#{each.map(|_| "\t\n").join("")}a: 1") == object([("a", number(1))])
 }
 
 fn failure(s: String) -> (String, Int) {
@@ -120,6 +163,8 @@ fn reports_where_it_fails() {
   assert failure("%YAML 1.2\n---\na") == ("directives are not supported", 0)
   assert failure("? a\n: b") == ("complex keys are not supported", 0)
   assert failure("a: 1\n---\nb: 2") == ("more than one document is not supported", 5)
+  assert failure("---\n---\n") == ("more than one document is not supported", 4)
+  assert failure("a: 1\n...\n...\nb: 2\n") == ("more than one document is not supported", 13)
   assert failure("a: 1\na: 2") == ("repeated key: a", 5)
   assert failure("{a: 1, a: 2}") == ("repeated key: a", 7)
   assert failure("a: 1\n  b: 2") == ("unexpected indentation", 7)
