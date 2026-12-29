@@ -20,7 +20,7 @@ import Udp
 import Udp.{SystemUdp}
 
 fn main() {
-  with Process, SystemUdp {
+  with Process(), SystemUdp() {
     console <- Console
     Udp.with_socket("127.0.0.1", 0, Udp.options(), |server| {
       Udp.with_socket("127.0.0.1", 0, Udp.options(), |client| {

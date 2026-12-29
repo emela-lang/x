@@ -44,7 +44,7 @@ fn a_question_is_asked_again_until_it_is_answered() {
       Lib.with_test_network(|passing| if passing.index < 2 { Lost } else { Arrives }, || {
         Lib.with_socket("10.0.0.2", 9000, Lib.options(), |server| {
           Lib.with_socket("10.0.0.1", 0, Lib.options(), |client| {
-            with tasks = Task.Group {
+            with tasks = Task.Group() {
               tasks.start(|| {
                 asked = server.receive()
                 server.send(text("pong"), asked.from)
@@ -288,7 +288,7 @@ fn a_receive_interrupted_as_the_datagram_arrives_leaves_it() {
         [0].append(List.range(960, 1010)).each(|calls| {
           Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
             with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
-              with tasks = Task.Group {
+              with tasks = Task.Group() {
                 tasks.start(|| {
                   pass_time(calls)
                   _ = begun.try_offer(())

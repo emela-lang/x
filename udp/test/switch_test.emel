@@ -32,7 +32,7 @@ fn spend(n: Int) -> () uses { Step } {
 fn interrupted_after[E, R](n: Int, body: fn() -> () fails E uses { R }) -> ()
   fails E
   uses { Step, Async, R } {
-  with begun = Deferred, tasks = Task.Group {
+  with begun = Deferred(), tasks = Task.Group() {
     tasks.start(|| {
       spend(n)
       begun.complete(())
@@ -70,7 +70,7 @@ fn noticed[A, E, R](
 ) -> Option[A]
   fails E
   uses { Clock, Step, Async, R } {
-  with begun = Deferred, tasks = Task.Group {
+  with begun = Deferred(), tasks = Task.Group() {
     waiting = tasks.start(|| {
       Task.timeout(300, || {
         spend(n)

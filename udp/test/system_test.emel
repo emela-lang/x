@@ -12,7 +12,7 @@ fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
 fn on_system[E](body: fn() -> () fails E uses { Clock, Udp, Async, ProcessHost }) -> ()
   fails E
   uses { Async, ProcessHost } {
-  with SystemClock, SystemUdp { body() }
+  with SystemClock, SystemUdp() { body() }
 }
 
 @test

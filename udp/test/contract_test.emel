@@ -30,7 +30,7 @@ fn on_both[E](body: fn() -> () fails E uses { Clock, Udp, Async, ProcessHost }) 
   fails E
   uses { Async, ProcessHost } {
   with SystemClock {
-    with SystemUdp { body() }
+    with SystemUdp() { body() }
     Lib.with_test_network(|_| Arrives, body)
   }
 }
@@ -204,7 +204,7 @@ fn an_unknown_name_is_an_error() {
 
 @test
 fn a_name_that_is_too_long_is_not_found() {
-  with SystemUdp {
+  with SystemUdp() {
     long = List.range(0, 300).map(|_| "a").join("")
     missing = Lib.with_socket(
       "127.0.0.1",
@@ -220,7 +220,7 @@ fn a_name_that_is_too_long_is_not_found() {
 
 @test
 fn the_number_of_a_missing_interface_is_an_unavailable_address() {
-  with SystemUdp {
+  with SystemUdp() {
     missing = "fe80::1%4000000000"
     here = Lib.with_socket(missing, 0, Lib.options(), |_| "") escape {
       Lib.AddressUnavailable(host:, ..) -> host
@@ -312,8 +312,8 @@ fn no_datagram_is_lost_to_timeouts_that_race_with_it() {
 
 @test
 fn a_socket_of_another_handler_is_a_defect() {
-  with SystemUdp {
-    stale = with SystemUdp { Lib.bind("127.0.0.1", 0) }
+  with SystemUdp() {
+    stale = with SystemUdp() { Lib.bind("127.0.0.1", 0) }
     Exit.attempt(|| stale.receive()) match {
       Success(_) -> panic("received from a stale socket")
       Failure(cause) -> {
@@ -444,7 +444,7 @@ fn an_invalid_zone_or_unicast_group_is_rejected() {
 
 @test
 fn a_name_that_no_interface_has_is_rejected() {
-  with SystemUdp {
+  with SystemUdp() {
     ["::1%+1", "::1%-1", "::1%zone|bad"].each(|host| {
       refused = Lib.with_socket(host, 0, Lib.options(), |_| False) escape {
         InvalidAddress(..) -> True
@@ -490,7 +490,7 @@ fn a_closed_socket_cannot_touch_another_socket() {
 
 @test
 fn real_and_test_sockets_cannot_be_mixed() {
-  with SystemUdp {
+  with SystemUdp() {
     real = Lib.bind("127.0.0.1", 0)
     test = Lib.with_test_network(|_| Arrives, || {
       fake = Lib.bind("127.0.0.1", 0)
@@ -513,7 +513,7 @@ fn interrupting_a_receiver_leaves_other_receivers_waiting() {
   on_both(|| {
     clock <- Clock
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
-      with tasks = Task.Group {
+      with tasks = Task.Group() {
         first = tasks.start(|| Task.timeout(10, || sock.receive()))
         second = tasks.start(|| Task.timeout(2000, || sock.receive().data))
         assert first.join() == None

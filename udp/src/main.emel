@@ -7,7 +7,7 @@ import Lib
 import Lib.{SystemUdp}
 
 fn main() {
-  with Process, SystemUdp {
+  with Process(), SystemUdp() {
     console <- Console
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |server| {
       Lib.with_socket("127.0.0.1", 0, Lib.options(), |client| {

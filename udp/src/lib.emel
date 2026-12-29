@@ -693,7 +693,7 @@ fn checkpoint() -> () uses { Async } {
 ## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
 ## all of them look again.
 fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Network], Async } {
-  with _waiting = Waiting {
+  with _waiting = Waiting() {
     # The call of this function may switch to another fiber, whose change found nobody waiting.
     if version() == seen {
       changes.take() escape {
