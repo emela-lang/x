@@ -11,7 +11,9 @@ fn new_id() -> String uses { Clock, Random } {
   Uuid.v7().to_string()
 }
 
-Uuid.parse("0190a5c8-5f3e-7b2d-9c4a-1e2f3a4b5c6d") # fails ParseError if not a UUID
+fn known_id() {
+  Uuid.parse("0190a5c8-5f3e-7b2d-9c4a-1e2f3a4b5c6d") # fails ParseError if not a UUID
+}
 ```
 
 ## 仕組み

@@ -1,12 +1,21 @@
 # Env from a `.env` file, under the environment of the process.
 #
 # ```emela
+# import Std.Dynamic.{Decode}
 # import Std.Process.{Process}
+# import Std.Shape.{Shaped}
 # import Config
 # import Config.DotEnv.{DotEnv}
 #
-# with Process {
-#   with DotEnv(path: ".env") { Config.load("APP_") }
+# type AppConfig(port: Int) derive Shaped, Decode
+#
+# pub fn main() {
+#   with Process {
+#     with DotEnv(path: ".env") {
+#       config: AppConfig = Config.load("APP_")
+#       dbg(config.port)
+#     }
+#   }
 # }
 # ```
 #
