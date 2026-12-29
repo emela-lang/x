@@ -65,9 +65,12 @@ pub effect Sql {
 ## A database that keeps a transaction open between statements. Use it through `transaction`.
 ##
 ## For each successful `begin`, `transaction` ends with a successful `commit` or one call to
-## `rollback`. If `commit` fails, it calls `rollback` even if the database has already closed the
-## transaction. A handler shared by several tasks must not let another task begin a transaction
-## on that connection until it has handled that `rollback`.
+## `rollback`. It calls `rollback` even if the database has already closed the transaction, as it
+## can when a statement or `commit` fails. A handler shared by several tasks must not let another
+## task begin a transaction on that connection until it has handled that `rollback`.
+##
+## The task is not interrupted during `rollback`, so a handler that waits for its database there
+## has to give up by itself.
 pub effect Transaction {
   suspend fn begin() -> () fails SqlError
   suspend fn commit() -> () fails SqlError
@@ -129,52 +132,65 @@ pub fn scalar_params(statement: Statement) -> List[Dynamic] {
 ## If the task is interrupted during `body` or the commit, `transaction` calls `rollback` and
 ## discards any SqlError it gives.
 ##
-## If `rollback` fails or is interrupted, the transaction may still be open. Do not use that
-## connection again. End the `with` that opened it.
+## Nothing interrupts a rollback: a task that is interrupted meanwhile, by a `Task.timeout` around
+## `transaction` for example, ends when the rollback has ended. If `rollback` fails, the transaction
+## may still be open. Do not use that connection again. End the `with` that opened it.
 ##
 ## Transactions do not nest: what `begin` does inside another is up to the handler.
 pub fn transaction[A, E, R](body: fn() -> A fails E uses { Sql, R }) -> A
   fails SqlError | E
   uses { Sql, Transaction, R } {
-  tx <- Transaction
-  tx.begin()
-  (result, _) = State.run(Pending(rollback: True), || {
-    with cleanup = RollbackOnExit {
-      Exit.attempt(body) match {
-        Success(value) -> {
+  (result, after) = State.run(Progress(open: False, refusal: None), || {
+    # Open before `begin`: a task can be interrupted wherever it calls what can suspend, also
+    # between two calls. It cannot be between the end of a call and `opened` or `closed`.
+    with progress = RollbackOnExit {
+      tx <- Transaction
+      tx.begin()
+      progress.opened()
+      result = Exit.attempt(body)
+      result match {
+        Success(_) -> {
           tx.commit()
-          cleanup.dismiss()
-          value
+          progress.closed()
         }
-        Failure(cause) -> {
-          # Do not retry a rollback that fails or is interrupted.
-          cleanup.dismiss()
-          tx.rollback()
-          cause.raise()
-        }
+        Failure(_) -> ()
       }
+      result
     }
   })
-  result
+  (result, after.refusal) match {
+    (Success(value), _)         -> value
+    (Failure(_), Some(refusal)) -> fail SqlError(message: refusal)
+    (Failure(cause), None)      -> cause.raise()
+  }
 }
 
-# Keep the state of the cleanup separate from any State used by `body`.
-type Pending(rollback: Bool)
+# Whether the transaction is open, and why the database refused to roll it back. The type keeps
+# this apart from any State used by `body`.
+type Progress(open: Bool, refusal: Option[String])
 
-effect Cleanup {
-  fn dismiss() -> ()
+effect Ending {
+  fn opened() -> ()
+  fn closed() -> ()
 }
 
-handler RollbackOnExit: Cleanup {
-  fn dismiss() {
-    pending <- State[Pending]
-    pending.set(Pending(rollback: False))
+# Rolls the transaction back if it is still open when the `with` ends, however it ends.
+handler RollbackOnExit: Ending {
+  fn opened() {
+    progress <- State[Progress]
+    progress.set(Progress(open: True, refusal: None))
+  }
+  fn closed() {
+    progress <- State[Progress]
+    progress.set(Progress(open: False, refusal: None))
   }
   release {
-    pending <- State[Pending]
-    if pending.get().rollback {
+    progress <- State[Progress]
+    if progress.get().open {
       tx <- Transaction
-      tx.rollback() escape { SqlError(..) -> () }
+      tx.rollback() escape {
+        SqlError(message:) -> progress.set(Progress(open: True, refusal: Some(message)))
+      }
     }
   }
 }
