@@ -144,8 +144,8 @@ pub fn with_group(options: Options, group: String, through: String) -> Options {
   }
 }
 
-## Sends multicast through the network where this machine has the address `through`. If that fails,
-## the error has `through` as its `host`.
+## Sends multicast through the network where this machine has the address `through`. `bind` fails
+## with InvalidAddress or AddressUnavailable, with `through` as the `host`, if there is none.
 pub fn with_multicast_from(options: Options, through: String) -> Options {
   Options(multicast_from: through, ..options)
 }
@@ -448,6 +448,9 @@ fn validate_name(host: String, port: Int) -> () fails InvalidAddress | HostNotFo
   if port < 1 || port > 65535 { fail InvalidAddress(host:, port:) }
   if host == "" || String.contains(host, "\u{0}") { fail HostNotFound(host:) }
   if String.contains(host, "%") && !is_numeric(host) { fail HostNotFound(host:) }
+  # The system would read `010.0.0.1` or `10.1` as an address. No name has only numbers.
+  numbers = host.code_points().all(|c| c == 46 || (c >= 48 && c <= 57))
+  if numbers && !is_ipv4(host) { fail HostNotFound(host:) }
 }
 
 fn validate_send(data: Bytes, to: Address) -> () fails InvalidAddress | DatagramTooLarge {
@@ -482,7 +485,8 @@ fn open(registry: Registry, owner: Int64, host: String, port: Int, options: Opti
     host_wait_bound(registry, slot)
     code = host_opened(registry, slot)
     if code < 0 {
-      raise_open(-code, "set multicast interface", options.multicast_from, port)
+      through = options.multicast_from
+      raise_open(-code, "set multicast interface #{through}", through, port)
     } else {
       raise_open(code, "bind", host, port)
     }
@@ -514,6 +518,19 @@ fn next_datagram(registry: Registry, slot: Int, serial: Int64) -> Datagram
   }
 }
 
+# What `host_resolve` gave: how it ended, and the text after the first `|`. The name of an interface
+# may contain another.
+fn outcome(answer: String) -> (String, String) {
+  parts = answer.split("|")
+  (parts.head().or(""), String.join(parts.drop(1), "|"))
+}
+
+@test
+fn the_text_of_an_outcome_may_contain_a_bar() {
+  assert outcome("found|fe80::1%lab|edge") == ("found", "fe80::1%lab|edge")
+  assert outcome("closed|") == ("closed", "")
+}
+
 ## Stops with a defect if `socket` was opened by another handler.
 fn check_owner(socket: Socket, id: Int64) -> () {
   if socket.owner != id {
@@ -538,13 +555,12 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
     check_owner(socket, self.id)
     validate_name(host, port)
     name = local_name(socket, host)
-    answer = host_resolve(self.registry, socket.slot, socket.serial, name) |> String.split("|")
-    rest = answer.get(1).or("")
-    answer.head() match {
-      Some("found")   -> resume(Address(host: normalized(rest), port:))
-      Some("missing") -> fail HostNotFound(host:)
-      Some("closed")  -> fail SocketClosed
-      _               -> fail UdpFailure(message: "resolve failed: #{rest}")
+    (kind, text) = outcome(host_resolve(self.registry, socket.slot, socket.serial, name))
+    kind match {
+      "found"   -> resume(Address(host: normalized(text), port:))
+      "missing" -> fail HostNotFound(host:)
+      "closed"  -> fail SocketClosed
+      _         -> fail UdpFailure(message: "resolve failed: #{text}")
     }
   }
 

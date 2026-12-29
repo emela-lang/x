@@ -364,18 +364,26 @@ fn invalid_literals_are_not_accepted_as_addresses() {
 }
 
 @test
-fn send_rejects_leading_zeros() {
+fn numbers_that_are_no_address_are_refused() {
   on_both(|| {
     sock = Lib.bind("::", 0)
     sock.send(Bytes.empty(), Address(host: "127.0.0.1", port: sock.address().port))
-    ["010.0.0.1", "::ffff:010.0.0.1", "127.0.0.01", "127.0.0.1\u{0}x"].each(|host| {
+    numbers = ["010.0.0.1", "::ffff:010.0.0.1", "127.0.0.01", "127.1", "127.0.0.1.", "2130706433"]
+    numbers.each(|host| {
       refused = {
         sock.send(Bytes.empty(), Address(host:, port: 9))
         False
       } escape {
         InvalidAddress(host: bad, port: 9) -> bad == host
       }
-      assert refused
+      assert (host, refused) == (host, True)
+      missing = {
+        _ = sock.resolve(host, 9)
+        False
+      } escape {
+        HostNotFound(host: bad) -> bad == host
+      }
+      assert (host, missing) == (host, True)
     })
   })
 }

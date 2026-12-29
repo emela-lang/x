@@ -91,7 +91,7 @@ function familyOf(host) {
   return net.isIPv6(host.slice(0, at)) ? 6 : 0;
 }
 
-/** What `named` gives for the number of an interface that does not exist. */
+/** What is found for the number of an interface that does not exist. */
 const NO_SUCH_INDEX = Symbol();
 
 function interfaces() {
@@ -103,29 +103,46 @@ function interfaces() {
   }
 }
 
-/** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number.
- * Gives `host` with the name, NO_SUCH_INDEX, or undefined when there is no such name. Digits are
- * always a number, even if they are also the name of an interface. */
-function named(host) {
-  const at = host.indexOf("%");
-  if (at === -1 || process.platform === "win32") return host;
-  const zone = host.slice(at + 1);
+const isNumber = (zone) => /^[0-9]+$/.test(zone);
+
+/** Whether an address that this library gives can have `name` as its zone: any other name of an
+ * interface could be read as something else. The same rule is in udp.c. */
+const isZone = (name) => /^[\w.-]+$/.test(name) && !isNumber(name);
+
+const indexOf = (addresses) => addresses?.find((a) => a.scopeid > 0)?.scopeid;
+
+/** The name and the number of the interface that `zone` means, the number only if it is known.
+ * NO_SUCH_INDEX, or undefined when there is no such name. Digits are always a number, even if they
+ * are also the name of an interface. */
+function interfaceOf(zone) {
   const all = interfaces();
-  if (!/^[0-9]+$/.test(zone)) return Object.hasOwn(all, zone) ? host : undefined;
+  if (!isNumber(zone)) return Object.hasOwn(all, zone) ? { name: zone, index: indexOf(all[zone]) } : undefined;
   const index = Number(zone);
-  const found = Object.keys(all).find((name) => all[name].some((a) => a.scopeid === index));
-  return found === undefined ? NO_SUCH_INDEX : host.slice(0, at + 1) + found;
+  const name = Object.keys(all).find((name) => all[name].some((a) => a.scopeid === index));
+  return name === undefined ? NO_SUCH_INDEX : { name, index };
 }
 
-/** `host`, whose zone is the name of an interface, as this library gives it: with the number
- * instead of a name that could be read as something else. The same rule is in udp.c. */
-function zoned(host) {
+/** `host` with what `write` gives for the interface of its zone, NO_SUCH_INDEX, or undefined when
+ * there is no such name. Windows writes every zone as a number, which is taken as it is. */
+function withZone(host, write) {
   const at = host.indexOf("%");
-  if (at === -1 || /^(?=.*[^0-9])[\w.-]+$/.test(host.slice(at + 1))) return host;
-  const all = interfaces();
-  const zone = host.slice(at + 1);
-  const index = Object.hasOwn(all, zone) ? all[zone].find((a) => a.scopeid > 0)?.scopeid : undefined;
-  return index === undefined ? host : host.slice(0, at + 1) + index;
+  if (at === -1 || process.platform === "win32") return host;
+  const found = interfaceOf(host.slice(at + 1));
+  return typeof found === "object" ? host.slice(0, at + 1) + write(found) : found;
+}
+
+/** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number. */
+const named = (host) => withZone(host, ({ name }) => name);
+
+/** The address of a sender as this library gives it. Its zone is the name of an interface. */
+function sender(address) {
+  const at = address.indexOf("%");
+  const zone = address.slice(at + 1);
+  if (at === -1 || process.platform === "win32" || isZone(zone)) return address;
+  const index = indexOf(interfaces()[zone]);
+  if (index !== undefined) return address.slice(0, at + 1) + index;
+  // As a zone, a name of digits would be the number of another interface.
+  return isNumber(zone) ? address.slice(0, at) : address;
 }
 
 const find = (registry, slot, serial) => {
@@ -305,7 +322,7 @@ export function abandon(registry, slot) {
 /** An address as `resolve` and the test network write it: IPv4 on an IPv6 socket as IPv4, and no
  * IPv4 notation in any other IPv6 address (`::0.1.0.2` is `::1:2`). */
 function plain(address) {
-  if (address.includes("%")) return zoned(address);
+  if (address.includes("%")) return sender(address);
   const parts = /^::(ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
   if (parts === null) return address;
   if (parts[1] !== undefined) return address.slice(7);
@@ -401,8 +418,8 @@ export function resolve(registry, slot, serial, host) {
   const family = familyOf(host);
   if (family === 4) return `found|${host}`;
   if (family === 6 && s.six) {
-    const at = named(host);
-    if (at !== undefined) return `found|${at === NO_SUCH_INDEX ? host : zoned(at)}`;
+    const at = withZone(host, ({ name, index }) => (isZone(name) ? name : (index ?? name)));
+    if (at !== undefined) return `found|${at === NO_SUCH_INDEX ? host : at}`;
   }
   if (host.includes(":") || host.includes("%")) return "missing|";
   return new Promise((done) => {
