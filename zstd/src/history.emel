@@ -34,13 +34,15 @@ pub fn add(h: History, block: Bytes) -> History {
 }
 
 # Join neighbours of the same level. Each join takes one tree off the list. To keep little
-# blocks from taking much more space than their bytes, copy them together once, at 256 blocks.
+# blocks from taking much more space than their bytes, copy them together: at 256 blocks, and when
+# they come to more than half of 32768 bytes.
 fn join(parts: List[Part], part: Part, end: Int) -> List[Part] {
   parts match {
     [before, ..rest] where before.level == part.level -> {
       level = part.level + 1
       pair = Pair(at: part.start, left: before.tree, right: part.tree)
-      tree = if level == 8 && end - before.start <= 32768 {
+      size = end - before.start
+      tree = if size <= 32768 && (level == 8 || size > 16384) {
         Leaf(Bytes.concat(pieces(pair, [])))
       } else {
         pair
@@ -105,7 +107,7 @@ fn adding_one_byte_at_a_time() {
       }
     }
   }
-  assert total <= 2 * h.size()
+  assert total <= 3 * h.size()
   assert h.size() == 32768
   wrong = [0, 1, 255, 256, 257, 8191, 8192, 20000, 32767].filter(|n| {
     (data, start) = h.piece(n)
@@ -113,4 +115,19 @@ fn adding_one_byte_at_a_time() {
   })
   assert wrong == []
   assert h.to_bytes().slice(32512, 32768) == h.to_bytes().slice(0, 256)
+}
+
+@test
+fn blocks_of_any_size_come_in_large_pieces() {
+  List.range(0, 16).map(|n| Int.shift_left(1, n)).flat_map(|n| [n, n + 1]).each(|size| {
+    block = Bytes.concat(List.range(0, size).filter_map(|n| Bytes.from_list([n % 256])))
+    # All of them are in one tree.
+    count = loop half(n: 262144) {
+      if n > 262144 / size { half(n / 2) } else { n }
+    }
+    h = List.range(0, count).fold(empty(), |h, _| add(h, block))
+    assert h.size() == count * size
+    number = h.parts.fold(from: [], f: |acc, part| pieces(part.tree, acc)).length()
+    assert (size, number <= 16) == (size, True)
+  })
 }

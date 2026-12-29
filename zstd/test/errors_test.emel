@@ -85,6 +85,8 @@ fn headers_and_sizes_that_break_a_rule_are_malformed() {
   cases = [
     (frame_with("28 00 05", [raw("hello", True)]), "the header has a reserved bit set", 4),
     (frame([block(3, 1, text("a"), True)]), "a block has the reserved type 3", 6),
+    (frame([block(3, 1, Bytes.empty(), True)]), "a block has the reserved type 3", 6),
+    (frame([block(0, 131073, text("a"), True)]), "a block has more than 131072 bytes", 6),
     (frame([rle("a", 131073, True)]), "a block has more than 131072 bytes", 6),
     (
       frame_with("00 00", [block(0, 1025, repeated("a", 1025), True)]),

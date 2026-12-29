@@ -79,6 +79,10 @@ const MOST_BLOCK: Int = 131072
 
 ## `data` as one Zstandard frame, which has the size and a checksum of the data. The result depends
 ## only on the data and the level.
+##
+## Data that gets no smaller takes 3 bytes more for each block of 128 KiB, and up to 14 more. When
+## that is 2^31 bytes or more, which no Bytes can hold, `compress` is a defect. It takes more than
+## 2,147,434,481 bytes of data for that.
 pub fn compress(data: Bytes, level: Level) -> Bytes {
   effort = level match {
     Fast    -> Effort(tries: 1, waits: 0, enough: 32, patience: 32)
@@ -100,7 +104,24 @@ fn write_frame(data: Bytes, effort: Effort) -> Bytes {
     start,
     [write_header(data.size())],
   )
-  Bytes.concat([to_little_endian(checksum, 4), ..parts].reverse())
+  all = [to_little_endian(checksum, 4), ..parts]
+  if sum(all.map(Bytes.size)).is_none() {
+    panic("x/zstd: the compressed data has 2^31 bytes or more")
+  }
+  Bytes.concat(all.reverse())
+}
+
+# The sum of `sizes`, or None when it is more than the largest Int.
+fn sum(sizes: List[Int]) -> Option[Int] {
+  sizes.fold(Some(0), |total, size| total.and_then(|n| Int.checked_add(n, size)))
+}
+
+@test
+fn the_largest_data_that_does_not_get_smaller() {
+  # The header, 16383 whole blocks, the last one and the checksum.
+  sizes = |last: Int| [10, ..List.range(0, 16383).flat_map(|_| [3, 131072])].append([3, last, 4])
+  assert sum(sizes(81905)) == Some(2_147_483_647)
+  assert sum(sizes(81906)) == None
 }
 
 # The header of a frame with `size` bytes and a checksum (3.1.1.1).
@@ -208,7 +229,9 @@ fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List
       fail Truncated(offset: at)
     }
     (content, end) = frame(data, at, limit, left)
-    frames(data, end, limit, left - content.size(), [content, ..acc])
+    # There can be any number of empty frames.
+    acc = if content.is_empty() { acc } else { [content, ..acc] }
+    frames(data, end, limit, left - content.size(), acc)
   } else if magic.get(0).or(0) / 16 == 5
     && magic.slice(1, 4) == SKIPPABLE.slice(0, magic.size() - 1) {
     body = checked_end(at, 8, data.size(), at)
@@ -312,21 +335,22 @@ fn blocks(
   head = little_endian(data, at, 3)
   kind = Int.bit_and(head / 2, 3)
   size = head / 8
-  end = checked_end(body, if kind == 1 { 1 } else { size }, data.size(), start)
   most = Int.min(header.window, MOST_BLOCK)
+  if kind == 3 {
+    fail Malformed(message: "a block has the reserved type 3", offset: at)
+  }
   if size > most {
     fail Malformed(message: "a block has more than #{most} bytes", offset: at)
   }
+  end = checked_end(body, if kind == 1 { 1 } else { size }, data.size(), start)
   (block, memory) = if kind == 0 {
     (data.slice(body, end), memory)
   } else if kind == 1 {
     (repeat(data.slice(body, end), size), memory)
-  } else if kind == 2 {
+  } else {
     Block.decode(data, body, end, most, header.window, history, memory) escape {
       Damaged(message:) -> fail Malformed(message:, offset: at)
     }
-  } else {
-    fail Malformed(message: "a block has the reserved type 3", offset: at)
   }
   if block.size() > header.size.or(left) - history.size() {
     header.size match {
