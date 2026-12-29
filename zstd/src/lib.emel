@@ -206,10 +206,7 @@ pub fn decompress(data: Bytes, limit: Int) -> Bytes
   fails NotZstd | Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
   # A stream of skippable frames alone has no block at which to check the limit.
   if limit < 0 { fail TooLarge(limit:) }
-  frames(data, 0, limit, limit, []) match {
-    [content] -> content
-    contents  -> Bytes.concat(contents.reverse())
-  }
+  frames(data, 0, limit, limit, History.empty()).to_bytes()
 }
 
 # The end of the next `n` bytes of the frame at `start`.
@@ -218,8 +215,9 @@ fn checked_end(at: Int, n: Int, size: Int, start: Int) -> Int fails Truncated {
   at + n
 }
 
-# The contents of the frames from `at` on, the last one first. `left` is what is left of `limit`.
-fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List[Bytes]
+# Adds the contents of the frames from `at` on to `acc`: there can be any number of little ones.
+# `left` is what is left of `limit`.
+fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: History) -> History
   fails NotZstd | Truncated | Malformed | ChecksumMismatch | DictionaryNeeded | TooLarge {
   magic = data.slice(at, up_to(at, 4, data.size()))
   if at == data.size() && at > 0 {
@@ -229,9 +227,7 @@ fn frames(data: Bytes, at: Int, limit: Int, left: Int, acc: List[Bytes]) -> List
       fail Truncated(offset: at)
     }
     (content, end) = frame(data, at, limit, left)
-    # There can be any number of empty frames.
-    acc = if content.is_empty() { acc } else { [content, ..acc] }
-    frames(data, end, limit, left - content.size(), acc)
+    frames(data, end, limit, left - content.size(), acc.add(content))
   } else if magic.get(0).or(0) / 16 == 5
     && magic.slice(1, 4) == SKIPPABLE.slice(0, magic.size() - 1) {
     body = checked_end(at, 8, data.size(), at)

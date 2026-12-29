@@ -1,5 +1,9 @@
-# What a frame has given so far. A match can copy from anywhere in it. The blocks are kept in
-# trees, the latest tree first. Each has twice as many blocks as the one a level below it.
+# What a frame has given so far. A match can copy from anywhere in it.
+#
+# Little blocks are put together, so that many of them take little more space than their bytes.
+# They wait until they come to 16 KiB, or until a block of that size comes after them, and are
+# then copied into one piece. On the way there, every 256 blocks are copied into one group. So a
+# byte is copied twice at most, and 16 KiB of the history come in two pieces at most.
 
 import Std.Bytes
 import Std.Bytes.{Bytes}
@@ -9,14 +13,25 @@ enum Tree {
   Pair(at: Int, left: Tree, right: Tree)
 }
 
-# `start` is the position of the first byte in the frame.
+# `start` is the position of the first byte in the frame. A tree of the level n has 2^n leaves.
 type Part(start: Int, level: Int, tree: Tree)
 
-## The nonempty blocks of the frame, with at most one tree of each level.
-pub opaque type History(length: Int, parts: List[Part])
+# The size from which on a block is a piece by itself.
+const WHOLE: Int = 16384
+
+## The nonempty blocks of the frame, up to the position `length`. Those before `from` are in
+## `pieces`, then come `groups` and `blocks`. Each list has the latest tree first, and at most one
+## tree of each level.
+pub opaque type History(
+  length: Int,
+  from: Int,
+  pieces: List[Part],
+  groups: List[Part],
+  blocks: List[Part],
+)
 
 pub fn empty() -> History {
-  History(length: 0, parts: [])
+  History(length: 0, from: 0, pieces: [], groups: [], blocks: [])
 }
 
 pub fn size(h: History) -> Int {
@@ -24,30 +39,50 @@ pub fn size(h: History) -> Int {
 }
 
 pub fn add(h: History, block: Bytes) -> History {
+  end = h.length + block.size()
   if block.is_empty() {
     h
+  } else if block.size() >= WHOLE {
+    h = settled(h)
+    History(length: end, from: end, pieces: join(h.pieces, leaf(h.length, block)), ..h)
   } else {
-    end = h.length + block.size()
-    part = Part(start: h.length, level: 0, tree: Leaf(block))
-    History(length: end, parts: join(h.parts, part, end))
+    blocks = join(h.blocks, leaf(h.length, block))
+    h = grouped(History(length: end, blocks:, ..h))
+    if end - h.from >= WHOLE { settled(h) } else { h }
   }
 }
 
-# Join neighbours of the same level. Each join takes one tree off the list. To keep little
-# blocks from taking much more space than their bytes, copy them together: at 256 blocks, and when
-# they come to more than half of 32768 bytes.
-fn join(parts: List[Part], part: Part, end: Int) -> List[Part] {
+# Makes a group of the last blocks when there are 256.
+fn grouped(h: History) -> History {
+  h.blocks match {
+    [Part(start:, level: 8, ..)] -> {
+      group = leaf(start, together(leaves(h.blocks, [])))
+      History(groups: join(h.groups, group), blocks: [], ..h)
+    }
+    _ -> h
+  }
+}
+
+# Makes a piece of what waits.
+fn settled(h: History) -> History {
+  if h.from == h.length {
+    h
+  } else {
+    piece = leaf(h.from, together(leaves(h.groups, leaves(h.blocks, []))))
+    History(from: h.length, pieces: join(h.pieces, piece), groups: [], blocks: [], ..h)
+  }
+}
+
+fn leaf(start: Int, data: Bytes) -> Part {
+  Part(start:, level: 0, tree: Leaf(data))
+}
+
+# Two trees of the same level become one of the next. Each time takes one tree off the list.
+fn join(parts: List[Part], part: Part) -> List[Part] {
   parts match {
     [before, ..rest] where before.level == part.level -> {
-      level = part.level + 1
-      pair = Pair(at: part.start, left: before.tree, right: part.tree)
-      size = end - before.start
-      tree = if size <= 32768 && (level == 8 || size > 16384) {
-        Leaf(Bytes.concat(pieces(pair, [])))
-      } else {
-        pair
-      }
-      join(rest, Part(start: before.start, level:, tree:), end)
+      tree = Pair(at: part.start, left: before.tree, right: part.tree)
+      join(rest, Part(start: before.start, level: part.level + 1, tree:))
     }
     _ -> [part, ..parts]
   }
@@ -56,14 +91,20 @@ fn join(parts: List[Part], part: Part, end: Int) -> List[Part] {
 ## The bytes that `position` is in, and the position of the first of them. `position` is less than
 ## the size.
 pub fn piece(h: History, position: Int) -> (Bytes, Int) {
-  piece_at(h.parts, position)
+  if position < h.from {
+    piece_at(h.pieces, [], position)
+  } else {
+    piece_at(h.blocks, h.groups, position)
+  }
 }
 
-fn piece_at(parts: List[Part], position: Int) -> (Bytes, Int) {
+# `position` is in `parts`, or in `before`, which come before them.
+fn piece_at(parts: List[Part], before: List[Part], position: Int) -> (Bytes, Int) {
   parts match {
-    [] -> panic("a byte outside the history")
+    [] where before.is_empty() -> panic("a byte outside the history")
+    []                         -> piece_at(before, [], position)
     [part, ..rest] -> if position < part.start {
-      piece_at(rest, position)
+      piece_at(rest, before, position)
     } else {
       loop find(tree: part.tree, start: part.start) {
         tree match {
@@ -79,55 +120,119 @@ fn piece_at(parts: List[Part], position: Int) -> (Bytes, Int) {
   }
 }
 
-# The bytes of `tree` before `acc`, in the order they came in.
-fn pieces(tree: Tree, acc: List[Bytes]) -> List[Bytes] {
+# The bytes of `parts` before `acc`, in the order they came in.
+fn leaves(parts: List[Part], acc: List[Bytes]) -> List[Bytes] {
+  parts.fold(from: acc, f: |acc, part| leaves_of(part.tree, acc))
+}
+
+fn leaves_of(tree: Tree, acc: List[Bytes]) -> List[Bytes] {
   tree match {
     Leaf(data)              -> [data, ..acc]
-    Pair(left:, right:, ..) -> pieces(left, pieces(right, acc))
+    Pair(left:, right:, ..) -> leaves_of(left, leaves_of(right, acc))
+  }
+}
+
+fn together(parts: List[Bytes]) -> Bytes {
+  parts match {
+    [one] -> one
+    _     -> Bytes.concat(parts)
   }
 }
 
 pub fn to_bytes(h: History) -> Bytes {
-  Bytes.concat(h.parts.fold(from: [], f: |acc, part| pieces(part.tree, acc)))
+  together(leaves(h.pieces, leaves(h.groups, leaves(h.blocks, []))))
 }
 
-@test
-fn adding_one_byte_at_a_time() {
-  # The bytes 0 to 255 again and again. `total` counts the bytes of the last piece at each step,
-  # which are the ones that were copied to make it.
-  bytes = List.range(0, 256).filter_map(|n| Bytes.from_list([n]))
-  (h, total) = loop go(n: 0, left: [], h: empty(), total: 0) {
-    left match {
-      _ where n == 32768 -> (h, total)
-      []                 -> go(n, bytes, h, total)
-      [one, ..left] -> {
-        next = add(h, one)
-        (last, _) = next.piece(n)
-        go(n + 1, left, next, total + last.size())
-      }
-    }
-  }
-  assert total <= 3 * h.size()
-  assert h.size() == 32768
-  wrong = [0, 1, 255, 256, 257, 8191, 8192, 20000, 32767].filter(|n| {
-    (data, start) = h.piece(n)
-    data.get(n - start) != Some(n % 256)
+# Sizes of blocks: `rounds` times the `runs`, which are how many and how large.
+fn sizes(rounds: Int, runs: List[(Int, Int)]) -> List[Int] {
+  List.range(0, rounds).flat_map(|_| {
+    runs.flat_map(|run| {
+      (number, size) = run
+      List.range(0, number).map(|_| size)
+    })
   })
-  assert wrong == []
-  assert h.to_bytes().slice(32512, 32768) == h.to_bytes().slice(0, 256)
+}
+
+# Adds blocks of these sizes, with the bytes 0 to 255 again and again. Also gives the size of the
+# last piece after each one, all together: the bytes copied to make it, or the block.
+fn made_of(sizes: List[Int]) -> (History, Int) {
+  every = Bytes.concat(List.range(0, 256).filter_map(|n| Bytes.from_list([n])))
+  bytes = Bytes.concat(List.range(0, 300).map(|_| every))
+  sizes.fold(from: (empty(), 0), f: |acc, size| {
+    (h, total) = acc
+    at = h.size()
+    next = h.add(bytes.slice(at % 256, at % 256 + size))
+    (last, _) = next.piece(at)
+    (next, total + last.size())
+  })
+}
+
+fn number_of_leaves(h: History) -> Int {
+  leaves(h.pieces, leaves(h.groups, leaves(h.blocks, []))).length()
 }
 
 @test
-fn blocks_of_any_size_come_in_large_pieces() {
-  List.range(0, 16).map(|n| Int.shift_left(1, n)).flat_map(|n| [n, n + 1]).each(|size| {
-    block = Bytes.concat(List.range(0, size).filter_map(|n| Bytes.from_list([n % 256])))
-    # All of them are in one tree.
-    count = loop half(n: 262144) {
-      if n > 262144 / size { half(n / 2) } else { n }
-    }
-    h = List.range(0, count).fold(empty(), |h, _| add(h, block))
-    assert h.size() == count * size
-    number = h.parts.fold(from: [], f: |acc, part| pieces(part.tree, acc)).length()
-    assert (size, number <= 16) == (size, True)
+fn a_byte_is_copied_twice_at_most() {
+  [
+    (1, [(32768, 1)]),
+    # What is large by itself is not copied for what comes after it.
+    (1, [(1, 16384), (255, 1)]),
+    (8, [(1, 16384), (255, 1)]),
+    (8, [(1, 16383), (2, 1)]),
+    (40, [(1, 100), (1, 5000), (1, 1)]),
+    (2, [(300, 1), (1, 40000)]),
+  ].each(|case| {
+    (rounds, runs) = case
+    (h, total) = made_of(sizes(rounds, runs))
+    assert h.size() == sizes(rounds, runs).fold(from: 0, f: |sum, size| sum + size)
+    assert (case, total <= 3 * h.size()) == (case, True)
+  })
+}
+
+@test
+fn little_blocks_come_in_large_pieces() {
+  same = List.range(0, 16).map(|n| Int.shift_left(1, n)).flat_map(|n| [n, n + 1]).map(
+    |size| (1, [(Int.min(262144 / size, 20000), size)]),
+  )
+  mixed = [
+    (16, [(1, 32769), (255, 1)]),
+    (100, [(1, 16384), (1, 1)]),
+    (10, [(1, 20000), (200, 100)]),
+  ]
+  [same, mixed].flatten().each(|case| {
+    (rounds, runs) = case
+    (h, _) = made_of(sizes(rounds, runs))
+    # At most 63 groups and 255 blocks wait.
+    most = 2 * (h.size() / WHOLE + 1) + 63 + 255
+    assert (case, number_of_leaves(h) <= most) == (case, True)
+  })
+}
+
+@test
+fn a_byte_is_found_at_its_position() {
+  [
+    (1, [(700, 1)]),
+    (1, [(16386, 1)]),
+    (2, [(300, 3), (1, 16384), (300, 5), (1, 40000), (1, 7)]),
+    (6, [(1, 255), (1, 1), (1, 16000)]),
+  ].each(|case| {
+    (rounds, runs) = case
+    (h, _) = made_of(sizes(rounds, runs))
+    (_, ends) = sizes(rounds, runs).fold(from: (0, [0]), f: |acc, size| {
+      (end, ends) = acc
+      (end + size, [end + size, ..ends])
+    })
+    wrong = ends.flat_map(|end| [end - 1, end]).filter(|n| {
+      n >= 0
+        && n < h.size()
+        && {
+          (data, start) = h.piece(n)
+          data.get(n - start) != Some(n % 256)
+        }
+    })
+    assert (case, wrong) == (case, [])
+    all = h.to_bytes()
+    assert all.size() == h.size()
+    assert all.slice(256, h.size()) == all.slice(0, h.size() - 256)
   })
 }

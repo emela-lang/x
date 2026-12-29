@@ -82,3 +82,10 @@ fn many_one_byte_blocks() {
   data = frame([blocks, compressed("00 01 54 000000 01")])
   assert Lib.decompress(data, limit: 32771) == repeated("ab", 16384).append(text("aba"))
 }
+
+@test
+fn many_one_byte_frames() {
+  bytes = List.range(0, 20000).filter_map(|n| Bytes.from_list([n % 251]))
+  data = Bytes.concat(bytes.flat_map(|byte| [Bytes.hex("28b52ffd2001090000"), byte]))
+  assert Lib.decompress(data, limit: 20000) == Bytes.concat(bytes)
+}
