@@ -126,3 +126,12 @@ fn reads_back_what_it_writes() {
   )
   assert Lib.parse(Lib.to_string(value)) == value
 }
+
+@test
+fn ascii_text_round_trips_in_keys_and_values() {
+  assert List.range(0, 128).filter_map(String.from_code_point).all(|s| {
+    value = table([(s, Text(s))])
+    Lib.parse(Lib.to_string(value)) == value
+  })
+  assert Lib.to_string(table([("AZ09", Text("\u{10}"))])) == "AZ09 = \"\\u0010\"\n"
+}

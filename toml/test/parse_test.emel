@@ -295,3 +295,94 @@ fn reads_crlf_and_comments_around_headers() {
       ],
     )
 }
+
+@test
+fn dates_observe_the_last_day_of_each_month() {
+  assert a("2000-02-29") == Text("2000-02-29")
+  assert a("2024-02-29") == Text("2024-02-29")
+  assert a("2023-02-28") == Text("2023-02-28")
+  assert a("2023-01-01") == Text("2023-01-01")
+  assert a("2023-12-31") == Text("2023-12-31")
+  assert failure("a = 1900-02-29") == ("invalid date or time", 4)
+  assert failure("a = 2023-00-01") == ("invalid date or time", 4)
+  assert failure("a = 2023-01-00") == ("invalid date or time", 4)
+  assert failure("a = 2023-01-32") == ("invalid date or time", 4)
+  assert failure("a = 2023-04-31") == ("invalid date or time", 4)
+  assert failure("a = 2023-06-31") == ("invalid date or time", 4)
+  assert failure("a = 2023-09-31") == ("invalid date or time", 4)
+  assert failure("a = 2023-11-31") == ("invalid date or time", 4)
+}
+
+@test
+fn times_and_offsets_have_separate_limits() {
+  assert a("2016-12-31T23:59:60Z") == Text("2016-12-31T23:59:60Z")
+  assert a("2024-01-01t00:00:00-23:59") == Text("2024-01-01t00:00:00-23:59")
+  assert failure("a = 23:60:00") == ("invalid date or time", 4)
+  assert failure("a = 23:59:61") == ("invalid date or time", 4)
+  assert failure("a = 23:59:59.") == ("invalid date or time", 4)
+  assert failure("a = 2024-01-01T00:00:00+24:00") == ("invalid date or time", 4)
+  assert failure("a = 2024-01-01T00:00:00-00:60") == ("invalid date or time", 4)
+}
+
+@test
+fn escapes_must_be_unicode_scalar_values() {
+  assert a("\"\\uD7FF\\uE000\\U0010FFFF\"") == Text("\u{d7ff}\u{e000}\u{10ffff}")
+  assert failure("a = \"\\uDFFF\"") == ("invalid code point", 5)
+  assert failure("a = \"\\U0000D900\"") == ("invalid code point", 5)
+  assert failure("a = \"\\U0000000\"") == ("expected 8 hexadecimal digits", 7)
+}
+
+@test
+fn an_error_after_a_value_counts_every_code_point() {
+  prefixes = [
+    "\"A\" = true",
+    "'Z' = false",
+    "a = []",
+    "a = [1, 2,]",
+    "a = [\n# a\r\n 1,\r\n]",
+    "a = \"あ\\u0041\"",
+    "a = 'abc'",
+    "a = \"\"\"\nabc\r\ndef\nghi\"\"\"",
+    "a = '''\r\nabc\r\ndef\nghi'''",
+    "a = \"\"\"a\\n\\ \r\n  b\"\"\"",
+    "a = \"\"\"a\"\"\"\"",
+  ]
+  assert prefixes.all(
+    |s| failure("#{s} !") == ("expected the end of the line", s.code_points().length() + 1),
+  )
+  assert failure("# あ\r\nA = 1\r\nA = 2") == ("`A` is already defined", 12)
+  assert failure("a = 'abc") == ("unterminated string", 8)
+}
+
+@test
+fn invalid_dates_do_not_consume_a_following_time() {
+  assert failure("a = 1 12:34:56") == ("expected the end of the line", 6)
+  assert failure("a = 2000-01-01 a0:00:00") == ("expected the end of the line", 15)
+  assert failure("a = 2000-01-01 0a:00:00") == ("expected the end of the line", 15)
+  assert failure("a = 2000-0a-01") == ("invalid date or time", 4)
+  assert failure("a = 2000-01-01x") == ("invalid date or time", 4)
+  assert failure("a = 2024-02-30") == ("invalid date or time", 4)
+}
+
+@test
+fn digit_separators_belong_between_digits() {
+  assert a("1e1_0") == decimal("1e10")
+  assert a("1e+1_0") == decimal("1e10")
+  assert a("0x9aAF") == number(39599)
+  assert a("0xa") == number(10)
+  assert failure("a = 0xg") == ("invalid number", 4)
+  assert failure("a = 1x+2") == ("invalid number", 4)
+  assert failure("a = 00.5") == ("invalid number", 4)
+  assert failure("a = 10000000000000000000") == ("invalid number", 4)
+  assert failure("a = \"\\u000:\"") == ("expected 4 hexadecimal digits", 7)
+}
+
+@test
+fn multiline_escapes_and_a_quote_at_the_end() {
+  assert a("\"\"\"a\"\"\"\"\n") == Text("a\"")
+  assert a("\"\"\"a\\nb\"\"\"\"") == Text("a\nb\"")
+  assert a("\"\"\"a\\\r\n  b\"\"\"") == Text("ab")
+  assert failure("a = \"\\u000g\"") == ("expected 4 hexadecimal digits", 7)
+  assert failure("a = \"\\u000G\"") == ("expected 4 hexadecimal digits", 7)
+  assert failure("a = 2000-01-01T12:00:00x01:00") == ("invalid date or time", 4)
+}

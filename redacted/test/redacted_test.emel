@@ -1,4 +1,5 @@
 import Std.Dynamic
+import Std.Dynamic.Number
 import Std.Dynamic.{Decode, DecodeError, DecodeErrors, Text, Bool, Segment, Key, Index}
 import Std.Map.{Map}
 import Std.Shape.{Shape, Shaped, Annotated}
@@ -66,4 +67,17 @@ fn a_failure_does_not_hold_the_keys_of_the_value() {
 fn its_shape_is_what_it_holds_written_only() {
   p: Option[Redacted[String]] = None
   assert Shaped.shape(p) == Annotated(shape: Shape.String, notes: [("writeOnly", Bool(True))])
+}
+
+@test
+fn a_failure_keeps_only_the_kind_of_booleans_and_numbers() {
+  input = Dynamic.Items([Bool(True), Dynamic.Number(Number.from_int(42))])
+  found: List[DecodeError] = {
+    strings: Redacted[List[String]] = Decode.from_dynamic_all(input)
+    _ = strings
+    []
+  } escape {
+    DecodeErrors(errors:) -> errors
+  }
+  assert found.map(|e| e.actual) == [Bool(False), Dynamic.Number(Number.from_int(0))]
 }

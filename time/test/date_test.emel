@@ -118,3 +118,62 @@ fn parse_refuses_other_forms_and_days_that_do_not_exist() {
   assert parsed("2026-10-+9") == None
   assert parsed("") == None
 }
+
+@test
+fn weekdays_before_the_epoch_wrap_at_monday() {
+  assert date(1969, 12, 23).weekday() == Date.Tuesday
+  assert date(1969, 12, 24).weekday() == Date.Wednesday
+  assert date(1969, 12, 26).weekday() == Date.Friday
+  assert date(1969, 12, 28).weekday() == Sunday
+}
+
+@test
+fn month_arithmetic_crosses_year_zero() {
+  assert date(0, 1, 31).add_months(-1) == date(-1, 12, 31)
+  assert date(0, 1, 31).add_months(-12) == date(-1, 1, 31)
+  assert date(0, 1, 31).add_months(-11) == date(-1, 2, 28)
+  assert date(-1, 12, 31).add_months(1) == date(0, 1, 31)
+  assert date(0, 2, 29).add_days(1) == date(0, 3, 1)
+}
+
+@test
+fn dates_on_either_side_of_a_leap_day() {
+  assert date(2000, 3, 1).add_days(30).to_string() == "2000-03-31"
+  assert date(2000, 3, 1).add_days(-1).to_string() == "2000-02-29"
+  assert date(2004, 3, 1).add_days(-1).to_string() == "2004-02-29"
+  assert date(2100, 3, 1).add_days(-1).to_string() == "2100-02-28"
+  assert date(2400, 3, 1).add_days(-1).to_string() == "2400-02-29"
+}
+
+@test
+fn the_sign_marks_an_expanded_year() {
+  assert date(9999, 12, 31).to_string() == "9999-12-31"
+  assert date(0, 1, 1).to_string() == "0000-01-01"
+  assert parsed("+123456789-01-01") == Some(date(123456789, 1, 1))
+  assert parsed("+12345-01-01") == None
+  assert parsed("+1234567890-01-01") == None
+}
+
+@test
+fn march_first_follows_february_through_a_gregorian_cycle() {
+  # 2000-03-01 is 11017 days after the epoch. Count one year at a time from there.
+  end = List.range(2001, 2401).fold(from: Int64.from_int(11017), f: |days, y| {
+    leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    next = days + if leap { 366 } else { 365 }
+    assert date(y, 3, 1).to_unix_days() == next
+    assert Date.from_unix_days(next).to_string() == "#{y}-03-01"
+    assert Date.from_unix_days(next - 1).to_string()
+      == if leap { "#{y}-02-29" } else { "#{y}-02-28" }
+    next
+  })
+  assert end == 11017 + 146097
+}
+
+@test
+fn a_year_has_twelve_months() {
+  start = date(2023, 1, 1)
+  assert List.range(0, 12).map(|i| start.add_months(i).days_in_month())
+    == [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  assert start.add_years(2) == date(2025, 1, 1)
+  assert parsed("202:-01-01") == None
+}

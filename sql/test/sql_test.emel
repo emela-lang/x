@@ -312,3 +312,30 @@ fn rows_and_row_take_a_statement() {
   assert one == Some(TodoRow(id: 1, title: "a"))
   assert after.sent == [Ran(statement), Ran(statement)]
 }
+
+@test
+fn first_reads_only_the_first_row() {
+  (found, _) = State.run(answering([row(1, "a"), Text("not a row")]), || {
+    with TestSql {
+      todo: Option[TodoRow] = Lib.first("select id, title from todos order by id", [])
+      todo
+    }
+  })
+  assert found == Some(TodoRow(id: 1, title: "a"))
+}
+
+@test
+fn another_transaction_can_begin_after_commit_or_rollback() {
+  (_, after) = State.run(answering([]), || {
+    with TestTransaction {
+      tx <- Transaction
+      tx.begin()
+      tx.commit()
+      tx.begin()
+      tx.rollback()
+      tx.begin()
+      tx.commit()
+    }
+  })
+  assert after.sent == [Began, Committed, Began, RolledBack, Began, Committed]
+}
