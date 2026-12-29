@@ -5,7 +5,7 @@ import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Bool, Items, Binary}
 import Std.Dynamic.Number
 import Std.Json
 import Sql
-import Sql.{Sql, SqlError, Statement}
+import Sql.{Sql, SqlError, Statement, Transaction}
 import Sqlite.{BunSqlite, BunSqliteTransaction}
 
 type Note(id: Int, body: String) derive Eq, Decode
@@ -296,6 +296,34 @@ fn a_transaction_does_not_nest() {
     SqlError(message:) -> message
   }
   assert message == "cannot start a transaction within a transaction"
+}
+
+fn refusal(run: fn() -> () fails SqlError uses { Transaction }) -> Option[String]
+  uses { Transaction } {
+  {
+    run()
+    None
+  } escape {
+    SqlError(message:) -> Some(message)
+  }
+}
+
+@test
+fn a_transaction_that_sqlite_closed_still_has_to_be_ended() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    tx.begin()
+    Sql.execute("insert into notes (id, body) values (1, 'dropped')", [])
+    Sql.execute("insert or rollback into notes (id, body) values (1, 'closes')", []) escape {
+      SqlError(..) -> 0
+    }
+    assert refusal(|| tx.begin()) == Some("cannot start a transaction within a transaction")
+    assert refusal(|| tx.rollback()) == Some("cannot rollback - no transaction is active")
+    Sql.transaction(|| Sql.execute("insert into notes (body) values ('kept')", []))
+    bodies()
+  }
+  assert after == ["kept"]
 }
 
 @test

@@ -115,3 +115,10 @@ export function batch(db, json) {
 
 export const ok = (o) => o.ok;
 export const result = (o) => o.value;
+
+// Whether a transaction that began has yet to be ended.
+export const nonePending = () => ({ value: false });
+export const isPending = (p) => p.value;
+export function setPending(p, value) {
+  p.value = value;
+}
