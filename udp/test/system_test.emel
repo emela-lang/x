@@ -35,11 +35,13 @@ fn a_missing_multicast_interface_is_unavailable() {
       AddressUnavailable(host:, port:) -> host == "::%4000000000" && port == 0
     }
     assert unavailable
-    bad = Lib.options().with_multicast_from("::%nosuchname")
-    invalid = Lib.with_socket("::", 0, bad, |_| False) escape {
-      Lib.InvalidAddress(host:, port:) -> host == "::%nosuchname" && port == 0
-    }
-    assert invalid
+    ["::%nosuchname", "::", "2001:db8::42"].each(|through| {
+      bad = Lib.options().with_multicast_from(through)
+      invalid = Lib.with_socket("::", 0, bad, |_| False) escape {
+        Lib.InvalidAddress(host:, port:) -> host == through && port == 0
+      }
+      assert invalid
+    })
   })
 }
 
@@ -137,7 +139,9 @@ fn what_does_not_fit_is_counted() {
       List.range(0, 200).each(|_| sock.send(data, sock.address()))
       got = drain(sock, 0)
       lost = sock.lost()
-      assert got >= 5
+      assert got >= 1
+      # The system may give less than what was asked for.
+      if sock.receive_buffer() >= 30_000 { assert got >= 5 }
       assert got < 200
       assert got + lost.count == 200 || !lost.exact
     })

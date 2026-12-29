@@ -94,13 +94,16 @@ function familyOf(host) {
 /** What is found for the number of an interface that does not exist. */
 const NO_SUCH_INDEX = Symbol();
 
+let known = {};
+
+/** The interfaces by name, or those known before when they cannot be listed. */
 function interfaces() {
   try {
-    return os.networkInterfaces();
+    known = os.networkInterfaces();
   } catch {
-    // Not allowed here: no zone is known then.
-    return {};
+    // Not allowed here, or not now.
   }
+  return known;
 }
 
 const isNumber = (zone) => /^[0-9]+$/.test(zone);
@@ -134,15 +137,16 @@ function withZone(host, write) {
 /** Node on POSIX knows a zone by the name of its interface only, and silently ignores a number. */
 const named = (host) => withZone(host, ({ name }) => name);
 
-/** The address of a sender as this library gives it. Its zone is the name of an interface. */
+/** The address of a sender as this library gives it. Its zone is the name of an interface, or the
+ * number for a name that could be read as something else. */
 function sender(address) {
   const at = address.indexOf("%");
   const zone = address.slice(at + 1);
   if (at === -1 || process.platform === "win32" || isZone(zone)) return address;
   const index = indexOf(interfaces()[zone]);
   if (index !== undefined) return address.slice(0, at + 1) + index;
-  // As a zone, a name of digits would be the number of another interface.
-  return isNumber(zone) ? address.slice(0, at) : address;
+  // The number is not known. Digits would be that of another interface, and no zone has a `%`.
+  return isNumber(zone) || zone.includes("%") ? address.slice(0, at) : address;
 }
 
 const find = (registry, slot, serial) => {
@@ -174,6 +178,8 @@ export function startBind(registry, host, port, receiveBuffer, shared, broadcast
     opening: undefined,
   };
   registry.slots[slot] = s;
+  // To know the zones of the senders also if the interfaces cannot be listed later.
+  if (s.six) interfaces();
   const at = named(host);
   const through = named(from);
   if (!family || typeof at !== "string" || typeof through !== "string") {

@@ -144,8 +144,9 @@ pub fn with_group(options: Options, group: String, through: String) -> Options {
   }
 }
 
-## Sends multicast through the network where this machine has the address `through`. `bind` fails
-## with InvalidAddress or AddressUnavailable, with `through` as the `host`, if there is none.
+## Sends multicast through one interface: for IPv4 the one that has the address `through`, for IPv6
+## the one in its zone, as in `::%en0`. `bind` fails with InvalidAddress or AddressUnavailable, with
+## `through` as the `host`, if there is none.
 pub fn with_multicast_from(options: Options, through: String) -> Options {
   Options(multicast_from: through, ..options)
 }
@@ -431,7 +432,13 @@ fn validate_bind(host: String, port: Int, options: Options) -> () fails InvalidA
   }
   six = String.contains(host, ":")
   through = options.multicast_from
-  if through != "" && (!is_numeric(through) || six != String.contains(through, ":")) {
+  # Without a zone, the system would choose the interface.
+  if (through != ""
+    && (
+      !is_numeric(through)
+        || six != String.contains(through, ":")
+        || six != String.contains(through, "%")
+    )) {
     fail InvalidAddress(host: through, port:)
   }
   options.groups.each(|(group, interface)| {
@@ -446,7 +453,11 @@ fn validate_bind(host: String, port: Int, options: Options) -> () fails InvalidA
 
 fn validate_name(host: String, port: Int) -> () fails InvalidAddress | HostNotFound {
   if port < 1 || port > 65535 { fail InvalidAddress(host:, port:) }
-  if host == "" || String.contains(host, "\u{0}") { fail HostNotFound(host:) }
+  # A domain name has at most 255 bytes. The limit is far above it, for names in other letters, and
+  # keeps the lists below short.
+  if host == "" || host.byte_size() > 1024 || String.contains(host, "\u{0}") {
+    fail HostNotFound(host:)
+  }
   if String.contains(host, "%") && !is_numeric(host) { fail HostNotFound(host:) }
   # The system would read `010.0.0.1` or `10.1` as an address. No name has only numbers.
   numbers = host.code_points().all(|c| c == 46 || (c >= 48 && c <= 57))

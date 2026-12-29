@@ -205,16 +205,18 @@ fn an_unknown_name_is_an_error() {
 @test
 fn a_name_that_is_too_long_is_not_found() {
   with SystemUdp() {
-    long = List.range(0, 300).map(|_| "a").join("")
-    missing = Lib.with_socket(
-      "127.0.0.1",
-      0,
-      Lib.options(),
-      |sock| sock.resolve(long, 9).host,
-    ) escape {
-      HostNotFound(host:) -> host
-    }
-    assert missing == long
+    [("a", 300), ("a", 2_000), (".", 300), (".", 2_000), ("1", 2_000)].each(|(letter, size)| {
+      long = List.range(0, size).map(|_| letter).join("")
+      missing = Lib.with_socket(
+        "127.0.0.1",
+        0,
+        Lib.options(),
+        |sock| sock.resolve(long, 9).host,
+      ) escape {
+        HostNotFound(host:) -> host
+      }
+      assert missing == long
+    })
   }
 }
 
@@ -282,30 +284,30 @@ fn no_datagram_is_lost_to_timeouts_that_race_with_it() {
     clock <- Clock
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
       total = 90
-      Support.within(sock, total, || {
-        (got, _) = Task.both(
-          || loop got(count: 0) {
-            if count == total {
-              count
-            } else {
-              Task.timeout(1, || Support.receive(sock).data) match {
-                Some(data) -> {
-                  if data != text("#{count}") {
-                    panic("received #{data} after #{count}/#{total}, lost: #{sock.lost()}")
-                  }
-                  got(count + 1)
-                }
-                None -> got(count)
+      (_, got) = State.run([], || {
+        Support.within(sock, total, || {
+          got <- State[List[Bytes]]
+          Task.both(
+            || loop wait() {
+              if got.get().length() < total {
+                # The time may run out just as a datagram is received, and the timeout gives None:
+                # so it is noted inside.
+                _ = Task.timeout(1, || {
+                  data = Support.receive(sock).data
+                  got.update(|before| before.append([data]))
+                })
+                wait()
               }
-            }
-          },
-          || List.range(0, total).each(|n| {
-            sock.send(text("#{n}"), sock.address())
-            if n % 3 == 0 { clock.sleep(1) }
-          }),
-        )
-        assert got == total
+            },
+            || List.range(0, total).each(|n| {
+              sock.send(text("#{n}"), sock.address())
+              if n % 3 == 0 { clock.sleep(1) }
+            }),
+          )
+          ()
+        })
       })
+      assert got == List.range(0, total).map(|n| text("#{n}"))
     })
   })
 }
