@@ -117,7 +117,7 @@ emela test --target wasm
 emela test --target native
 ```
 
-- 上の試験は emela 0.29.2 の macOS と Linux で各 48 件．
+- 上の試験は，CI では Linux の emela 0.29.2 で，手元では macOS の 0.29.3 で通した．
 - 別に Linux の native で，Python 3.14 の `zlib`，`gzip` と GNU gzip 1.14 が作った 9777 件を展開し，元のバイト列と照合した．圧縮レベル 0〜9，ウィンドウのビット数 9〜15，メモリレベル 1〜9，5 通りの strategy を含む．この Pome で作った 8820 件も Python で元に戻り，そのうち gzip の 2940 件は `gzip -dc` でも読めた．
 - 3 形式のそれぞれで 7 種類のデータを 1 バイトごとに切って渡した．計 5721 件はいずれも失敗した．別に，各形式で乱数やビットを変えた入力を 8400 件ずつ渡し，展開できたものは Python と結果を照合した．
 

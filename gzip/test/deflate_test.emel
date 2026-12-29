@@ -80,6 +80,9 @@ const BROKEN: List[(String, String, Int)] = [
   ("the size of a stored block does not match its complement", "0105000500", 1),
   ("a block has more than 286 lengths for literals and lengths", "f50000", 0),
   ("the code of the code lengths has more codewords than fit", "05009200", 3),
+  # Its last bit is the last one of the byte, and nothing or something else comes after it.
+  ("the code of the code lengths has more codewords than fit", "05209200", 3),
+  ("the code of the code lengths has more codewords than fit", "05209200aa", 3),
   ("the code of the code lengths leaves bit patterns without a meaning", "05002401", 3),
   ("a block repeats a code length before the first one", "05000224", 3),
   ("a block repeats a code length past the last one", "050080e4ff1f", 4),
@@ -94,7 +97,7 @@ const BROKEN: List[(String, String, Int)] = [
     "05c0010900000080a0fa7f3a01",
     12,
   ),
-  ("the code of the distances has more codewords than fit", "05c201090000000010fd3f0d", 12),
+  ("the code of the distances has more codewords than fit", "05c201090000000010fd3f0d", 11),
   (
     "the code of the distances leaves bit patterns without a meaning",
     "05c101090000008020f97fda02",

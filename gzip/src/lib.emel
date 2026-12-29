@@ -99,6 +99,10 @@ pub type Header(
 
 ## `data` in the gzip format. The result depends only on the data and the level: its header has no
 ## name and no time.
+##
+## Data that gets no smaller takes 5 bytes more for each block of 65535 bytes, and 18 more. When
+## that is 2^31 bytes or more, which no Bytes can hold, compressing is a defect. It takes more than
+## 2,147,319,799 bytes of data for that.
 pub fn compress(data: Bytes, level: Level) -> Bytes {
   compress_with_header(
     data,
@@ -110,10 +114,10 @@ pub fn compress(data: Bytes, level: Level) -> Bytes {
 ## `data` in the gzip format, with `header`. A header that breaks the rules of its fields is a
 ## defect.
 pub fn compress_with_header(data: Bytes, level: Level, header: Header) -> Bytes {
-  Bytes.concat(
+  Deflate.joined(
     [
       written_header(level, header),
-      deflated(data, 0, level),
+      deflated(data, Bytes.empty(), level),
       little_endian(Crc.crc32(data)),
       little_endian(data.size()),
     ],
@@ -135,7 +139,8 @@ pub fn decompress(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooLarge
       fail InvalidData(reason: BadSize, offset: end + 4)
     }
     next = after_zeros(data, end + 8)
-    all = [found.bytes, ..parts]
+    # There can be any number of empty members.
+    all = if found.bytes.is_empty() { parts } else { [found.bytes, ..parts] }
     if next == data.size() {
       Bytes.concat(all.reverse())
     } else if starts_member(data, next) {
@@ -175,11 +180,11 @@ pub fn compress_zlib_with_dictionary(data: Bytes, level: Level, dictionary: Byte
   # and the bits that make the two bytes a multiple of 31.
   start = 0x7800 + effort * 64 + (if id.is_empty() { 0 } else { 32 })
   checked = start + 31 - start % 31
-  Bytes.concat(
+  Deflate.joined(
     [
       bytes([checked / 256, checked % 256]),
       id,
-      deflated(dictionary.append(data), dictionary.size(), level),
+      deflated(data, dictionary, level),
       big_endian(Crc.adler32(data)),
     ],
   )
@@ -228,7 +233,7 @@ fn read_zlib(data: Bytes, limit: Int, dictionary: Option[Bytes]) -> Bytes
 
 ## `data` as a DEFLATE stream without a header and a checksum, as in ZIP files.
 pub fn compress_raw(data: Bytes, level: Level) -> Bytes {
-  deflated(data, 0, level)
+  deflated(data, Bytes.empty(), level)
 }
 
 ## The data of a DEFLATE stream without a header and a checksum, at most `limit` bytes. A damaged
@@ -239,12 +244,12 @@ pub fn decompress_raw(data: Bytes, limit: Int) -> Bytes fails InvalidData | TooL
   found.bytes
 }
 
-fn deflated(data: Bytes, from: Int, level: Level) -> Bytes {
+fn deflated(data: Bytes, dictionary: Bytes, level: Level) -> Bytes {
   level match {
-    Stored  -> Deflate.store(data, from)
-    Fast    -> Deflate.deflate(data, from, Effort(chain: 8, lazy: 4, nice: 16))
-    Default -> Deflate.deflate(data, from, Effort(chain: 32, lazy: 16, nice: 128))
-    Best    -> Deflate.deflate(data, from, Effort(chain: 1024, lazy: 258, nice: 258))
+    Stored  -> Deflate.store(data)
+    Fast    -> Deflate.deflate(data, dictionary, Effort(chain: 8, lazy: 4, nice: 16))
+    Default -> Deflate.deflate(data, dictionary, Effort(chain: 32, lazy: 16, nice: 128))
+    Best    -> Deflate.deflate(data, dictionary, Effort(chain: 1024, lazy: 258, nice: 258))
   }
 }
 

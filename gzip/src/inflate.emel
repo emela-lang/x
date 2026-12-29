@@ -307,6 +307,14 @@ fn malformed(input: Input, n: Int, message: String) -> Malformed fails Truncated
   Malformed(message:, offset: input.at - (input.count + 7) / 8)
 }
 
+# The error for a rule that what was read breaks, at the last byte of it.
+fn unusable(input: Input, message: String) -> Malformed fails Truncated {
+  if overrun(input) {
+    fail Truncated
+  }
+  Malformed(message:, offset: input.at - input.count / 8 - 1)
+}
+
 # Whether bits after the end of the data were used.
 fn overrun(input: Input) -> Bool {
   input.at - input.data.size() > input.count / 8
@@ -441,20 +449,20 @@ fn codes(input: Input) -> (Decoder, Decoder, Input) fails Truncated | Malformed 
     }
   }
   decoder = Huffman.decoder(lengths_code, LENGTH_ENTRIES) escape {
-    BadCode(reason:) -> fail malformed(after, 0, "the code of the code lengths #{reason}")
+    BadCode(reason:) -> fail unusable(after, "the code of the code lengths #{reason}")
   }
   (lengths, rest) = code_lengths(after, decoder, literal_count + distance_count)
   if lengths.get(END_OF_BLOCK).or(0) == 0 {
-    fail malformed(rest, 0, "a block has no code for its end")
+    fail unusable(rest, "a block has no code for its end")
   }
   literals = Huffman.decoder(lengths.slice(0, literal_count), LITERAL_ENTRIES) escape {
-    BadCode(reason:) -> fail malformed(rest, 0, "the code of the literals and lengths #{reason}")
+    BadCode(reason:) -> fail unusable(rest, "the code of the literals and lengths #{reason}")
   }
   distances = Huffman.decoder(
     lengths.slice(literal_count, literal_count + distance_count),
     DISTANCE_ENTRIES,
   ) escape {
-    BadCode(reason:) -> fail malformed(rest, 0, "the code of the distances #{reason}")
+    BadCode(reason:) -> fail unusable(rest, "the code of the distances #{reason}")
   }
   (literals, distances, rest)
 }
@@ -488,7 +496,7 @@ fn code_lengths(input: Input, decoder: Decoder, total: Int) -> (Array[Int], Inpu
         }
         times = least + after.bits.bit_and(Int.shift_left(1, extra) - 1)
         if value < 0 {
-          fail malformed(after, 0, "a block repeats a code length before the first one")
+          fail unusable(after, "a block repeats a code length before the first one")
         }
         if n + times > total {
           fail malformed(after, extra, "a block repeats a code length past the last one")

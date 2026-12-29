@@ -114,6 +114,15 @@ fn reads_all_members() {
 }
 
 @test
+fn empty_members_add_nothing() {
+  empty = Lib.compress(Bytes.empty(), Default)
+  many = Bytes.concat(List.range(0, 1000).map(|_| empty))
+  assert Lib.decompress(many, limit: 0) == Bytes.empty()
+  one = Lib.compress(text("a"), Default)
+  assert Lib.decompress(Bytes.concat([many, one, many, one, empty]), limit: 2) == text("aa")
+}
+
+@test
 fn skips_zeros_between_and_after_the_members() {
   zeros = filled(0, 1000)
   assert unpack(HELLO.append(hex(["00"]))) == Fine(hello())

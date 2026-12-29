@@ -31,42 +31,74 @@ const LONGEST_MATCH: Int = 258
 
 # The text that matches are looked for in: a block after at most `WINDOW` bytes before it.
 # `links[i]` is the distance back to the last position before `i` with the same hash of 3 bytes,
-# more than `WINDOW` if there is none. `heads` has the offset in the input of the last position with
-# each hash.
+# `WINDOW + 1` if that is farther than `WINDOW`. `heads` has the position in the data of the last
+# one with each hash.
 type Text(bytes: Array[Int], links: Array[Int], heads: Array[Int])
 
 # The bits that do not fill a byte yet.
 type Rest(bits: Int, count: Int)
 
-## What is in `data` from the offset `from` on, in blocks that are not compressed.
-pub fn store(data: Bytes, from: Int) -> Bytes {
-  loop go(at: from, out: []) {
+## `data` in blocks that are not compressed.
+pub fn store(data: Bytes) -> Bytes {
+  loop go(at: 0, out: []) {
     to = end_of_block(data, at)
     (pieces, _) = stored(data, at, to, Rest(bits: 0, count: 0))
     all = pieces.append(out)
-    if to == data.size() { Bytes.concat(all.reverse()) } else { go(to, all) }
+    if to == data.size() { joined(all.reverse()) } else { go(to, all) }
   }
 }
 
-## Compresses what is in `data` from the offset `from` on. The bytes before it are a dictionary.
-pub fn deflate(data: Bytes, from: Int, effort: Effort) -> Bytes {
+## Compresses `data`, with matches to `dictionary`, too. Only the last `WINDOW` bytes of it are in
+## reach. They are kept apart from the data, because the two together may be more than fits in one
+## Bytes: the first byte of the data has the position 0, and the last one of the dictionary -1.
+pub fn deflate(data: Bytes, dictionary: Bytes, effort: Effort) -> Bytes {
+  near = Int.min(dictionary.size(), WINDOW)
   nothing = Text(
     bytes: Array.empty(),
     links: Array.empty(),
-    heads: repeat(-WINDOW - 1, table_size(data.size())),
+    heads: repeat(-2 * WINDOW - 1, table_size(near + Int.min(data.size(), WINDOW))),
   )
-  before = extended(nothing, data, Int.max(from - WINDOW, 0), from)
-  loop go(at: from, before:, rest: Rest(bits: 0, count: 0), out: []) {
+  end = dictionary.size()
+  loop go(
+    at: 0,
+    before: extended(nothing, dictionary, end - near, end, -near),
+    rest: Rest(bits: 0, count: 0),
+    out: [],
+  ) {
     to = end_of_block(data, at)
-    text = extended(before, data, at, to)
+    text = extended(before, data, at, to, at)
     (pieces, after) = block(data, at, to, tokens(text, to - at, effort), rest)
     all = pieces.append(out)
     if to == data.size() {
-      Bytes.concat([padding(after), ..all].reverse())
+      joined([padding(after), ..all].reverse())
     } else {
       go(to, text, after, all)
     }
   }
+}
+
+## The bytes of all `parts` in order. That they are more than a Bytes can hold is a defect.
+pub fn joined(parts: List[Bytes]) -> Bytes {
+  if total(parts.map(Bytes.size)).is_none() {
+    panic("x/gzip: the compressed data has 2^31 bytes or more")
+  }
+  Bytes.concat(parts)
+}
+
+# The sum of `sizes`, or None when it is more than the largest Int.
+fn total(sizes: List[Int]) -> Option[Int] {
+  sizes.fold(Some(0), |sum, size| sum.and_then(|n| Int.checked_add(n, size)))
+}
+
+@test
+fn the_largest_data_that_does_not_get_smaller() {
+  # The header, 32765 whole blocks and the last one, each with 5 bytes before it, and the checksum
+  # and the size.
+  sizes = |last: Int| {
+    [10, ..List.range(0, 32765).flat_map(|_| [5, BLOCK])].append([5, last, 8])
+  }
+  assert total(sizes(65524)) == Some(2_147_483_647)
+  assert total(sizes(65525)) == None
 }
 
 fn end_of_block(data: Bytes, from: Int) -> Int {
@@ -81,24 +113,31 @@ fn table_size(size: Int) -> Int {
   }
 }
 
-# The end of `before` with the bytes of `data` in the range after it.
-fn extended(before: Text, data: Bytes, from: Int, to: Int) -> Text {
+# The end of `before` with the bytes of `source` in the range after it. The first of them has the
+# position `at`.
+fn extended(before: Text, source: Bytes, from: Int, to: Int, at: Int) -> Text {
   size = before.links.size()
   kept = Int.min(size, WINDOW)
-  base = from - kept
-  bytes = Array.from_list(List.map(List.range(base, to), |i| data.get(i).or(0)))
+  base = at - kept
+  end = kept + to - from
+  known = before.bytes
+  bytes = Array.from_list(
+    List.map(List.range(size - kept, size + to - from), |i| {
+      if i < size { known.get(i).or(0) } else { source.get(from - size + i).or(0) }
+    }),
+  )
   older = before.links
   mask = before.heads.size() - 1
   fresh = Array.from_list(
     List.map(List.range(size - kept, size + to - from), |i| older.get(i).or(0)),
   )
   loop go(links: fresh, heads: before.heads, i: kept) {
-    if base + i == to {
+    if i == end {
       Text(bytes:, links:, heads:)
     } else {
       h = hash(bytes.get(i).or(0), bytes.get(i + 1).or(0), bytes.get(i + 2).or(0)).bit_and(mask)
       p = base + i
-      go(links.set(i, p - heads.get(h).or(0)), heads.set(h, p), i + 1)
+      go(links.set(i, p - Int.max(heads.get(h).or(0), p - WINDOW - 1)), heads.set(h, p), i + 1)
     }
   }
 }
