@@ -43,6 +43,23 @@ fn writes_plain_values() {
 }
 
 @test
+fn writes_control_characters_in_keys_and_values() {
+  controls = List.range(0, 32).append(List.range(127, 160)).filter_map(String.from_code_point)
+  assert Lib.to_string(table([("s", Text("a\r\nb"))])) == "s = \"a\\r\\nb\"\n"
+  value = table([("a\r\nb", Text("a\r\nb")), (controls.join(""), Text(controls.join("")))])
+  assert Lib.parse(Lib.to_string(value)) == value
+}
+
+@test
+fn writes_strings_read_from_each_form() {
+  sources = ["s = \"a\\r\\nb\"", "s = 'a\\b'", "s = \"\"\"a\r\nb\"\"\"", "s = '''a\r\nb'''"]
+  sources.each(|source| {
+    value = Lib.parse(source)
+    assert Lib.parse(Lib.to_string(value)) == value
+  })
+}
+
+@test
 fn writes_numbers_that_read_back() {
   assert Lib.to_string(table([("a", decimal("1.5e300"))])) == "a = 1.5e300\n"
   assert Lib.to_string(table([("a", decimal("1e-7"))])) == "a = 1e-7\n"
