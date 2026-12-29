@@ -401,9 +401,9 @@ fn pow_int_at_the_overflow_boundary() {
 fn pow_int_from_minus_1_to_2_gives_the_nearest_value() {
   ends = [6.3e-302, 5.0e-324, 2.2250738585072014e-308, 1.1e301, 1.7976931348623157e308]
   xs = ends.append([0.0, -0.0, 0.1, 3.0, INFINITY]).flat_map(|x| [x, -x])
-  assert xs.filter(|x| Lib.pow_int(x, -1) != 1.0 / x) == []
-  assert xs.filter(|x| Lib.pow_int(x, 1) != x) == []
-  assert xs.filter(|x| Lib.pow_int(x, 2) != x * x) == []
+  assert xs.filter(|x| !same(Lib.pow_int(x, -1), 1.0 / x)) == []
+  assert xs.filter(|x| !same(Lib.pow_int(x, 1), x)) == []
+  assert xs.filter(|x| !same(Lib.pow_int(x, 2), x * x)) == []
 }
 
 @test
