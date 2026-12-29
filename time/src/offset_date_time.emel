@@ -29,6 +29,9 @@ import Offset.{Offset}
 ## For `to_instant`, the Unix milliseconds after subtracting the offset must fit in an Int64.
 ## `from_instant` and `parse` guarantee this. Check it when making a record directly or after moving
 ## one by more than what is left of the range of Instant, about 292 million years from 1970.
+##
+## For `add_days`, `add`, `subtract` and `with_offset`, the number of days from 1970-01-01 to
+## the resulting local date must fit in an Int64 or it wraps around.
 pub type OffsetDateTime(local: DateTime, offset: Offset)
   derive Eq
 
@@ -127,9 +130,28 @@ fn is_instant(odt: OffsetDateTime) -> Bool {
   FIRST <= utc && utc <= LAST
 }
 
+# Each offset moves the date by at most one day. Three days apart, the dates alone
+# decide the order. Check this before subtracting, as the difference may not fit in an Int64.
+fn compare_utc(a: OffsetDateTime, b: OffsetDateTime) -> Ordering {
+  x = a.date().to_unix_days()
+  y = b.date().to_unix_days()
+  if x < y && x + 1 < y - 1 {
+    Less
+  } else if y < x && y + 1 < x - 1 {
+    Greater
+  } else {
+    ((x - y) * 86400000 + utc_milliseconds(a)).compare(utc_milliseconds(b))
+  }
+}
+
+# Measured from midnight UTC on the local date, even if the UTC date falls outside Date.
+fn utc_milliseconds(odt: OffsetDateTime) -> Int64 {
+  Int64.from_int(odt.time().to_milliseconds_of_day()) - from_utc(odt.offset).to_milliseconds()
+}
+
 impl OffsetDateTime: Ord {
   fn compare(self, other) {
-    utc(self).compare(utc(other)) match {
+    compare_utc(self, other) match {
       Equal -> self.local.compare(other.local)
       order -> order
     }

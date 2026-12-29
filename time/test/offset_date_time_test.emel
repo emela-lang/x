@@ -85,6 +85,33 @@ fn ord_is_by_point_in_time_then_local_time() {
   assert [c, a, b].sort() == [b, a, c]
 }
 
+fn at_offset(day: Int64, ms: Int, minutes: Int) -> OffsetDateTime {
+  date = Date.from_unix_days(day)
+  time = TimeOfDay.from_milliseconds_of_day(ms).or(TimeOfDay.midnight())
+  offset = Offset.from_minutes(minutes).or(Offset.utc())
+  OffsetDateTime(local: DateTime(date:, time:), offset:)
+}
+
+@test
+fn ord_across_utc_midnight_on_the_last_date() {
+  last = 9223372036854775807
+  a = at_offset(last, 86339999, -1)
+  b = at_offset(last, 86340000, -1)
+  assert b.since(a) == Duration.milliseconds(1)
+  assert a < b && b > a
+  assert b > at_offset(-9223372036854775807 - 1, 0, 0)
+}
+
+@test
+fn ord_across_utc_midnight_on_the_first_date() {
+  first = -9223372036854775807 - 1
+  a = at_offset(first, 59999, 1)
+  b = at_offset(first, 60000, 1)
+  assert b.since(a) == Duration.milliseconds(1)
+  assert a < b && b > a
+  assert a < at_offset(9223372036854775807, 86399999, 0)
+}
+
 @test
 fn arithmetic_keeps_the_offset() {
   start = parsed("2026-10-29T23:30:00+09:00").or(OffsetDateTime.from_instant(ms(0), jst()))
