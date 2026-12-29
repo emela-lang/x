@@ -184,10 +184,19 @@ fn exp_series(r: Extended, n: Int, acc: Extended) -> Extended {
 }
 
 ## `x` raised to the integer power `n`. `1.0` when `n` is 0, for every `x`. For a negative `n`,
-## `1.0` divided by `x` raised to the magnitude of `n`.
+## the reciprocal of the positive power. Near either end of the Float range, use `pow`.
 pub fn pow_int(x: Float, n: Int) -> Float {
   p = pow_magnitude(x, n, 1.0)
-  if n < 0 { 1.0 / p } else { p }
+  # The magnitudes of the powers move in one direction away from 1. The last product
+  # therefore suffices to detect any outside [2^-1000, 2^1000], even before reciprocation.
+  a = Float.abs(p)
+  if a < 9.332636185032189e-302 || a > 1.0715086071862673e301 {
+    pow(x, Float.from_int(n))
+  } else if n < 0 {
+    1.0 / p
+  } else {
+    p
+  }
 }
 
 # `acc` times `x` raised to the magnitude of `n`, by repeated squaring. Division and remainder

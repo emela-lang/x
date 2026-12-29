@@ -1,15 +1,38 @@
 # Taking a Float apart and putting it together by multiplication, since its bits cannot be read.
 
-## `x` rounded to 26 bits, so that the product of two such values is exact.
+## `x` rounded to 26 bits. A finite `x` is kept finite even if rounding would overflow.
 pub fn high(x: Float) -> Float {
+  # Above 2^996 the multiplier may overflow. Limit the magnitude to the largest
+  # finite 26-bit value and split after scaling down by 2^32.
+  if Float.abs(x) < 6.696928794914171e299 {
+    split(x)
+  } else if x - x != 0.0 {
+    x
+  } else {
+    limit = 1.7976931080746007e308
+    a = Float.max(-limit, Float.min(x, limit))
+    split(a * 2.3283064365386963e-10) * 4294967296.0
+  }
+}
+
+fn split(x: Float) -> Float {
   t = 134217729.0 * x
   t - (t - x)
 }
 
-## `(k, m)` for which `x` is `2^k * m` and `m` is from sqrt(1/2) to sqrt(2), for a finite `x` above
-## 0.
+## `(k, m)` for which `x` is `2^k * m` and the magnitude of `m` is from sqrt(1/2) to sqrt(2).
+## For a zero, an infinity or a NaN, returns `(0, x)`.
 pub fn normalize(x: Float) -> (Int, Float) {
-  if x >= 0.7071067811865476 && x < 1.4142135623730951 { (0, x) } else { normalize_from(x, 0) }
+  if x >= 0.7071067811865476 && x < 1.4142135623730951 {
+    (0, x)
+  } else if x == 0.0 || x - x != 0.0 {
+    (0, x)
+  } else if x < 0.0 {
+    (k, m) = normalize_from(-x, 0)
+    (k, -m)
+  } else {
+    normalize_from(x, 0)
+  }
 }
 
 # `normalize(x)` with `k` added to the exponent. All products are by powers of 2, and exact. Below

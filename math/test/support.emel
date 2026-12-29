@@ -21,10 +21,25 @@ fn power_of_two(a: Float, p: Float) -> Float {
   }
 }
 
-## The arguments whose result is farther than `places` from the expected value.
-pub fn far(values: List[(Float, Float)], places: Float, f: fn(Float) -> Float) -> List[Float] {
+## Rows outside the allowed interval. Each row holds the argument, the decimal reference for
+## diagnostics and the first and last allowed Floats. Subtract and add the tolerance at the
+## precision of the reference, then round the lower bound up and the upper bound down.
+pub fn far[A](
+  values: List[(A, String, Float, Float)],
+  f: fn(A) -> Float,
+) -> List[(A, String, Float, Float)] {
+  values |> List.filter(|(x, reference, low, high)| {
+    # Check the table itself without using the rounded value to set the bounds.
+    nearest = Float.parse(reference) escape { ParseError(_) -> NAN }
+    actual = f(x)
+    !(low <= nearest && nearest <= high && low <= actual && actual <= high)
+  })
+}
+
+## The arguments whose result is not the nearest Float.
+pub fn not_nearest(values: List[(Float, Float)], f: fn(Float) -> Float) -> List[Float] {
   values
-    |> List.filter(|(x, expected)| !(Float.abs(f(x) - expected) <= places * place(expected)))
+    |> List.filter(|(x, expected)| f(x) != expected)
     |> List.map(|(x, _)| x)
 }
 

@@ -54,8 +54,8 @@ pub fn cbrt(x: Float) -> Float {
 }
 
 ## `x` raised to the integer power `n`, by repeated multiplication. `1.0` when `n` is 0, for every
-## `x`. For a negative `n`, `1.0` divided by `x` raised to the magnitude of `n`. The error is at
-## most the magnitude of `n` in ulp, when no product on the way overflows or is subnormal.
+## `x`. For a negative `n`, take the reciprocal. If the magnitude of a product falls outside
+## [2^-1000, 2^1000], use `pow` instead. Otherwise the error is at most the magnitude of `n` in ulp.
 pub fn pow_int(x: Float, n: Int) -> Float {
   Power.pow_int(x, n)
 }
