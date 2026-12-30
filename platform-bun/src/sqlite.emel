@@ -37,19 +37,22 @@ type Connection
 type HostOutcome
 
 @external(js, "./sqlite.mjs", "open")
-fn sqlite_open(path: String) -> Connection uses {}
+fn sqlite_open(path: String) -> Connection
 
 @external(js, "./sqlite.mjs", "close")
-fn sqlite_close(db: Connection) -> () uses {}
+fn sqlite_close(db: Connection) -> ()
 
 @external(js, "./sqlite.mjs", "query")
-fn sqlite_query(db: Connection, statement: String) -> HostOutcome uses {}
+fn sqlite_query(db: Connection, statement: String) -> HostOutcome
 
 @external(js, "./sqlite.mjs", "execute")
-fn sqlite_execute(db: Connection, statement: String) -> HostOutcome uses {}
+fn sqlite_execute(db: Connection, statement: String) -> HostOutcome
 
 @external(js, "./sqlite.mjs", "batch")
-fn sqlite_batch(db: Connection, statements: String) -> HostOutcome uses {}
+fn sqlite_batch(db: Connection, statements: String) -> HostOutcome
+
+@external(js, "./sqlite.mjs", "newId")
+fn new_id() -> String
 
 @external(js, "./sqlite.mjs", "ok")
 fn outcome_ok(o: HostOutcome) -> Bool uses {}
@@ -63,7 +66,15 @@ fn outcome_result(o: HostOutcome) -> String uses {}
 ##
 ## Values are as x/sql says for a database without boolean and JSON types: a BLOB is Binary, and
 ## a Binary parameter is bound as a BLOB. Integers come back with every digit; an integer
-## parameter beyond 2^53 loses digits on the way.
+## parameter beyond 2^53 loses digits on the way. An infinite REAL reads as an infinite Float.
+## In a row kept as Dynamic, it is the finite Number `9e999` for positive infinity or `-9e999`
+## for negative infinity.
+##
+## A statement given more or fewer parameters than it has `?` fails with SqlError. SQLite does
+## not roll back changes to connection settings made by a PRAGMA such as `ignore_check_constraints`.
+## They stay in effect on that connection even if the batch or transaction fails. A batch with a
+## statement that begins or ends a transaction or a savepoint (`begin`, `commit`, `end`, `rollback`,
+## `savepoint`, `release`) fails, and none of it runs.
 pub handler BunSqlite(db: Connection): Sql {
   init(path: String) {
     BunSqlite(db: sqlite_open(path))
@@ -87,24 +98,42 @@ pub handler BunSqlite(db: Connection): Sql {
 ## Transactions on the BunSqlite listed before it (`with BunSqlite(path: ...), BunSqliteTransaction`),
 ## by the statements `begin`, `commit` and `rollback`. SQLite refuses `begin` inside an open
 ## transaction, so `Sql.transaction` inside another fails with SqlError.
-pub handler BunSqliteTransaction: Transaction {
+##
+## SQLite may close a transaction by itself, as `insert or rollback` does. If this handler began it,
+## every other statement on the connection fails with SqlError until the handler has ended it: SQLite
+## would keep what they write although the transaction fails. A `begin` of another task fails as well.
+## A transaction that the program begins with a statement of its own is as SQLite has it.
+##
+## A task that calls `begin` itself has to call `commit` or `rollback`, whatever happens in between,
+## and `rollback` when `commit` fails. They do not end a transaction that another
+## BunSqliteTransaction began, so tasks that share a connection should each have their own.
+##
+## BunSqlite takes a `begin`, `commit` or `rollback` for one of this handler if it has the comment
+## that the handler writes in it. A handler of Sql between the two that changes the text of
+## statements has to keep it.
+pub handler BunSqliteTransaction(id: String): Transaction {
+  init() {
+    BunSqliteTransaction(id: new_id())
+  }
   suspend fn begin(resume) {
-    run("begin")
+    run("begin", self.id)
     resume(())
   }
   suspend fn commit(resume) {
-    run("commit")
+    run("commit", self.id)
     resume(())
   }
   suspend fn rollback(resume) {
-    run("rollback")
+    run("rollback", self.id)
     resume(())
   }
 }
 
-fn run(text: String) -> () fails SqlError uses { Sql } {
+# The comment tells the host that this is a statement of the handler with this id (`MARK` in
+# sqlite.mjs).
+fn run(word: String, id: String) -> () fails SqlError uses { Sql } {
   sql <- Sql
-  sql.execute(Statement(text:, params: []))
+  sql.execute(Statement(text: "#{word} /* BunSqliteTransaction #{id} */", params: []))
   ()
 }
 

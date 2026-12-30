@@ -1,10 +1,13 @@
 # Run with Bun: `EMELA_JS_HOST=bun emela test`.
 
 import Std.Bytes.{Bytes}
+import Std.Deferred.{Deferred}
 import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Bool, Items, Binary}
 import Std.Dynamic.Number
+import Std.Json
+import Std.Task.{Task}
 import Sql
-import Sql.{Sql, SqlError, Statement}
+import Sql.{Sql, SqlError, Statement, Transaction}
 import Sqlite.{BunSqlite, BunSqliteTransaction}
 
 type Note(id: Int, body: String) derive Eq, Decode
@@ -77,6 +80,152 @@ fn a_refused_statement_fails_with_sqlites_message() {
   assert message == "no such table: nowhere"
 }
 
+fn message_of(params: List[Dynamic]) -> String {
+  with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("insert into notes (body) values (?)", [Text("a")])
+    Sql.execute("insert into notes (body) values (?)", params)
+    "#{Sql.execute("delete from notes", [])} rows"
+  } escape {
+    SqlError(message:) -> message
+  }
+}
+
+@test
+fn a_statement_needs_as_many_parameters_as_it_has() {
+  assert message_of([Text("b")]) == "2 rows"
+  assert message_of([]) == "SQLite query expected 1 values, received 0"
+  assert message_of([Text("b"), Text("c")]) == "SQLite query expected 1 values, received 2"
+}
+
+@test
+fn all_does_not_reuse_a_previous_value() {
+  message = with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("insert into notes (body) values ('a')", [])
+    text = "select id, body from notes where body = ?"
+    first: List[Note] = Sql.all(text, [Text("a")])
+    assert first == [Note(id: 1, body: "a")]
+    again: List[Note] = Sql.all(text, [])
+    "#{again.length()} rows"
+  } escape {
+    SqlError(message:) -> message
+  }
+  assert message == "SQLite query expected 1 values, received 0"
+}
+
+@test
+fn a_query_needs_a_value_on_its_first_call() {
+  message = with BunSqlite(path: ":memory:") {
+    sql <- Sql
+    sql.query(Statement(text: "select ? as y", params: []))
+    ""
+  } escape {
+    SqlError(message:) -> message
+  }
+  assert message == "SQLite query expected 1 values, received 0"
+}
+
+@test
+fn a_statement_without_parameters_refuses_a_value() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    message = {
+      Sql.execute("insert into notes (body) values ('a')", [Text("bad")])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    (message, bodies())
+  }
+  assert after == ("SQLite query expected 0 values, received 1", [])
+}
+
+@test
+fn a_missing_value_rolls_back_the_batch() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    sql <- Sql
+    text = "insert into notes (body) values (?)"
+    message = {
+      sql.batch([Statement(text:, params: [Text("a")]), Statement(text:, params: [])])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    (message, bodies())
+  }
+  assert after == ("SQLite query expected 1 values, received 0", [])
+}
+
+fn check_after_pragma(prefix: String, run: fn(Statement) -> () fails SqlError uses { Sql }) -> ()
+  fails SqlError {
+  with BunSqlite(path: ":memory:") {
+    Sql.execute("create table t(x integer check (x > 0))", [])
+    message = {
+      run(Statement(text: "#{prefix}PrAgMa ignore_check_constraints=ON", params: [Text("bad")]))
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert message == "SQLite query expected 0 values, received 1"
+    later = {
+      Sql.execute("insert into t values (-1)", [])
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert later == "CHECK constraint failed: x > 0"
+    assert Sql.execute("delete from t", []) == 0
+  }
+}
+
+@test
+fn execute_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma(" ; -- comment\n /* comment */ ; \u{b}", |s| {
+    Sql.execute(s.text, s.params)
+    ()
+  })
+}
+
+@test
+fn query_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma("EXPLAIN/**/", |s| {
+    sql <- Sql
+    sql.query(s)
+    ()
+  })
+}
+
+@test
+fn batch_refuses_a_pragma_before_it_takes_effect() {
+  check_after_pragma("explain -- comment\n Query/* comment */PLAN ", |s| {
+    sql <- Sql
+    sql.batch([Statement(text: "insert into t values (42)", params: []), s])
+    ()
+  })
+}
+
+type Real(x: Float) derive Eq, Decode
+
+@test
+fn an_infinite_real_is_read_as_a_float() {
+  found = with BunSqlite(path: ":memory:") {
+    reals: List[Real] = Sql.all("select 9e999 as x union all select -9e999 order by x", [])
+    reals
+  }
+  assert found == [Real(x: -1.0 / 0.0), Real(x: 1.0 / 0.0)]
+}
+
+@test
+fn an_infinite_real_is_a_number_in_a_raw_row() {
+  rows = with BunSqlite(path: ":memory:") {
+    sql <- Sql
+    sql.query(Statement(text: "select 1e309 as x union all select -1e309 order by x", params: []))
+  }
+  assert Json.to_string(Items(rows)) == "[{\"x\":-9e999},{\"x\":9e999}]"
+}
+
 @test
 fn a_batch_takes_effect_together_or_not_at_all() {
   after = with BunSqlite(path: ":memory:") {
@@ -99,6 +248,27 @@ fn a_batch_takes_effect_together_or_not_at_all() {
     (failed, counts, bodies())
   }
   assert after == ([], [1, 1], ["b", "c"])
+}
+
+@test
+fn a_connection_setting_survives_a_failed_batch() {
+  with BunSqlite(path: ":memory:") {
+    Sql.execute("create table t(x integer check (x > 0))", [])
+    sql <- Sql
+    message = {
+      sql.batch(
+        [
+          Statement(text: "PRAGMA ignore_check_constraints=ON", params: []),
+          Statement(text: "insert into missing values (42)", params: []),
+        ],
+      )
+      ""
+    } escape {
+      SqlError(message:) -> message
+    }
+    assert message == "no such table: missing"
+    assert Sql.execute("insert into t values (-1)", []) == 1
+  }
 }
 
 @test
@@ -128,6 +298,386 @@ fn a_transaction_does_not_nest() {
     SqlError(message:) -> message
   }
   assert message == "cannot start a transaction within a transaction"
+}
+
+fn refusal[R](run: fn() -> () fails SqlError uses { R }) -> Option[String] uses { R } {
+  {
+    run()
+    None
+  } escape {
+    SqlError(message:) -> Some(message)
+  }
+}
+
+fn end_what_sqlite_closed() -> List[String]
+  fails SqlError | DecodeErrors
+  uses { Sql, Transaction } {
+  setup()
+  tx <- Transaction
+  tx.begin()
+  close_the_transaction()
+  assert refusal(|| tx.begin()) == Some("cannot start a transaction within a transaction")
+  tx.rollback()
+  assert refusal(|| tx.rollback()) == Some("cannot rollback - no transaction is active")
+  keep("kept")
+  bodies()
+}
+
+@test
+fn a_transaction_that_sqlite_closed_still_has_to_be_ended() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction { end_what_sqlite_closed() }
+  assert after == ["kept"]
+}
+
+# Passes statements on with comments around them, and has a transaction take the write lock at once:
+# `begin/* ... */immediate`.
+handler Traced: Sql {
+  suspend fn query(statement, resume) {
+    sql <- Sql
+    resume(sql.query(traced(statement)))
+  }
+  suspend fn execute(statement, resume) {
+    sql <- Sql
+    resume(sql.execute(traced(statement)))
+  }
+  suspend fn batch(statements, resume) {
+    sql <- Sql
+    resume(sql.batch(statements.map(traced)))
+  }
+}
+
+fn traced(statement: Statement) -> Statement {
+  text = if statement.text.starts_with("begin ") {
+    "#{String.join(statement.text.split(" /*"), "/*")}immediate"
+  } else {
+    statement.text
+  }
+  Statement(text: "/* 42 */ #{text} -- 42", ..statement)
+}
+
+@test
+fn a_handler_between_the_two_may_add_to_the_statements() {
+  after = with BunSqlite(path: ":memory:") {
+    with Traced, BunSqliteTransaction { end_what_sqlite_closed() }
+  }
+  assert after == ["kept"]
+}
+
+# What `text` fails with, as each kind of call.
+fn refusals(text: String) -> List[Option[String]] uses { Sql } {
+  statement = Statement(text:, params: [])
+  [
+    refusal(|| {
+      Sql.execute(text, [])
+      ()
+    }),
+    refusal(|| {
+      sql <- Sql
+      _ = sql.query(statement)
+    }),
+    refusal(|| {
+      sql <- Sql
+      _ = sql.batch([statement])
+    }),
+  ]
+}
+
+@test
+fn nothing_is_written_after_sqlite_closed_the_transaction() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    tx.begin()
+    close_the_transaction()
+    text = "insert into notes (body) values ('stays')"
+    refused = Some("cannot execute - no transaction is active")
+    assert refusals(text) == [refused, refused, refused]
+    assert refusal(|| tx.commit()) == Some("cannot commit - no transaction is active")
+    assert refusals(text) == [refused, refused, refused]
+    tx.rollback()
+    assert refusals("insert into notes (body) values ('kept')") == [None, None, None]
+    bodies()
+  }
+  assert after == ["kept", "kept", "kept"]
+}
+
+@test
+fn a_transaction_that_sqlite_closed_fails_with_the_cause() {
+  told = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    closed = refusal(|| {
+      Sql.transaction(|| {
+        Sql.execute("insert into notes (id, body) values (1, 'dropped')", [])
+        Sql.execute("insert or rollback into notes (id, body) values (1, 'closes')", [])
+        ()
+      })
+    })
+    went_on = refusal(|| {
+      Sql.transaction(|| {
+        close_the_transaction()
+        keep_open()
+      })
+    })
+    (closed, went_on, bodies())
+  }
+  assert told
+    == (
+      Some("UNIQUE constraint failed: notes.id"),
+      Some("cannot execute - no transaction is active"),
+      [],
+    )
+}
+
+# The comment of a BunSqliteTransaction, with an id that none of them has.
+const LIKE: String = "/* BunSqliteTransaction 12345678-1234-4123-8123-123456789abc */"
+
+@test
+fn the_text_of_a_statement_is_kept() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    Sql.execute("insert into notes (body) values ('a#{LIKE}b')", [])
+    keep(LIKE)
+    bodies()
+  }
+  assert after == ["a#{LIKE}b", LIKE]
+}
+
+@test
+fn a_statement_written_like_one_of_the_handler_does_not_end_its_transaction() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    Sql.execute("begin #{LIKE}", [])
+    Sql.execute("commit", [])
+    tx <- Transaction
+    tx.begin()
+    close_the_transaction()
+    refused = Some("cannot execute - no transaction is active")
+    assert refusals("rollback") == [refused, refused, refused]
+    assert refusals("rollback to s #{LIKE}") == [refused, refused, refused]
+    assert refusals("rollback transaction \"a b\" to s #{LIKE}") == [refused, refused, refused]
+    assert refusals("rollback #{LIKE}")
+      == [
+        Some("cannot rollback - another BunSqliteTransaction began the transaction"),
+        refused,
+        refused,
+      ]
+    assert refusals("insert into notes (body) values ('stays')") == [refused, refused, refused]
+    tx.rollback()
+    keep("kept")
+    bodies()
+  }
+  assert after == ["kept"]
+}
+
+@test
+fn a_transaction_that_the_program_ended_cannot_be_rolled_back() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    ["end", "commit"].each(|text| {
+      tx.begin()
+      Sql.execute("insert into notes (body) values ('ended')", [])
+      Sql.execute(text, [])
+      Sql.execute("insert into notes (body) values ('alone')", [])
+      assert refusal(|| tx.rollback()) == Some("cannot rollback - no transaction is active")
+    })
+    tx.begin()
+    Sql.execute("commit", [])
+    keep("next")
+    bodies()
+  }
+  assert after == ["ended", "alone", "ended", "alone", "next"]
+}
+
+@test
+fn a_transaction_is_ended_by_the_handler_that_began_it() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    tx.begin()
+    Sql.execute("insert into notes (body) values ('kept')", [])
+    with BunSqliteTransaction {
+      other <- Transaction
+      assert refusal(|| other.commit())
+        == Some("cannot commit - another BunSqliteTransaction began the transaction")
+      assert refusal(|| other.rollback())
+        == Some("cannot rollback - another BunSqliteTransaction began the transaction")
+    }
+    tx.commit()
+    bodies()
+  }
+  assert after == ["kept"]
+}
+
+# Passes statements on, and does not come back from a `commit`.
+handler Slow(committed: use Deferred[()]): Sql {
+  init(committed: use Deferred[()]) { Self(committed:) }
+  suspend fn query(statement, resume) {
+    sql <- Sql
+    resume(sql.query(statement))
+  }
+  suspend fn execute(statement, resume) {
+    sql <- Sql
+    count = sql.execute(statement)
+    if statement.text.starts_with("commit") {
+      self.committed.complete(())
+      with never = Deferred[()] { never.await() }
+    }
+    resume(count)
+  }
+  suspend fn batch(statements, resume) {
+    sql <- Sql
+    resume(sql.batch(statements))
+  }
+}
+
+@test
+fn a_task_interrupted_after_its_commit_leaves_the_transaction_of_another() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    tx <- Transaction
+    with committed = Deferred[()], group = Task.Group {
+      _ = group.start(|| with Slow(committed), BunSqliteTransaction { keep("first") })
+      committed.await()
+      tx.begin()
+      Sql.execute("insert into notes (body) values ('second')", [])
+    }
+    tx.commit()
+    bodies()
+  }
+  assert after == ["first", "second"]
+}
+
+@test
+fn a_batch_does_not_begin_or_end_a_transaction() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    insert = Statement(text: "insert into notes (body) values ('stays')", params: [])
+    refuse_all = || {
+      [
+        ("begin", "begin"),
+        ("commit", "commit"),
+        ("END transaction", "end"),
+        ("; /* to */ rollback", "rollback"),
+        ("ROLLBACK/**/transaction \"a b\" TO savepoint s", "rollback"),
+        ("savepoint inner", "savepoint"),
+        ("release s", "release"),
+      ].each(|(text, word)| {
+        assert refusal(|| {
+          sql <- Sql
+          _ = sql.batch([insert, Statement(text:, params: []), insert])
+        })
+          == Some("cannot run #{word} within a batch")
+      })
+    }
+    refuse_all()
+    Sql.transaction(|| {
+      Sql.execute("insert into notes (body) values ('kept')", [])
+      Sql.execute("savepoint s", [])
+      refuse_all()
+    })
+    bodies()
+  }
+  assert after == ["kept"]
+}
+
+# Two inserts, with the second of which SQLite closes the transaction by itself.
+fn close_the_transaction() -> () fails SqlError uses { Sql } {
+  Sql.execute("insert into notes (id, body) values (1, 'dropped')", [])
+  Sql.execute("insert or rollback into notes (id, body) values (1, 'closes')", []) escape {
+    SqlError(..) -> 0
+  }
+  ()
+}
+
+fn keep(body: String) -> () fails SqlError uses { Sql, Transaction } {
+  Sql.transaction(|| Sql.execute("insert into notes (body) values (?)", [Text(body)]))
+  ()
+}
+
+@test
+fn a_transaction_follows_one_whose_commit_failed() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    assert refusal(|| Sql.transaction(close_the_transaction))
+      == Some("cannot commit - no transaction is active")
+    keep("a")
+    keep("b")
+    bodies()
+  }
+  assert after == ["a", "b"]
+}
+
+@test
+fn a_transaction_follows_one_that_was_interrupted() {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+    setup()
+    [close_the_transaction, keep_open].each(|body| {
+      with ready = Deferred[()], group = Task.Group {
+        _ = group.start(|| {
+          Sql.transaction(|| {
+            body()
+            ready.complete(())
+            with never = Deferred[()] { never.await() }
+          })
+        })
+        ready.await()
+      }
+    })
+    keep("a")
+    bodies()
+  }
+  assert after == ["a"]
+}
+
+fn keep_open() -> () fails SqlError uses { Sql } {
+  Sql.execute("insert into notes (body) values ('dropped')", [])
+  ()
+}
+
+# Each task has its own BunSqliteTransaction, and they share the connection.
+@test
+fn a_transaction_that_sqlite_closed_is_known_to_the_whole_connection() {
+  (told, after) = with BunSqlite(path: ":memory:") {
+    setup()
+    with closed = Deferred[()], told = Deferred[Option[String]], group = Task.Group {
+      first = group.start(|| {
+        with BunSqliteTransaction {
+          refusal(|| {
+            Sql.transaction(|| {
+              close_the_transaction()
+              closed.complete(())
+              told.await()
+              ()
+            })
+          })
+        }
+      })
+      closed.await()
+      with BunSqliteTransaction {
+        told.complete(refusal(|| keep("too early")))
+        assert first.join() == Some("cannot commit - no transaction is active")
+        keep("kept")
+      }
+      (told.await(), bodies())
+    }
+  }
+  assert told == Some("cannot start a transaction within a transaction")
+  assert after == ["kept"]
+}
+
+@test
+fn a_transaction_written_by_hand_is_as_sqlite_has_it() {
+  after = with BunSqlite(path: ":memory:") {
+    setup()
+    Sql.execute("begin", [])
+    close_the_transaction()
+    Sql.execute("begin", [])
+    Sql.execute("insert into notes (body) values ('kept')", [])
+    Sql.execute("commit", [])
+    bodies()
+  }
+  assert after == ["kept"]
 }
 
 @test
