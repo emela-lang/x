@@ -1,14 +1,16 @@
 // A small WebSocket server on `node:http` for the tests of SystemWebSocket. It listens on a free
 // port of 127.0.0.1 and, on each connection:
 //
-// - sends `hello` first when the path is `/hello`, and refuses the handshake with 403 at `/refuse`
+// - sends `hello` first when the path is `/hello`, refuses the handshake with 403 at `/refuse`,
+//   and never answers it at `/silent`
 // - echoes each text and binary message
 // - answers the text `close <code> <reason>` by closing with that code and reason
 // - answers the text `drop` by destroying the socket without a close
 // - answers the text `burst <n>` by sending `0` to `n - 1`
 // - pings the client after each message, to see that the host answers by itself
 //
-// Only unfragmented frames are read, which is what the clients send.
+// Only unfragmented frames are read, which is what the clients send. A socket that the client
+// ends is ended too, so that `openSockets` counts only the connections the client keeps open.
 
 import http from "node:http";
 import crypto from "node:crypto";
@@ -74,6 +76,7 @@ function serve(socket, path) {
   sockets.add(socket);
   socket.on("close", () => sockets.delete(socket));
   socket.on("error", () => {});
+  socket.on("end", () => socket.end());
   let pending = Buffer.alloc(0);
   let closing = false;
   if (path === "/hello") socket.write(frame(0x1, Buffer.from("hello")));
@@ -117,6 +120,14 @@ export function start() {
     res.writeHead(426).end();
   });
   server.on("upgrade", (req, socket) => {
+    if (req.url === "/silent") {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      socket.on("end", () => socket.end());
+      socket.resume();
+      return;
+    }
     if (req.url === "/refuse") {
       socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
       return;
@@ -139,7 +150,7 @@ export function start() {
 /** The URL of the server, with `path`. */
 export const url = (s, path) => `ws://127.0.0.1:${s.server.address().port}${path}`;
 
-/** How many connections the server has open. */
+/** How many connections that asked for a handshake the server has open, answered or not. */
 export const openSockets = (s) => s.sockets.size;
 
 /** Stops the server and destroys the sockets it still has. */

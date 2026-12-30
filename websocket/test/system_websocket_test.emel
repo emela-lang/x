@@ -198,3 +198,21 @@ fn a_connect_that_loses_a_race_leaves_no_connection_open() {
     assert server.open_sockets() == 1
   }
 }
+
+@test
+fn an_interrupted_connect_to_a_server_that_never_answers_leaves_nothing_open() {
+  with LocalServer, SystemClock {
+    clock <- Clock
+    server <- Server
+    target = url("/silent")
+    with SystemWebSocket {
+      ws <- WebSocket
+      assert Task.timeout(200, || ws.connect(target)) == None
+      clock.sleep(300)
+      assert server.open_sockets() == 0
+      Task.race([|| ws.connect(target), || ws.connect(url("/"))])
+    }
+    clock.sleep(300)
+    assert server.open_sockets() == 0
+  }
+}

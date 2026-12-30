@@ -16,9 +16,15 @@
 // connection. Pings are answered by the host and never reach the queue.
 //
 // Waits take the AbortSignal that the runtime appends (`[target.js.abort]`). An aborted `connect`
-// closes the socket (once it opens, when it is still opening); an aborted `receive` leaves the
-// queue as it is. The registry keeps a closed connection until its release, so that `close` on it
-// still does nothing.
+// closes the socket, opened or not; an aborted `receive` leaves the queue as it is. The registry
+// keeps a closed connection until its release, so that `close` on it still does nothing, and the
+// sockets still opening, so that its release closes them too.
+//
+// Closing a socket that is still opening closes its TCP connection at once (checked on Node.js
+// 22.14, 22.24 and 24.22). After that, Node.js's fetch (undici) opens one more idle TCP connection
+// to the same server, sends nothing on it, and closes it by its keep-alive timeout: at once on
+// Node.js 24, after about 4 s on Node.js 22. That connection belongs to undici's pool, not to the
+// socket, and the public API has no way to close it sooner; it does not keep the process alive.
 
 let nextId = 1;
 
@@ -47,13 +53,21 @@ const describe = (e) => {
 };
 
 /** A new registry, for the init of a SystemWebSocket. */
-export const openRegistry = () => ({ released: false, conns: new Map() });
+export const openRegistry = () => ({ released: false, conns: new Map(), opening: new Set() });
 
 /** Closes the connections of `registry` that are still open, for the release of its SystemWebSocket. */
 export function releaseRegistry(registry) {
   registry.released = true;
   for (const conn of registry.conns.values()) shut(conn, 1000, "");
   registry.conns.clear();
+  for (const ws of registry.opening) {
+    try {
+      ws.close();
+    } catch {
+      // It is given up either way.
+    }
+  }
+  registry.opening.clear();
 }
 
 /** Opens a connection to `url`, and resolves once the handshake is done or has failed. */
@@ -84,6 +98,7 @@ export function connect(registry, url, signal) {
     const finish = (o) => {
       if (done) return;
       done = true;
+      registry.opening.delete(ws);
       ws.removeEventListener("open", onOpen);
       ws.removeEventListener("error", onError);
       ws.removeEventListener("close", onClose);
@@ -106,17 +121,12 @@ export function connect(registry, url, signal) {
     const onError = (e) => giveUp(describe(e) || "the connection failed before it opened");
     const onClose = (e) => giveUp(`closed with ${e.code} before it opened`);
     const onAbort = () => {
-      if (!opened) {
-        // Closing a socket that is CONNECTING leaves its TCP connection open on Node.js when the
-        // handshake has already been answered, so the socket is left to open and closed then.
-        finish(outcome({ error: "ConnectFailed", message: "aborted" }));
-        ws.addEventListener("open", () => ws.close(1000), { once: true });
-        return;
-      }
+      if (!opened) return giveUp("aborted");
       registry.conns.delete(conn.id);
       shut(conn, 1000, "");
     };
     if (signal?.aborted) return onAbort();
+    registry.opening.add(ws);
     signal?.addEventListener("abort", onAbort, { once: true });
     ws.addEventListener("open", onOpen);
     ws.addEventListener("error", onError);

@@ -52,7 +52,8 @@ fn main() {
 | `SystemWebSocket` | JS の global の `WebSocket`（Node.js 22 以降，Bun，Deno，ブラウザ）．release で，開いたまま残っている接続を 1000 で閉じる |
 | `TestWebSocket` | `State[TestServer]` の server を相手にする．どの操作もその場で終わり，suspend しない |
 
-- `SystemWebSocket` で `connect` を待っている fiber を中断すると接続をやめる．`receive` を中断しても，届いたメッセージは次の `receive` に残る
+- `SystemWebSocket` で `connect` を待っている fiber を中断すると接続をやめ，socket を閉じる．開いた後，fiber が先へ進む前に中断されたとき（`Task.race` で負けたときなど）も閉じる．release は，まだ開いていない socket も閉じる．`receive` を中断しても，届いたメッセージは次の `receive` に残る
+- 開く前に閉じた socket の TCP の接続はすぐに閉じる．ただし Node.js の fetch（undici）はその後，同じ server へ何も送らない待機中の接続を 1 本張り，keep-alive の期限で閉じる（Node.js 24 ではすぐ，22 では約 4 秒後）．これは undici の接続の pool のもので，公開の API からは早く閉じられない．プロセスが終わるのは妨げない
 - ping には host が自分で pong を返し，プログラムには見せない
 - 待っていない間に届いたメッセージは host 側に届いた順に溜め，`receive` が取り出す．溜める数に上限はない
 
