@@ -16,8 +16,9 @@
 // connection. Pings are answered by the host and never reach the queue.
 //
 // Waits take the AbortSignal that the runtime appends (`[target.js.abort]`). An aborted `connect`
-// closes the socket; an aborted `receive` leaves the queue as it is. The registry keeps a closed
-// connection until its release, so that `close` on it still does nothing.
+// closes the socket (once it opens, when it is still opening); an aborted `receive` leaves the
+// queue as it is. The registry keeps a closed connection until its release, so that `close` on it
+// still does nothing.
 
 let nextId = 1;
 
@@ -72,15 +73,21 @@ export function connect(registry, url, signal) {
   // A connection that fails before it opens gives `error` and then `close` (WHATWG), but Node.js
   // before 22.24 gives only `error` and leaves the socket CONNECTING. So `error` ends the wait by
   // itself, and the socket is closed; the `close` that may follow finds no listener.
+  //
+  // The fiber can be interrupted even after the connection opens, before it goes on with it (it
+  // loses a `Task.race`, for example); the runtime then aborts `signal`, and the connection is
+  // closed and taken out of the registry, since nobody holds it. As in `receive`, the runtime does
+  // not abort `signal` once the fiber has gone on, so the listener is left on it.
   return new Promise((resolve) => {
     let done = false;
+    let opened = false;
     const finish = (o) => {
       if (done) return;
       done = true;
-      signal?.removeEventListener("abort", onAbort);
       ws.removeEventListener("open", onOpen);
       ws.removeEventListener("error", onError);
       ws.removeEventListener("close", onClose);
+      if (!opened) signal?.removeEventListener("abort", onAbort);
       resolve(o);
     };
     const giveUp = (message) => {
@@ -92,12 +99,23 @@ export function connect(registry, url, signal) {
       }
     };
     const onOpen = () => {
+      opened = true;
       registry.conns.set(conn.id, conn);
       finish(outcome({ id: conn.id }));
     };
     const onError = (e) => giveUp(describe(e) || "the connection failed before it opened");
     const onClose = (e) => giveUp(`closed with ${e.code} before it opened`);
-    const onAbort = () => giveUp("aborted");
+    const onAbort = () => {
+      if (!opened) {
+        // Closing a socket that is CONNECTING leaves its TCP connection open on Node.js when the
+        // handshake has already been answered, so the socket is left to open and closed then.
+        finish(outcome({ error: "ConnectFailed", message: "aborted" }));
+        ws.addEventListener("open", () => ws.close(1000), { once: true });
+        return;
+      }
+      registry.conns.delete(conn.id);
+      shut(conn, 1000, "");
+    };
     if (signal?.aborted) return onAbort();
     signal?.addEventListener("abort", onAbort, { once: true });
     ws.addEventListener("open", onOpen);

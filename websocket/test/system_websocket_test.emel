@@ -8,6 +8,8 @@ import Lib.{WebSocket, SystemWebSocket, Connection, Text, Binary, ConnectFailed,
 ## The URLs of the local server.
 effect Server {
   fn url(path: String) -> String
+  ## How many connections the server has open.
+  fn open_sockets() -> Int
 }
 
 @external
@@ -19,6 +21,9 @@ suspend fn start_server() -> Handle
 @external(js, "./server.mjs", "url")
 fn server_url(s: Handle, path: String) -> String uses {}
 
+@external(js, "./server.mjs", "openSockets")
+fn server_open_sockets(s: Handle) -> Int
+
 @external(js, "./server.mjs", "stop")
 fn stop_server(s: Handle) -> ()
 
@@ -28,6 +33,8 @@ handler LocalServer(handle: Handle): Server {
   release { stop_server(self.handle) }
 
   fn url(path) { server_url(self.handle, path) }
+
+  fn open_sockets() { server_open_sockets(self.handle) }
 }
 
 fn url(path: String) -> String uses { Server } {
@@ -176,5 +183,18 @@ fn a_receive_that_loses_a_race_leaves_its_message() {
     first = Task.race([|| ws.receive(a), || ws.receive(b)])
     assert first == Text(text: "a")
     assert Task.timeout(1000, || ws.receive(b)) == Some(Text(text: "b"))
+  }
+}
+
+@test
+fn a_connect_that_loses_a_race_leaves_no_connection_open() {
+  with LocalServer, SystemWebSocket, SystemClock {
+    ws <- WebSocket
+    clock <- Clock
+    server <- Server
+    target = url("/")
+    Task.race([|| ws.connect(target), || ws.connect(target)])
+    clock.sleep(500)
+    assert server.open_sockets() == 1
   }
 }

@@ -139,6 +139,9 @@ export function start() {
 /** The URL of the server, with `path`. */
 export const url = (s, path) => `ws://127.0.0.1:${s.server.address().port}${path}`;
 
+/** How many connections the server has open. */
+export const openSockets = (s) => s.sockets.size;
+
 /** Stops the server and destroys the sockets it still has. */
 export function stop(s) {
   for (const socket of s.sockets) socket.destroy();
