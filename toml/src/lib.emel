@@ -72,7 +72,7 @@ fn document(rest: Rest, root: Map[String, Node], current: List[String]) -> Map[S
   fails SyntaxError {
   start = skip_blank(rest)
   start.chars match {
-    []                                            -> root
+    []                                               -> root
     ["[", "[", ..more] -> {
       (keys, after_keys) = key(skip_blank(Rest(chars: more, offset: start.offset + 2)))
       after_close = after_keys.chars match {
@@ -91,7 +91,7 @@ fn document(rest: Rest, root: Map[String, Node], current: List[String]) -> Map[S
       defined = header(root, keys, False, start.offset)
       document(end_of_line(after_close), defined, keys)
     }
-    [c, ..] if c == "#" || c == "\n" || c == "\r" -> document(end_of_line(start), root, current)
+    [c, ..] where c == "#" || c == "\n" || c == "\r" -> document(end_of_line(start), root, current)
     _ -> {
       (keys, value, after) = key_value(start)
       assigned = assign_at(root, current, keys, value, start.offset)
@@ -129,8 +129,10 @@ fn header(
             Table(Explicit, Map.empty())
           }
         }
-        Some(Table(Implicit, inner)) if !array -> Table(Explicit, inner)
-        Some(Tables(newer_first)) if array -> Tables([Table(Explicit, Map.empty()), ..newer_first])
+        Some(Table(Implicit, inner)) where !array -> Table(Explicit, inner)
+        Some(Tables(newer_first)) where array -> Tables(
+          [Table(Explicit, Map.empty()), ..newer_first],
+        )
         _ -> fail SyntaxError(message: "`#{key}` is already defined", offset:)
       }
       entries.insert(key, defined)
@@ -260,7 +262,7 @@ fn value(rest: Rest) -> (Dynamic, Rest) fails SyntaxError {
     ["f", "a", "l", "s", "e", ..more] -> (Bool(False), Rest(chars: more, offset: rest.offset + 5))
     ["[", ..more] -> array(Rest(chars: more, offset: rest.offset + 1))
     ["{", ..more] -> inline_table(Rest(chars: more, offset: rest.offset + 1))
-    [c, ..] if c == "+" || c == "-" || c == "i" || c == "n" || is_digit(c) -> scalar(rest)
+    [c, ..] where c == "+" || c == "-" || c == "i" || c == "n" || is_digit(c) -> scalar(rest)
     []            -> fail SyntaxError(message: "unexpected end of input", offset: rest.offset)
     _             -> fail SyntaxError(message: "expected a value", offset: rest.offset)
   }
@@ -413,9 +415,9 @@ fn closing(
   quote: String,
 ) -> (String, Rest) {
   (extra, more) = chars match {
-    [a, b, ..more] if a == quote && b == quote -> ([a, b], more)
-    [a, ..more] if a == quote                  -> ([a], more)
-    _                                          -> ([], chars)
+    [a, b, ..more] where a == quote && b == quote -> ([a, b], more)
+    [a, ..more] where a == quote                  -> ([a], more)
+    _                                             -> ([], chars)
   }
   (extra.append(reversed).reverse().join(""), Rest(chars: more, offset: offset + extra.length()))
 }
@@ -423,16 +425,16 @@ fn closing(
 # Whether only blanks are left before the end of the line.
 fn line_ends(chars: List[String]) -> Bool {
   chars match {
-    [c, ..more] if c == " " || c == "\t" -> line_ends(more)
-    ["\n", ..]                           -> True
-    ["\r", "\n", ..]                     -> True
-    _                                    -> False
+    [c, ..more] where c == " " || c == "\t" -> line_ends(more)
+    ["\n", ..]                              -> True
+    ["\r", "\n", ..]                        -> True
+    _                                       -> False
   }
 }
 
 fn skip_space_only(rest: Rest) -> Rest {
   rest.chars match {
-    [c, ..more] if c == " " || c == "\t" || c == "\n" -> skip_space_only(
+    [c, ..more] where c == " " || c == "\t" || c == "\n" -> skip_space_only(
       Rest(chars: more, offset: rest.offset + 1),
     )
     ["\r", "\n", ..more] -> skip_space_only(Rest(chars: more, offset: rest.offset + 2))
@@ -498,7 +500,7 @@ fn check_characters(chars: List[String], offset: Int) -> () fails SyntaxError {
 fn scalar(rest: Rest) -> (Dynamic, Rest) fails SyntaxError {
   (first, after_first) = span(rest.chars, is_scalar)
   (lexeme, more) = after_first match {
-    [" ", a, b, ":", ..] if is_date(first) && is_digit(a) && is_digit(b) -> {
+    [" ", a, b, ":", ..] where is_date(first) && is_digit(a) && is_digit(b) -> {
       (time, more) = span(after_first.drop(1), is_scalar)
       (first.append([" ", ..time]), more)
     }
@@ -564,7 +566,7 @@ fn date_time(chars: List[String]) -> Bool {
         valid = month >= 1 && month <= 12 && day >= 1 && day <= days_in(year, month)
         rest_valid = more match {
           [] -> True
-          [t, ..time] if t == "T" || t == "t" || t == " " -> local_time(time) match {
+          [t, ..time] where t == "T" || t == "t" || t == " " -> local_time(time) match {
             Some(offset) -> time_offset(offset)
             None         -> False
           }
@@ -580,7 +582,7 @@ fn date_time(chars: List[String]) -> Bool {
 # Reads `hh:mm:ss` and a fraction, and returns what comes after them.
 fn local_time(chars: List[String]) -> Option[List[String]] {
   chars match {
-    [h1, h2, ":", m1, m2, ":", s1, s2, ..more] if [h1, h2, m1, m2, s1, s2].all(is_digit) -> {
+    [h1, h2, ":", m1, m2, ":", s1, s2, ..more] where [h1, h2, m1, m2, s1, s2].all(is_digit) -> {
       if digits_value([h1, h2]) > 23 || digits_value([m1, m2]) > 59 || digits_value([s1, s2]) > 60 {
         None
       } else {
@@ -599,12 +601,12 @@ fn local_time(chars: List[String]) -> Option[List[String]] {
 
 fn time_offset(chars: List[String]) -> Bool {
   chars match {
-    []                          -> True
-    [z] if z == "Z" || z == "z" -> True
-    [sign, h1, h2, ":", m1, m2] if sign == "+" || sign == "-" -> {
+    []                             -> True
+    [z] where z == "Z" || z == "z" -> True
+    [sign, h1, h2, ":", m1, m2] where sign == "+" || sign == "-" -> {
       [h1, h2, m1, m2].all(is_digit) && digits_value([h1, h2]) <= 23 && digits_value([m1, m2]) <= 59
     }
-    _                           -> False
+    _                              -> False
   }
 }
 
@@ -643,11 +645,11 @@ fn decimal(sign: String, chars: List[String]) -> Option[Number.Number] {
   }
   has_fraction = after_whole != after_fraction
   (exponent_sign, exponent_part, after_exponent) = after_fraction match {
-    [e, s, ..more] if (e == "e" || e == "E") && (s == "+" || s == "-") -> {
+    [e, s, ..more] where (e == "e" || e == "E") && (s == "+" || s == "-") -> {
       (digits, after) = span(more, |c| is_digit(c) || c == "_")
       (s, digits, after)
     }
-    [e, ..more] if e == "e" || e == "E" -> {
+    [e, ..more] where e == "e" || e == "E" -> {
       (digits, after) = span(more, |c| is_digit(c) || c == "_")
       ("", digits, after)
     }
@@ -753,8 +755,10 @@ fn hex(c: String) -> Option[Int] {
 # Skips spaces and tabs.
 fn skip_blank(rest: Rest) -> Rest {
   rest.chars match {
-    [c, ..more] if c == " " || c == "\t" -> skip_blank(Rest(chars: more, offset: rest.offset + 1))
-    _                                    -> rest
+    [c, ..more] where c == " " || c == "\t" -> skip_blank(
+      Rest(chars: more, offset: rest.offset + 1),
+    )
+    _ -> rest
   }
 }
 
@@ -803,8 +807,8 @@ fn span_reversed(
   reversed: List[String],
 ) -> (List[String], List[String]) {
   chars match {
-    [c, ..more] if f(c) -> span_reversed(more, f, [c, ..reversed])
-    _                   -> (reversed, chars)
+    [c, ..more] where f(c) -> span_reversed(more, f, [c, ..reversed])
+    _                      -> (reversed, chars)
   }
 }
 

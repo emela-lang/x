@@ -78,10 +78,10 @@ fn scalar(value: Dynamic, root: Bool) -> String {
 fn text(s: String, typed: Bool, line_start: Bool) -> String {
   chars = s.code_points().filter_map(String.from_code_point)
   safe = chars match {
-    [".", ".", "."] if line_start          -> False
-    [".", ".", ".", " ", ..] if line_start -> False
-    [first, ..]                            -> is_safe_start(first) && chars.all(is_safe)
-    []                                     -> False
+    [".", ".", "."] where line_start          -> False
+    [".", ".", ".", " ", ..] where line_start -> False
+    [first, ..]                               -> is_safe_start(first) && chars.all(is_safe)
+    []                                        -> False
   }
   if safe && !s.ends_with(" ") && (!typed || Scalar.is_text(s)) {
     s

@@ -123,9 +123,9 @@ fn value(alphabet: Alphabet, c: Int) -> Option[Int] {
 # The value of the character `c` at `offset`, which must be in the alphabet.
 fn digit(alphabet: Alphabet, c: Int, offset: Int) -> Int fails Base64Error {
   alphabet.value(c) match {
-    Some(v)          -> v
-    None if c == PAD -> fail Base64Error(message: "unexpected `=`", offset:)
-    None             -> fail Base64Error(message: "expected a base64 character", offset:)
+    Some(v)             -> v
+    None where c == PAD -> fail Base64Error(message: "unexpected `=`", offset:)
+    None                -> fail Base64Error(message: "expected a base64 character", offset:)
   }
 }
 

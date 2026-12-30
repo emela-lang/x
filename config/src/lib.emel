@@ -57,8 +57,8 @@ pub fn load[A: Decode + Shaped](prefix: String) -> A fails ConfigError uses { En
   env <- Env
   values = fields.filter_map(|field| {
     env.get(variable(prefix, field.name)) match {
-      Some(text) if text != "" -> Some((field.name, from_text(field.shape, text)))
-      _                        -> unset(field.shape).map(|d| (field.name, d))
+      Some(text) where text != "" -> Some((field.name, from_text(field.shape, text)))
+      _                           -> unset(field.shape).map(|d| (field.name, d))
     }
   })
   Decode.from_dynamic_all(Dynamic.object(values)) escape {
@@ -164,9 +164,9 @@ fn problem(prefix: String, e: DecodeError) -> Problem {
     }
   }).join("")
   message = (e.actual, rest) match {
-    (Null, [])    -> "is not set"
-    _ if at == "" -> "expected #{e.expected}, found #{e.actual.kind()}"
-    _             -> "#{at}: expected #{e.expected}, found #{e.actual.kind()}"
+    (Null, [])       -> "is not set"
+    _ where at == "" -> "expected #{e.expected}, found #{e.actual.kind()}"
+    _                -> "#{at}: expected #{e.expected}, found #{e.actual.kind()}"
   }
   Problem(variable: variable(prefix, field), message:)
 }
@@ -175,7 +175,7 @@ fn problem(prefix: String, e: DecodeError) -> Problem {
 ## `with TestEnv(vars: [("APP_PORT", "8080")]) { Config.load("APP_") }`.
 pub handler TestEnv(vars: Map[String, String]): Env {
   init(vars: List[(String, String)]) {
-    TestEnv(vars: Map.from_list(vars))
+    Self(vars: Map.from_list(vars))
   }
   fn get(name) {
     self.vars.get(name)
