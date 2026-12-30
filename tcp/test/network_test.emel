@@ -1,0 +1,374 @@
+# What only a test network can do: break connections, and let time pass at once.
+
+import Std.Bytes.{Bytes}
+import Std.Cause.{Cause}
+import Std.Clock.{Clock, SystemClock, TestClock}
+import Std.Deferred.{Deferred}
+import Std.Exit.{Failure, Success}
+import Std.Instant.{Instant}
+import Std.Queue.{Queue, QueueClosed}
+import Std.State.{State}
+import Std.Task.{Task}
+import Lib
+import Lib.{Connection, ConnectionClosed, HostNotFound, TcpFailure, TcpStream}
+
+error Silent(peer: String) derive Show
+
+fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
+
+## One line within 30 seconds.
+fn ask(conn: Connection) -> Option[String]
+  fails Silent | Lib.LineTooLong | Lib.InvalidText | ConnectionClosed | TcpFailure
+  uses { TcpStream, Clock, Async } {
+  Task.timeout(30_000, || conn.read_line(100))
+    |> Option.or_fail(Silent(peer: Lib.to_string(conn.peer())))
+}
+
+fn at_zero[A, E, R](body: fn() -> A fails E uses { Clock, R }) -> (A, Instant)
+  fails E
+  uses { Async, R } {
+  State.run(Instant.from_unix_milliseconds(Int64.from_int(0)), || with TestClock { body() })
+}
+
+@test
+fn a_peer_that_vanishes_is_given_up_after_the_timeout() {
+  (_, end) = at_zero(|| {
+    Lib.with_test_network(3, || {
+      Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+        client = Lib.connect("lidar.example", 7000)
+        server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        client.write(text("hello\n"))
+        assert ask(server) == Some("hello")
+        client.cut()
+        client.write(text("never arrives\n"))
+        gave_up = ask(server) escape {
+          Silent(peer:) -> Some(peer)
+        }
+        assert gave_up == Some("127.0.0.1:49153")
+      })
+    })
+  })
+  assert end.to_unix_milliseconds() == Int64.from_int(30_000)
+}
+
+@test
+fn a_reset_gives_what_had_arrived_and_then_fails() {
+  Lib.with_test_network(100, || {
+    Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+      client = Lib.connect("127.0.0.1", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      client.write(text("abc"))
+      client.reset()
+      assert server.read(10) == Some(text("abc"))
+      after = server.read(10) escape {
+        ConnectionClosed(peer:) -> Some(text("closed #{peer.port}"))
+      }
+      assert after == Some(text("closed #{client.local().port}"))
+    })
+  })
+}
+
+@test
+fn a_read_gives_no_more_than_a_segment() {
+  Lib.with_test_network(2, || {
+    Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+      client = Lib.connect("127.0.0.1", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      client.write(text("abcde"))
+      assert server.read(10) == Some(text("ab"))
+      assert server.read_exact(3) == Some(text("cde"))
+    })
+  })
+}
+
+@test
+fn names_that_end_in_invalid_are_not_found() {
+  Lib.with_test_network(2, || {
+    missing = Lib.with_connection("no.invalid", 7000, Lib.options(), |_| "") escape {
+      HostNotFound(host:) -> host
+    }
+    assert missing == "no.invalid"
+  })
+}
+
+@test
+fn a_test_listener_avoids_fixed_ports_and_matches_the_right_ip_family() {
+  Lib.with_test_network(20, || {
+    fixed = Lib.listen("0.0.0.0", 49_153)
+    dynamic = Lib.listen("127.0.0.1", 0)
+    assert dynamic.address().port != fixed.address().port
+    refused = Lib.with_connection("::1", 49_153, Lib.options(), |_| False) escape {
+      Lib.ConnectionRefused(..) -> True
+    }
+    assert refused
+    six = Lib.listen("::1", 49_153)
+    client = Lib.connect("::1", six.address().port)
+    peer = six.accept() |> Option.or_fail(Silent(peer: "nobody"))
+    assert peer.peer().host == "::1"
+    assert peer.peer() == client.local()
+    ipv4 = Lib.connect("localhost", 49_153)
+    assert ipv4.peer().host == "127.0.0.1"
+    fixed.stop()
+    refused_again = Lib.with_connection("127.0.0.1", 49_153, Lib.options(), |_| False) escape {
+      Lib.ConnectionRefused(..) -> True
+    }
+    assert refused_again
+  })
+}
+
+@test
+fn serve_closes_before_reporting_a_failure() {
+  with SystemClock, reporting = Deferred(), done = Deferred() {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      (_, end) = Task.both(
+        || listener.serve(1, |_| panic("bad request"), |conn, _| {
+          assert conn.peer() == client.local()
+          reporting.complete(())
+          done.await()
+        }),
+        || {
+          reporting.await()
+          end = Task.timeout(100, || client.read(1))
+          done.complete(())
+          listener.stop()
+          end
+        },
+      )
+      assert end == Some(None)
+    })
+  }
+}
+
+@test
+fn a_defect_in_on_failure_interrupts_the_other_connections() {
+  with SystemClock {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      first = Lib.connect("localhost", 7000)
+      _ = Lib.connect("localhost", 7000)
+      result = Exit.attempt(
+        || Task.timeout(
+          300,
+          || listener.serve(
+            2,
+            |conn| {
+              if conn.peer() == first.local() {
+                _ = conn.read(1)
+              } else {
+                panic("bad request")
+              }
+            },
+            |_, _| {
+              listener.stop()
+              panic("report failed")
+            },
+          ),
+        ),
+      )
+      result match {
+        Success(_)     -> panic("serve lost the defect")
+        Failure(cause) -> assert Cause.to_string(cause).contains("report failed")
+      }
+      assert Task.timeout(100, || first.read(1)) == Some(None)
+    })
+  }
+}
+
+@test
+fn accept_skips_a_reset_client() {
+  Lib.with_test_network(1, || {
+    listener = Lib.listen("localhost", 7000)
+    a = Lib.connect("localhost", 7000)
+    b = Lib.connect("localhost", 7000)
+    a.reset()
+    first = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+    assert first.peer() == b.local()
+  })
+}
+
+@test
+fn a_reset_lets_a_waiting_client_into_the_backlog() {
+  with SystemClock {
+    clock <- Clock
+    Lib.with_test_network(1, || {
+      Lib.with_listener("localhost", 7000, Lib.options().with_backlog(1), |listener| {
+        a = Lib.connect("localhost", 7000)
+        (next, _) = Task.both(|| Task.timeout(200, || Lib.connect("localhost", 7000)), || {
+          clock.sleep(10)
+          a.reset()
+        })
+        assert next.is_some()
+        first = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        assert Some(first.peer()) == next.map(Lib.local)
+      })
+    })
+  }
+}
+
+fn write_and_close(unread: Int) {
+  Lib.with_test_network(1, || {
+    listener = Lib.listen("localhost", 7000)
+    block = Bytes.concat(List.range(0, 64).map(|_| text("0123456789abcdef")))
+    data = Bytes.append(Bytes.concat(List.range(0, 64).map(|_| block)), text("x"))
+    [65_535, 65_536, 65_537].each(|size| {
+      sender = Lib.connect("localhost", 7000)
+      reader = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      # With a byte already there, even the shortest write waits for room.
+      prefix = if unread > 0 && size == 65_535 { text("!") } else { Bytes.empty() }
+      if !Bytes.is_empty(prefix) { sender.write(prefix) }
+      bytes = data.slice(0, size)
+      expected = Bytes.append(prefix, bytes.slice(0, size - unread))
+      (sent, _) = Task.both(
+        || {
+          sender.write(bytes)
+          True
+        } escape {
+          ConnectionClosed(..) -> False
+        },
+        || {
+          assert reader.read_exact(Bytes.size(expected)) == Some(expected)
+          reader.close()
+        },
+      )
+      assert sent == (unread == 0)
+      sender.close()
+    })
+  })
+}
+
+@test
+fn a_write_succeeds_after_a_full_read_and_close() {
+  write_and_close(0)
+}
+
+@test
+fn a_write_fails_after_a_partial_read_and_close() {
+  write_and_close(1)
+}
+
+@test
+fn a_cut_keeps_a_full_window_full() {
+  with SystemClock {
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      block = Bytes.concat(List.range(0, 64).map(|_| text("0123456789abcdef")))
+      data = Bytes.append(Bytes.concat(List.range(0, 64).map(|_| block)), text("xx"))
+      (sent, _) = Task.both(|| Task.timeout(100, || client.write(data)), || {
+        # The write has reached the peer, with more than a window still unread.
+        assert server.read(1) == Some(text("0"))
+        server.cut()
+        # Reading the old bytes and cutting again cannot reopen the window.
+        assert server.read_exact(65_537).is_some()
+        client.cut()
+        Lib.listen("localhost", 7001).stop()
+      })
+      assert sent == None
+    })
+  }
+}
+
+@test
+fn a_cut_client_does_not_hear_that_the_listener_stopped() {
+  with SystemClock {
+    Lib.with_test_network(10, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      client.cut()
+      listener.stop()
+      assert Task.timeout(20, || client.read(1)) == None
+    })
+  }
+}
+
+@test
+fn a_cut_after_the_peer_is_gone_changes_nothing() {
+  Lib.with_test_network(10, || {
+    listener = Lib.listen("localhost", 7000)
+    client = Lib.connect("localhost", 7000)
+    (listener.accept() |> Option.or_fail(Silent(peer: "nobody"))).close()
+    assert client.read(1) == None
+    writes = || {
+      client.write(text("x"))
+      "written"
+    } escape {
+      ConnectionClosed(..) -> "closed"
+    }
+    before = writes()
+    client.cut()
+    assert (before, writes()) == ("closed", "closed")
+  })
+}
+
+# What `take` gives if its task is interrupted as soon as `arrive` has let it go on, and if it is
+# then called again unless that task got as far as to hand over what it took.
+fn taken_once[A, E, R](
+  take: fn() -> A fails E uses { R },
+  arrive: fn() -> () fails E uses { R },
+) -> Option[A]
+  fails E | QueueClosed
+  uses { Clock, Async, R } {
+  with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
+    with tasks = Task.Group() {
+      tasks.start(|| {
+        _ = begun.try_offer(())
+        # An interrupted task does not get past `offer`.
+        taken.offer(take())
+      })
+      begun.take()
+      arrive()
+    }
+    if taken.size() == 1 { Some(taken.take()) } else { Task.timeout(5, take) }
+  }
+}
+
+@test
+fn a_task_interrupted_as_something_arrives_leaves_it() {
+  at_zero(|| {
+    Lib.with_test_network(100, || {
+      Lib.with_listener("127.0.0.1", 7000, Lib.options(), |listener| {
+        client = Lib.connect("127.0.0.1", 7000)
+        server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+        some = taken_once(|| server.read(10), || client.write(text("some")))
+        assert some == Some(Some(text("some")))
+        line = taken_once(|| server.read_until(text("\n"), 10), || client.write(text("line\n")))
+        assert line == Some(Some(text("line")))
+        accepted = taken_once(|| listener.accept().map(|conn| conn.peer()), || {
+          _ = Lib.connect("127.0.0.1", 7000)
+          ()
+        })
+        assert accepted.or(None).is_some()
+      })
+    })
+  })
+  ()
+}
+
+@test
+fn a_long_delimiter_arrives_one_byte_at_a_time() {
+  with SystemClock {
+    clock <- Clock
+    Lib.with_test_network(1, || {
+      listener = Lib.listen("localhost", 7000)
+      client = Lib.connect("localhost", 7000)
+      server = listener.accept() |> Option.or_fail(Silent(peer: "nobody"))
+      Task.both(
+        || {
+          List.range(0, 32).each(|_| {
+            client.write(text("A"))
+            clock.sleep(1)
+          })
+          client.write(text("B"))
+          client.finish()
+        },
+        || {
+          assert server.read_until(text("AAAAAAAAAAAAAAAAB"), 16) == Some(text("AAAAAAAAAAAAAAAA"))
+        },
+      )
+      ()
+    })
+  }
+}
