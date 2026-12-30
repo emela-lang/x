@@ -3,6 +3,9 @@
 Bun で動かす Emela のアプリのための handler．Bun の組み込み機能だけを使い，npm の package には依存しない．`Std.Platform` はそのまま Bun で動くので，この Pome は足りない handler だけを持つ．
 
 ```emela
+import Std.Http
+import Std.Http.Request.{Request}
+import Std.Http.Response.{Response}
 import Std.Platform.{Platform}
 import Bun.Sqlite.{BunSqlite, BunSqliteTransaction}
 
