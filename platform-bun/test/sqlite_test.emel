@@ -1,7 +1,7 @@
 # Run with Bun: `EMELA_JS_HOST=bun emela test`.
 
 import Std.Bytes.{Bytes}
-import Std.Deferred.{Deferred}
+import Std.Queue.{Queue, QueueClosed}
 import Std.Dynamic.{Dynamic, Decode, DecodeErrors, Text, Bool, Items, Binary}
 import Std.Dynamic.Number
 import Std.Json
@@ -273,7 +273,7 @@ fn a_connection_setting_survives_a_failed_batch() {
 
 @test
 fn a_transaction_commits_or_rolls_back() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     Sql.transaction(|| Sql.execute("insert into notes (body) values ('kept')", []))
     reason = Sql.transaction(|| {
@@ -289,7 +289,7 @@ fn a_transaction_commits_or_rolls_back() {
 
 @test
 fn a_transaction_does_not_nest() {
-  message = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  message = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     Sql.transaction(|| {
       Sql.transaction(|| ())
       ""
@@ -325,24 +325,24 @@ fn end_what_sqlite_closed() -> List[String]
 
 @test
 fn a_transaction_that_sqlite_closed_still_has_to_be_ended() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction { end_what_sqlite_closed() }
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() { end_what_sqlite_closed() }
   assert after == ["kept"]
 }
 
 # Passes statements on with comments around them, and has a transaction take the write lock at once:
 # `begin/* ... */immediate`.
 handler Traced: Sql {
-  suspend fn query(statement, resume) {
+  fn query(statement) {
     sql <- Sql
-    resume(sql.query(traced(statement)))
+    sql.query(traced(statement))
   }
-  suspend fn execute(statement, resume) {
+  fn execute(statement) {
     sql <- Sql
-    resume(sql.execute(traced(statement)))
+    sql.execute(traced(statement))
   }
-  suspend fn batch(statements, resume) {
+  fn batch(statements) {
     sql <- Sql
-    resume(sql.batch(statements.map(traced)))
+    sql.batch(statements.map(traced))
   }
 }
 
@@ -358,7 +358,7 @@ fn traced(statement: Statement) -> Statement {
 @test
 fn a_handler_between_the_two_may_add_to_the_statements() {
   after = with BunSqlite(path: ":memory:") {
-    with Traced, BunSqliteTransaction { end_what_sqlite_closed() }
+    with Traced, BunSqliteTransaction() { end_what_sqlite_closed() }
   }
   assert after == ["kept"]
 }
@@ -384,7 +384,7 @@ fn refusals(text: String) -> List[Option[String]] uses { Sql } {
 
 @test
 fn nothing_is_written_after_sqlite_closed_the_transaction() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     tx <- Transaction
     tx.begin()
@@ -403,7 +403,7 @@ fn nothing_is_written_after_sqlite_closed_the_transaction() {
 
 @test
 fn a_transaction_that_sqlite_closed_fails_with_the_cause() {
-  told = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  told = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     closed = refusal(|| {
       Sql.transaction(|| {
@@ -433,7 +433,7 @@ const LIKE: String = "/* BunSqliteTransaction 12345678-1234-4123-8123-123456789a
 
 @test
 fn the_text_of_a_statement_is_kept() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     Sql.execute("insert into notes (body) values ('a#{LIKE}b')", [])
     keep(LIKE)
@@ -444,7 +444,7 @@ fn the_text_of_a_statement_is_kept() {
 
 @test
 fn a_statement_written_like_one_of_the_handler_does_not_end_its_transaction() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     Sql.execute("begin #{LIKE}", [])
     Sql.execute("commit", [])
@@ -471,7 +471,7 @@ fn a_statement_written_like_one_of_the_handler_does_not_end_its_transaction() {
 
 @test
 fn a_transaction_that_the_program_ended_cannot_be_rolled_back() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     tx <- Transaction
     ["end", "commit"].each(|text| {
@@ -491,12 +491,12 @@ fn a_transaction_that_the_program_ended_cannot_be_rolled_back() {
 
 @test
 fn a_transaction_is_ended_by_the_handler_that_began_it() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     tx <- Transaction
     tx.begin()
     Sql.execute("insert into notes (body) values ('kept')", [])
-    with BunSqliteTransaction {
+    with BunSqliteTransaction() {
       other <- Transaction
       assert refusal(|| other.commit())
         == Some("cannot commit - another BunSqliteTransaction began the transaction")
@@ -509,36 +509,42 @@ fn a_transaction_is_ended_by_the_handler_that_began_it() {
   assert after == ["kept"]
 }
 
+# Waits until `signal` is closed. Any number of tasks can wait for it, before and after.
+fn wait_for(signal: use Queue[()]) -> () uses { Async } {
+  signal.take() escape { QueueClosed -> () }
+}
+
 # Passes statements on, and does not come back from a `commit`.
-handler Slow(committed: use Deferred[()]): Sql {
-  init(committed: use Deferred[()]) { Self(committed:) }
-  suspend fn query(statement, resume) {
+# `never` is made outside the group: a wait that nothing inside its own `with` can end is a deadlock.
+handler Slow(committed: use Queue[()], never: use Queue[()]): Sql {
+  init(committed: use Queue[()], never: use Queue[()]) { Self(committed:, never:) }
+  fn query(statement) {
     sql <- Sql
-    resume(sql.query(statement))
+    sql.query(statement)
   }
-  suspend fn execute(statement, resume) {
+  fn execute(statement) {
     sql <- Sql
     count = sql.execute(statement)
     if statement.text.starts_with("commit") {
-      self.committed.complete(())
-      with never = Deferred[()] { never.await() }
+      self.committed.close()
+      wait_for(self.never)
     }
-    resume(count)
+    count
   }
-  suspend fn batch(statements, resume) {
+  fn batch(statements) {
     sql <- Sql
-    resume(sql.batch(statements))
+    sql.batch(statements)
   }
 }
 
 @test
 fn a_task_interrupted_after_its_commit_leaves_the_transaction_of_another() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     tx <- Transaction
-    with committed = Deferred[()], group = Task.Group {
-      _ = group.start(|| with Slow(committed), BunSqliteTransaction { keep("first") })
-      committed.await()
+    with committed = Queue[()](capacity: 1), never = Queue[()](capacity: 1), group = Task.Tasks() {
+      _ = group.start(|| with Slow(committed, never), BunSqliteTransaction() { keep("first") })
+      wait_for(committed)
       tx.begin()
       Sql.execute("insert into notes (body) values ('second')", [])
     }
@@ -550,7 +556,7 @@ fn a_task_interrupted_after_its_commit_leaves_the_transaction_of_another() {
 
 @test
 fn a_batch_does_not_begin_or_end_a_transaction() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     insert = Statement(text: "insert into notes (body) values ('stays')", params: [])
     refuse_all = || {
@@ -597,7 +603,7 @@ fn keep(body: String) -> () fails SqlError uses { Sql, Transaction } {
 
 @test
 fn a_transaction_follows_one_whose_commit_failed() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     assert refusal(|| Sql.transaction(close_the_transaction))
       == Some("cannot commit - no transaction is active")
@@ -610,18 +616,18 @@ fn a_transaction_follows_one_whose_commit_failed() {
 
 @test
 fn a_transaction_follows_one_that_was_interrupted() {
-  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction {
+  after = with BunSqlite(path: ":memory:"), BunSqliteTransaction() {
     setup()
     [close_the_transaction, keep_open].each(|body| {
-      with ready = Deferred[()], group = Task.Group {
+      with ready = Queue[()](capacity: 1), never = Queue[()](capacity: 1), group = Task.Tasks() {
         _ = group.start(|| {
           Sql.transaction(|| {
             body()
-            ready.complete(())
-            with never = Deferred[()] { never.await() }
+            ready.close()
+            wait_for(never)
           })
         })
-        ready.await()
+        wait_for(ready)
       }
     })
     keep("a")
@@ -638,31 +644,32 @@ fn keep_open() -> () fails SqlError uses { Sql } {
 # Each task has its own BunSqliteTransaction, and they share the connection.
 @test
 fn a_transaction_that_sqlite_closed_is_known_to_the_whole_connection() {
-  (told, after) = with BunSqlite(path: ":memory:") {
+  (refused, after) = with BunSqlite(path: ":memory:") {
     setup()
-    with closed = Deferred[()], told = Deferred[Option[String]], group = Task.Group {
+    with closed = Queue[()](capacity: 1), told = Queue[()](capacity: 1), group = Task.Tasks() {
       first = group.start(|| {
-        with BunSqliteTransaction {
+        with BunSqliteTransaction() {
           refusal(|| {
             Sql.transaction(|| {
               close_the_transaction()
-              closed.complete(())
-              told.await()
-              ()
+              closed.close()
+              wait_for(told)
             })
           })
         }
       })
-      closed.await()
-      with BunSqliteTransaction {
-        told.complete(refusal(|| keep("too early")))
+      wait_for(closed)
+      refused = with BunSqliteTransaction() {
+        answer = refusal(|| keep("too early"))
+        told.close()
         assert first.join() == Some("cannot commit - no transaction is active")
         keep("kept")
+        answer
       }
-      (told.await(), bodies())
+      (refused, bodies())
     }
   }
-  assert told == Some("cannot start a transaction within a transaction")
+  assert refused == Some("cannot start a transaction within a transaction")
   assert after == ["kept"]
 }
 

@@ -21,7 +21,7 @@ import Std.Http.Response.{Response}
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {
-  with CloudflarePlatform { route(request) }
+  with CloudflarePlatform() { route(request) }
 }
 
 fn route(request: Request) -> Response uses { Console, Env, Kv, Sql } {

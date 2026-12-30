@@ -1,5 +1,5 @@
 [pome]
 name = "github.com/emela-lang/x/sql"
-version = "0.5.2"
-emela = "0.29.0"
+version = "0.5.3"
+emela = "0.30.0"
 license = "Apache-2.0"

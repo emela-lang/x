@@ -32,18 +32,18 @@ suspend fn kv_delete(binding: String, key: String) -> ()
 ## other locations.
 pub handler CloudflareKv(binding: String): Kv {
   init(binding: String) {
-    CloudflareKv(binding:)
+    Self(binding:)
   }
-  suspend fn get(key, resume) {
+  fn get(key) {
     v = kv_get(self.binding, key)
-    resume(if kv_found(v) { Some(kv_value(v)) } else { None })
+    if kv_found(v) { Some(kv_value(v)) } else { None }
   }
-  suspend fn put(key, value, resume) {
+  fn put(key, value) {
     kv_put(self.binding, key, value)
-    resume(())
+    ()
   }
-  suspend fn delete(key, resume) {
+  fn delete(key) {
     kv_delete(self.binding, key)
-    resume(())
+    ()
   }
 }

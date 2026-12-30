@@ -2,7 +2,7 @@
 
 `hello\n` の 6 バイトを送り，`echo: hello\n` の 12 バイトを受け取る．この例は同じプログラムの中で TCP の待ち受けと接続を行う．ポートに 0 を指定するので，空いている番号を OS が選ぶ．
 
-このディレクトリで次のどちらかを実行すると，`echo: hello` と表示して終了する．Emela 0.29.3 以降と，JS には Node.js，native には C コンパイラが要る．
+このディレクトリで次のどちらかを実行すると，`echo: hello` と表示して終了する．Emela 0.30.0 以降と，JS には Node.js，native には C コンパイラが要る．
 
 ```sh
 emela run --target js

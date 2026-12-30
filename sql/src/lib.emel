@@ -143,7 +143,7 @@ pub fn transaction[A, E, R](body: fn() -> A fails E uses { Sql, R }) -> A
   (result, after) = State.run(Progress(open: False, refusal: None), || {
     # Open before `begin`: a task can be interrupted wherever it calls what can suspend, also
     # between two calls. It cannot be between the end of a call and `opened` or `closed`.
-    with progress = RollbackOnExit {
+    with progress = RollbackOnExit() {
       tx <- Transaction
       tx.begin()
       progress.opened()
@@ -221,14 +221,14 @@ pub type TestDatabase(respond: fn(Statement, Int) -> Option[List[Dynamic]], sent
 ## to it, so a test can see where the batch stopped, though a real database would have none of
 ## them take effect.
 pub handler TestSql: Sql {
-  suspend fn query(statement, resume) {
-    resume(run(statement))
+  fn query(statement) {
+    run(statement)
   }
-  suspend fn execute(statement, resume) {
-    resume(run(statement).length())
+  fn execute(statement) {
+    run(statement).length()
   }
-  suspend fn batch(statements, resume) {
-    resume(statements.map(|s| run(s).length()))
+  fn batch(statements) {
+    statements.map(|s| run(s).length())
   }
 }
 
@@ -236,20 +236,20 @@ pub handler TestSql: Sql {
 ## (`with TestSql, TestTransaction { ... }`). It adds Began, Committed and RolledBack to `sent`.
 ## `begin` inside an open transaction, and `commit` or `rollback` outside one, fail with SqlError.
 pub handler TestTransaction: Transaction {
-  suspend fn begin(resume) {
+  fn begin() {
     if is_open() { fail SqlError(message: "a transaction is already open") }
     record(Began)
-    resume(())
+    ()
   }
-  suspend fn commit(resume) {
+  fn commit() {
     if !is_open() { fail SqlError(message: "no transaction is open") }
     record(Committed)
-    resume(())
+    ()
   }
-  suspend fn rollback(resume) {
+  fn rollback() {
     if !is_open() { fail SqlError(message: "no transaction is open") }
     record(RolledBack)
-    resume(())
+    ()
   }
 }
 

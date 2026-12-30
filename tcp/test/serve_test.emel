@@ -187,7 +187,7 @@ fn a_deadline_closes_what_is_still_open() {
     Lib.with_listener("127.0.0.1", 0, Lib.options(), |listener| {
       at = listener.address()
       Lib.with_connection(at.host, at.port, Lib.options(), |conn| {
-        with tasks = Task.Group() {
+        with tasks = Task.Tasks() {
           server = tasks.start(|| listener.serve(10, count, report))
           conn.write(text("one\n"))
           assert conn.read_line(100) == Some("one")

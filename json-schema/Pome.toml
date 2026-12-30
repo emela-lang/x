@@ -1,7 +1,7 @@
 [pome]
 name = "github.com/emela-lang/x/json-schema"
-version = "0.1.1"
-emela = "0.29.0"
+version = "0.1.2"
+emela = "0.30.0"
 license = "Apache-2.0"
 
 [dev-dependencies]

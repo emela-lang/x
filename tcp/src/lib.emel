@@ -336,7 +336,7 @@ pub fn serve[E, R](
   # one fiber to another, where an interruption could leave it open. The next fiber is started when
   # the last one has its connection, and accepts once it has a permit.
   with permits = Semaphore(permits: limit), accepted = Queue(capacity: 1) {
-    with fibers = Task.Group() {
+    with fibers = Task.Tasks() {
       loop next() {
         _ = fibers.start(
           || Semaphore.with_permit(permits, || {
@@ -498,7 +498,7 @@ fn host_describe(code: Int) -> String uses { ProcessHost }
 ## Fails with the error of `listen` that a host function named by a number.
 fn raise_listen(code: Int, host: String, port: Int) -> ()
   fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | TcpFailure
-  uses { External, ProcessHost } {
+  uses { External, ProcessHost, Io } {
   code match {
     0 -> ()
     3 -> fail AddressInUse(host:, port:)
@@ -512,7 +512,7 @@ fn raise_listen(code: Int, host: String, port: Int) -> ()
 ## Fails with the error of `connect` that a host function named by a number.
 fn raise_connect(code: Int, host: String, port: Int) -> ()
   fails HostNotFound | ConnectionRefused | Unreachable | PermissionDenied | TcpFailure
-  uses { External, ProcessHost } {
+  uses { External, ProcessHost, Io } {
   code match {
     0 -> ()
     5 -> fail PermissionDenied(host:, port:)
@@ -526,7 +526,7 @@ fn raise_connect(code: Int, host: String, port: Int) -> ()
 ## Fails with the error of a read or a write that a host function named by a number.
 fn raise_stream(code: Int, doing: String, conn: Connection) -> ()
   fails ConnectionClosed | TcpFailure
-  uses { External, ProcessHost } {
+  uses { External, ProcessHost, Io } {
   code match {
     0 -> ()
     2 -> fail ConnectionClosed(peer: conn.there)
@@ -544,19 +544,21 @@ handler Pending(registry: Registry, slot: Int): Opening {
   fn slot() { self.slot }
 }
 
-fn address_of(registry: Registry, slot: Int, far: Bool) -> Address uses { External, ProcessHost } {
+fn address_of(registry: Registry, slot: Int, far: Bool) -> Address
+  uses { External, ProcessHost, Io } {
   Address(host: host_host_of(registry, slot, far), port: host_port_of(registry, slot, far))
 }
 
 ## The handle of an open connection, which the program has from now on.
-fn adopt(registry: Registry, owner: Int64, slot: Int) -> Connection uses { External, ProcessHost } {
+fn adopt(registry: Registry, owner: Int64, slot: Int) -> Connection
+  uses { External, ProcessHost, Io } {
   here = address_of(registry, slot, False)
   there = address_of(registry, slot, True)
   Connection(owner:, slot:, serial: host_claim(registry, slot), here:, there:)
 }
 
 fn next_connection(registry: Registry, owner: Int64, listener: Listener) -> Option[Connection]
-  uses { Async, External, ProcessHost } {
+  uses { Async, External, ProcessHost, Io } {
   slot = host_take_connection(registry, listener.slot, listener.serial)
   if slot >= 0 {
     Some(adopt(registry, owner, slot))
@@ -570,7 +572,7 @@ fn next_connection(registry: Registry, owner: Int64, listener: Listener) -> Opti
 
 fn next_bytes(registry: Registry, conn: Connection, min: Int, max: Int) -> Option[Bytes]
   fails ConnectionClosed | TcpFailure
-  uses { Async, External, ProcessHost } {
+  uses { Async, External, ProcessHost, Io } {
   host_take(registry, conn.slot, conn.serial, min, max) match {
     0  -> Some(host_taken(registry))
     1 -> {
@@ -587,7 +589,7 @@ fn next_bytes(registry: Registry, conn: Connection, min: Int, max: Int) -> Optio
 
 fn next_until(registry: Registry, conn: Connection, delimiter: Bytes, max: Int) -> Option[Bytes]
   fails LineTooLong | ConnectionClosed | TcpFailure
-  uses { Async, External, ProcessHost } {
+  uses { Async, External, ProcessHost, Io } {
   host_take_until(registry, conn.slot, conn.serial, delimiter, max) match {
     0  -> Some(host_taken(registry))
     1 -> {
@@ -662,7 +664,7 @@ pub handler SystemTcp(registry: Registry, id: Int64): TcpConnect + TcpListen + T
 
   release { host_release_registry(self.registry) }
 
-  suspend fn connect(host, port, options, resume) {
+  fn connect(host, port, options) {
     check_destination(host, port)
     registry = self.registry
     name = if host.to_ascii_lowercase() == "localhost" { "localhost" } else { host }
@@ -672,10 +674,10 @@ pub handler SystemTcp(registry: Registry, id: Int64): TcpConnect + TcpListen + T
       raise_connect(host_opened(registry, slot), host, port)
       adopt(registry, self.id, slot)
     }
-    resume(conn)
+    conn
   }
 
-  suspend fn listen(host, port, options, resume) {
+  fn listen(host, port, options) {
     registry = self.registry
     numeric = listen_host(host, port)
     slot = host_start_listen(registry, numeric, port, options.backlog, options.keep_alive)
@@ -685,57 +687,57 @@ pub handler SystemTcp(registry: Registry, id: Int64): TcpConnect + TcpListen + T
       bound = address_of(registry, slot, False)
       Listener(owner: self.id, slot:, serial: host_claim(registry, slot), bound:)
     }
-    resume(listener)
+    listener
   }
 
-  suspend fn accept(listener, resume) {
+  fn accept(listener) {
     check_owner(listener.owner, self.id, "listener")
-    resume(next_connection(self.registry, self.id, listener))
+    next_connection(self.registry, self.id, listener)
   }
 
-  suspend fn stop(listener, resume) {
+  fn stop(listener) {
     check_owner(listener.owner, self.id, "listener")
     host_close(self.registry, listener.slot, listener.serial)
-    resume(())
+    ()
   }
 
-  suspend fn read(conn, min, max, resume) {
+  fn read(conn, min, max) {
     check_owner(conn.owner, self.id, "connection")
     if min < 1 || max < min { panic("Tcp.read was given min #{min} and max #{max}") }
     taken = with _reader = Reader(registry: self.registry, conn:) {
       next_bytes(self.registry, conn, min, max)
     }
-    resume(taken)
+    taken
   }
 
-  suspend fn read_until(conn, delimiter, max, resume) {
+  fn read_until(conn, delimiter, max) {
     check_owner(conn.owner, self.id, "connection")
     if Bytes.is_empty(delimiter) { panic("Tcp.read_until was given an empty delimiter") }
     if max < 0 { panic("Tcp.read_until was given max #{max}, which is negative") }
     taken = with _reader = Reader(registry: self.registry, conn:) {
       next_until(self.registry, conn, delimiter, max)
     }
-    resume(taken)
+    taken
   }
 
-  suspend fn write(conn, data, resume) {
+  fn write(conn, data) {
     check_owner(conn.owner, self.id, "connection")
     code = host_write(self.registry, conn.slot, conn.serial, data)
     if code != 0 { raise_stream(code, "write", conn) }
-    resume(())
+    ()
   }
 
-  suspend fn finish(conn, resume) {
+  fn finish(conn) {
     check_owner(conn.owner, self.id, "connection")
     code = host_finish(self.registry, conn.slot, conn.serial)
     if code != 0 { raise_stream(code, "finish", conn) }
-    resume(())
+    ()
   }
 
-  suspend fn close(conn, resume) {
+  fn close(conn) {
     check_owner(conn.owner, self.id, "connection")
     host_close(self.registry, conn.slot, conn.serial)
-    resume(())
+    ()
   }
 }
 
@@ -745,7 +747,7 @@ pub handler SystemTcp(registry: Registry, id: Int64): TcpConnect + TcpListen + T
 pub effect TestNetwork {
   ## Breaks the connection, as when a peer crashes: both ends read what had arrived, and then fail
   ## with ConnectionClosed.
-  fn reset(conn: Connection) -> ()
+  suspend fn reset(conn: Connection) -> ()
   ## Lets nothing through any more and tells neither end, as when a cable is pulled.
   fn cut(conn: Connection) -> ()
 }
@@ -816,7 +818,7 @@ pub fn with_test_network[A, E, R](
   if segment < 1 { panic("Tcp.with_test_network was given segment #{segment}, less than 1") }
   empty = Wires(sides: Map.empty(), doors: Map.empty(), opened: 0, waiting: 0, version: 0)
   (value, _) = State.run(empty, || {
-    with changes = Queue(capacity: 1_000_000) {
+    with Pauses, changes = Queue(capacity: 1_000_000) {
       with TestTcp(changes:, segment:) { body() }
     }
   })
@@ -846,20 +848,25 @@ fn version() -> Int uses { State[Wires] } {
   wires.get().version
 }
 
-## Lets an interruption of this fiber take effect now.
-fn checkpoint() -> () uses { Async } {
-  with passed = Queue(capacity: 1) {
-    _ = passed.try_offer(())
-    passed.take() escape {
-      QueueClosed -> ()
-    }
-  }
+# An operation that never waits. `with_test_network` provides it, outside the functions that call it:
+# code that needs nothing from outside runs to its end before an interruption takes effect.
+effect Pausing { suspend fn pause() -> () }
+
+handler Pauses: Pausing {
+  fn pause() { () }
+}
+
+## Lets an interruption of this fiber take effect now. A `take` of a Queue that has a value does not:
+## it returns the value first.
+fn checkpoint() -> () uses { Pausing } {
+  pausing <- Pausing
+  pausing.pause()
 }
 
 ## Waits until the network is no longer at the version `seen`, which the caller read together with
 ## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
 ## all of them look again.
-fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Wires], Async } {
+fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Wires], Pausing, Async } {
   with _waiting = Waiting() {
     # The call of this function may switch to another fiber, whose change found nobody waiting.
     if version() == seen {
@@ -1084,7 +1091,7 @@ fn scan(
 
 fn test_read(changes: use Queue[()], conn: Connection, min: Int, most: Int) -> Option[Bytes]
   fails ConnectionClosed
-  uses { State[Wires], Async } {
+  uses { State[Wires], Pausing, Async } {
   seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   size = Bytes.size(side.arrived)
@@ -1111,7 +1118,7 @@ fn test_read_until(
   max: Int,
 ) -> Option[Bytes]
   fails LineTooLong | ConnectionClosed
-  uses { State[Wires], Async } {
+  uses { State[Wires], Pausing, Async } {
   prefix = prefixes(delimiter)
   loop read(scanned: 0, matched: 0) {
     seen = version()
@@ -1138,7 +1145,7 @@ fn test_read_until(
 ## Waits while the other end has too much to read. Fails when nothing can be written any more.
 fn wait_room(changes: use Queue[()], conn: Connection, written: Bool) -> Side
   fails ConnectionClosed
-  uses { State[Wires], Async } {
+  uses { State[Wires], Pausing, Async } {
   seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   if side.finished || side.broken { fail ConnectionClosed(peer: conn.there) }
@@ -1181,7 +1188,8 @@ fn free_port(w: Wires, host: String) -> Int fails TcpFailure {
 }
 
 ## The listener for `at`, once its line has room for one more connection.
-fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[Wires], Async } {
+fn wait_door(changes: use Queue[()], at: Address) -> Option[Door]
+  uses { State[Wires], Pausing, Async } {
   wires <- State[Wires]
   seen = version()
   doors = wires.get().doors.values()
@@ -1199,7 +1207,7 @@ fn wait_door(changes: use Queue[()], at: Address) -> Option[Door] uses { State[W
 }
 
 fn next_ready(changes: use Queue[()], listener: Listener) -> Option[Connection]
-  uses { State[Wires], Async } {
+  uses { State[Wires], Pausing, Async } {
   wires <- State[Wires]
   seen = version()
   wires.get().doors.get(listener.serial) match {
@@ -1272,7 +1280,7 @@ handler Sending(serial: Int64, number: Int, changes: use Queue[()]): InLine {
 
 fn wait_turn(changes: use Queue[()], conn: Connection, number: Int) -> Side
   fails ConnectionClosed
-  uses { State[Wires], Async } {
+  uses { State[Wires], Pausing, Async } {
   seen = version()
   side = side_of(conn.serial) |> Option.or_fail(ConnectionClosed(peer: conn.there))
   if side.broken { fail ConnectionClosed(peer: conn.there) }
@@ -1290,7 +1298,7 @@ handler TestTcp(
 ): TcpConnect + TcpListen + TcpStream + TestNetwork {
   init(changes: use Queue[()], segment: Int) { Self(changes:, segment:) }
 
-  suspend fn connect(host, port, options, resume) {
+  fn connect(host, port, options) {
     check_destination(host, port)
     name = host.to_ascii_lowercase()
     if name.ends_with(".invalid") { fail HostNotFound(host:) }
@@ -1329,10 +1337,10 @@ handler TestTcp(
     put_side(Side(conn: server, other: n, ..fresh))
     put_door(Door(ready: door.ready.append([server]), ..door))
     changed(self.changes)
-    resume(client)
+    client
   }
 
-  suspend fn listen(host, port, options, resume) {
+  fn listen(host, port, options) {
     wires <- State[Wires]
     w = wires.get()
     numeric = listen_host(host, port)
@@ -1341,15 +1349,15 @@ handler TestTcp(
     listener = Listener(owner: 0, slot: w.opened.to_int(), serial: w.opened, bound:)
     wires.set(Wires(opened: w.opened + 1, ..w))
     put_door(Door(listener:, backlog: options.backlog, ready: []))
-    resume(listener)
+    listener
   }
 
-  suspend fn accept(listener, resume) {
+  fn accept(listener) {
     check_owner(listener.owner, 0, "listener")
-    resume(next_ready(self.changes, listener))
+    next_ready(self.changes, listener)
   }
 
-  suspend fn stop(listener, resume) {
+  fn stop(listener) {
     check_owner(listener.owner, 0, "listener")
     wires <- State[Wires]
     wires.get().doors.get(listener.serial) match {
@@ -1369,20 +1377,20 @@ handler TestTcp(
       }
     }
     changed(self.changes)
-    resume(())
+    ()
   }
 
-  suspend fn read(conn, min, max, resume) {
+  fn read(conn, min, max) {
     check_owner(conn.owner, 0, "connection")
     if min < 1 || max < min { panic("Tcp.read was given min #{min} and max #{max}") }
     most = Int.max(min, Int.min(max, self.segment))
     taken = with _reading = Reading(serial: conn.serial, demand: min, changes: self.changes) {
       test_read(self.changes, conn, min, most)
     }
-    resume(taken)
+    taken
   }
 
-  suspend fn read_until(conn, delimiter, max, resume) {
+  fn read_until(conn, delimiter, max) {
     check_owner(conn.owner, 0, "connection")
     if Bytes.is_empty(delimiter) { panic("Tcp.read_until was given an empty delimiter") }
     if max < 0 { panic("Tcp.read_until was given max #{max}, which is negative") }
@@ -1390,10 +1398,10 @@ handler TestTcp(
     taken = with _reading = Reading(serial: conn.serial, demand:, changes: self.changes) {
       test_read_until(self.changes, conn, delimiter, max)
     }
-    resume(taken)
+    taken
   }
 
-  suspend fn write(conn, data, resume) {
+  fn write(conn, data) {
     check_owner(conn.owner, 0, "connection")
     with line = Sending(serial: conn.serial, changes: self.changes) {
       _ = wait_turn(self.changes, conn, line.ticket())
@@ -1407,10 +1415,10 @@ handler TestTcp(
       # As with a system, a write that does not fit returns when the rest does.
       if Bytes.size(data) > 0 { _ = wait_room(self.changes, conn, True) }
     }
-    resume(())
+    ()
   }
 
-  suspend fn finish(conn, resume) {
+  fn finish(conn) {
     check_owner(conn.owner, 0, "connection")
     with line = Sending(serial: conn.serial, changes: self.changes) {
       side = wait_turn(self.changes, conn, line.ticket())
@@ -1418,14 +1426,14 @@ handler TestTcp(
       if !side.cut { change_side(side.other, |other| Side(ended: True, ..other)) }
       changed(self.changes)
     }
-    resume(())
+    ()
   }
 
-  suspend fn close(conn, resume) {
+  fn close(conn) {
     check_owner(conn.owner, 0, "connection")
     leave(conn.serial)
     changed(self.changes)
-    resume(())
+    ()
   }
 
   fn reset(conn) {

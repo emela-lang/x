@@ -1,6 +1,6 @@
 import Std.State.{State}
 import Std.Clock.{Clock, SystemClock}
-import Std.Deferred.{Deferred}
+import Std.Queue.{Queue, QueueClosed}
 import Std.Task.{Task}
 import Std.Cause.{Die}
 import Std.Exit.{Success, Failure}
@@ -179,14 +179,14 @@ fn a_failed_statement_rolls_back() {
 fn an_interrupted_transaction_rolls_back() {
   (_, after) = State.run(answering([]), || {
     with TestSql, TestTransaction {
-      with ready = Deferred, group = Task.Group {
+      with ready = Queue[()](capacity: 1), never = Queue[()](capacity: 1), group = Task.Tasks() {
         _ = group.start(|| {
           Lib.transaction(|| {
             Lib.execute("insert a", [])
-            pause(ready)
+            pause(ready, never)
           })
         })
-        ready.await()
+        wait_for(ready)
       }
     }
   })
@@ -210,30 +210,44 @@ fn a_transaction_keeps_the_callers_state() {
   assert after.sent == [Began, Committed]
 }
 
-# Signal the parent and wait for it to end the group.
-fn pause(ready: use Deferred[()]) -> () uses { Async } {
-  if ready.complete(()) {
-    with wait = Deferred[()] { wait.await() }
+# Waits until `signal` is closed. Any number of tasks can wait for it, before and after.
+fn wait_for(signal: use Queue[()]) -> () uses { Async } {
+  signal.take() escape { QueueClosed -> () }
+}
+
+# Signal the parent and wait for it to end the group. `never` is made outside the group: a wait that
+# nothing inside its own `with` can end is a deadlock at once.
+fn pause(ready: use Queue[()], never: use Queue[()]) -> () uses { Async } {
+  if !ready.is_closed() {
+    ready.close()
+    wait_for(never)
   }
 }
 
-handler Waiting(at: Sent, ready: use Deferred[()], ending: use Deferred[()]): Transaction {
-  init(at: Sent, ready: use Deferred[()], ending: use Deferred[()]) { Self(at:, ready:, ending:) }
-  suspend fn begin(resume) {
-    if self.at == Began { pause(self.ready) }
+handler Waiting(
+  at: Sent,
+  ready: use Queue[()],
+  never: use Queue[()],
+  ending: use Queue[()],
+): Transaction {
+  init(at: Sent, ready: use Queue[()], never: use Queue[()], ending: use Queue[()]) {
+    Self(at:, ready:, never:, ending:)
+  }
+  fn begin() {
+    if self.at == Began { pause(self.ready, self.never) }
     sent(Began)
-    resume(())
+    ()
   }
-  suspend fn commit(resume) {
-    if self.at == Committed { pause(self.ready) }
+  fn commit() {
+    if self.at == Committed { pause(self.ready, self.never) }
     sent(Committed)
-    resume(())
+    ()
   }
-  suspend fn rollback(resume) {
+  fn rollback() {
     if self.at == RolledBack {
       # The rollback goes on only after its task was interrupted.
-      self.ready.complete(())
-      self.ending.await()
+      self.ready.close()
+      wait_for(self.ending)
     }
     sent(RolledBack)
     fail SqlError(message: "rollback refused")
@@ -246,15 +260,17 @@ effect Watch {
 
 # Tells `ready` that its task waits, and `ending` that the group of the task ends: that interrupts
 # all tasks of the group, and then waits for them.
-handler Watching(ready: use Deferred[()], ending: use Deferred[()]): Watch {
-  init(ready: use Deferred[()], ending: use Deferred[()]) { Self(ready:, ending:) }
-  suspend fn wait(resume) {
-    pause(self.ready)
-    resume(())
+handler Watching(ready: use Queue[()], never: use Queue[()], ending: use Queue[()]): Watch {
+  init(ready: use Queue[()], never: use Queue[()], ending: use Queue[()]) {
+    Self(ready:, never:, ending:)
+  }
+  fn wait() {
+    pause(self.ready, self.never)
+    ()
   }
   release {
     sent(ENDING)
-    _ = self.ending.complete(())
+    self.ending.close()
   }
 }
 
@@ -263,21 +279,26 @@ const ENDING: Sent = ran("the group ends")
 # What a transaction sends if its task is interrupted while it waits in the handler of `at`.
 fn interrupted(at: Sent) -> List[Sent] fails SqlError {
   (_, after) = State.run(answering([]), || {
-    with ready = Deferred[()], watched = Deferred[()], ending = Deferred[()] {
-      with TestSql, Waiting(at:, ready:, ending:), group = Task.Group {
+    with (
+      ready = Queue[()](capacity: 1),
+      watched = Queue[()](capacity: 1),
+      never = Queue[()](capacity: 1),
+      ending = Queue[()](capacity: 1),
+    ) {
+      with TestSql, Waiting(at:, ready:, never:, ending:), group = Task.Tasks() {
         _ = group.start(|| {
-          with Watching(ready: watched, ending:) {
+          with Watching(ready: watched, never:, ending:) {
             watch <- Watch
             watch.wait()
           }
         })
-        watched.await()
+        wait_for(watched)
         _ = group.start(|| {
           Lib.transaction(|| {
             if at == RolledBack { fail SqlError(message: "body failed") }
           }) escape { SqlError(..) -> () }
         })
-        ready.await()
+        wait_for(ready)
       }
     }
   })
@@ -300,19 +321,40 @@ fn a_rollback_ends_although_the_task_is_interrupted_during_it() {
   assert interrupted(RolledBack) == [Began, ENDING, RolledBack]
 }
 
-# What a transaction sends if its task calls what can suspend `calls` times before it, and is
-# interrupted as soon as it lets others run.
-fn interrupted_after(calls: Int, body: fn() -> () fails SqlError uses { Sql }) -> List[Sent]
+# Waits in the handler of `at` until `go` is closed, and then goes on.
+handler Answered(at: Sent, ready: use Queue[()], go: use Queue[()]): Transaction {
+  init(at: Sent, ready: use Queue[()], go: use Queue[()]) { Self(at:, ready:, go:) }
+  fn begin() {
+    sent(Began)
+    if self.at == Began { answered(self.ready, self.go) }
+  }
+  fn commit() {
+    sent(Committed)
+    if self.at == Committed { answered(self.ready, self.go) }
+  }
+  fn rollback() {
+    sent(RolledBack)
+    if self.at == RolledBack { answered(self.ready, self.go) }
+  }
+}
+
+fn answered(ready: use Queue[()], go: use Queue[()]) -> () uses { Async } {
+  ready.close()
+  wait_for(go)
+}
+
+# What a transaction sends if its task is interrupted just as the wait in the handler of `at` is
+# answered: the operation still succeeds, and the interruption comes somewhere after it.
+fn interrupted_after(at: Sent, body: fn() -> () fails SqlError uses { Sql }) -> List[Sent]
   fails SqlError {
   (_, after) = State.run(answering([]), || {
-    with ready = Deferred[()] {
-      with TestSql, TestTransaction, group = Task.Group {
+    with ready = Queue[()](capacity: 1), go = Queue[()](capacity: 1) {
+      with TestSql, Answered(at:, ready:, go:), group = Task.Tasks() {
         _ = group.start(|| {
-          ready.complete(())
-          List.range(0, calls).each(|_| ready.await())
           Lib.transaction(body) escape { SqlError(..) -> () }
         })
-        ready.await()
+        wait_for(ready)
+        go.close()
       }
     }
   })
@@ -320,33 +362,14 @@ fn interrupted_after(calls: Int, body: fn() -> () fails SqlError uses { Sql }) -
 }
 
 @test
-fn a_transaction_ends_wherever_its_task_is_interrupted() {
-  # A task that waits for nothing lets others run after some number of calls. That can be any
-  # number, so look for one with which it does before the transaction.
-  before = List.range(0, 400).map(|n| 25 * n).find(|calls| {
-    interrupted_after(calls, || ()) == []
-  })
-  last = before match {
-    Some(calls) -> calls
-    None        -> panic("a task never lets others run")
-  }
-  sent = List.range(Int.max(0, last - 50), last + 1).flat_map(|calls| {
-    [False, True].map(|fails| {
-      interrupted_after(calls, || {
-        Lib.execute("insert a", [])
-        if fails { fail SqlError(message: "body failed") }
-      })
+fn a_transaction_ends_once_if_interrupted_as_an_operation_succeeds() {
+  [Began, Committed, RolledBack].each(|at| {
+    sent = interrupted_after(at, || {
+      Lib.execute("insert a", [])
+      if at == RolledBack { fail SqlError(message: "body failed") }
     })
-  })
-  assert sent.any(|sent| sent == [])
-  assert sent.any(|sent| sent == [Began, RolledBack])
-  assert sent.any(|sent| sent == [Began, ran("insert a"), Committed])
-  assert sent.all(|sent| {
-    sent match {
-      []          -> True
-      [Began, ..] -> sent.filter(|s| s == Committed || s == RolledBack).length() == 1
-      _           -> False
-    }
+    ends = sent.filter(|s| s == Committed || s == RolledBack)
+    assert (at, sent.get(0), ends.length()) == (at, Some(Began), 1)
   })
 }
 
@@ -360,14 +383,14 @@ enum Rollback {
 # Refuses every commit. The transaction may still be open, as in SQLite, or already closed.
 handler Refusing(on_rollback: Rollback): Transaction {
   init(on_rollback: Rollback) { Self(on_rollback:) }
-  suspend fn begin(resume) {
+  fn begin() {
     sent(Began)
-    resume(())
+    ()
   }
-  suspend fn commit(resume) {
+  fn commit() {
     fail SqlError(message: "commit refused")
   }
-  suspend fn rollback(resume) {
+  fn rollback() {
     sent(RolledBack)
     self.on_rollback match {
       Open   -> ()
@@ -378,7 +401,7 @@ handler Refusing(on_rollback: Rollback): Transaction {
         clock.sleep(20)
       }
     }
-    resume(())
+    ()
   }
 }
 
@@ -427,28 +450,26 @@ fn a_defect_in_rollback_after_a_refused_commit_goes_on() {
 
 @test
 fn a_timeout_waits_for_the_rollback() {
-  (message, after) = State.run(answering([]), || {
+  (ended, after) = State.run(answering([]), || {
     with SystemClock, TestSql, Refusing(on_rollback: Slow) {
       Task.timeout(5, || Lib.transaction(|| ()))
-      ""
-    } escape {
-      SqlError(message:) -> message
     }
   })
-  assert (message, after.sent) == ("commit refused", [Began, RolledBack])
+  # The time ran out during the rollback, so the SqlError of the commit is not told.
+  assert (ended, after.sent) == (None, [Began, RolledBack])
 }
 
 handler BrokenCommit: Transaction {
-  suspend fn begin(resume) {
+  fn begin() {
     sent(Began)
-    resume(())
+    ()
   }
-  suspend fn commit(resume) {
+  fn commit() {
     panic("commit broke")
   }
-  suspend fn rollback(resume) {
+  fn rollback() {
     sent(RolledBack)
-    resume(())
+    ()
   }
 }
 

@@ -33,10 +33,10 @@ suspend fn d1_execute(binding: String, statement: String) -> HostOutcome
 suspend fn d1_batch(binding: String, statements: String) -> HostOutcome
 
 @external(js, "./d1_database.mjs", "ok")
-fn outcome_ok(o: HostOutcome) -> Bool uses {}
+pure fn outcome_ok(o: HostOutcome) -> Bool
 
 @external(js, "./d1_database.mjs", "value")
-fn outcome_value(o: HostOutcome) -> String uses {}
+pure fn outcome_value(o: HostOutcome) -> String
 
 ## The D1 database bound as `binding` in wrangler.toml. A statement D1 refuses fails with its
 ## message as SqlError; a `binding` that names no D1 database is a defect.
@@ -47,18 +47,18 @@ fn outcome_value(o: HostOutcome) -> String uses {}
 ## Transaction: use `batch` for statements that must take effect together.
 pub handler CloudflareD1(binding: String): Sql {
   init(binding: String) {
-    CloudflareD1(binding:)
+    Self(binding:)
   }
-  suspend fn query(statement, resume) {
+  fn query(statement) {
     found = rows(result(d1_query(self.binding, Json.to_string(encode(statement)))))
-    resume(found.map(row))
+    found.map(row)
   }
-  suspend fn execute(statement, resume) {
-    resume(count(result(d1_execute(self.binding, Json.to_string(encode(statement))))))
+  fn execute(statement) {
+    count(result(d1_execute(self.binding, Json.to_string(encode(statement)))))
   }
-  suspend fn batch(statements, resume) {
+  fn batch(statements) {
     json = Json.to_string(Items(statements.map(encode)))
-    resume(counts(result(d1_batch(self.binding, json))))
+    counts(result(d1_batch(self.binding, json)))
   }
 }
 

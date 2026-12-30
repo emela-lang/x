@@ -14,7 +14,7 @@ import Sqlite.{BunSqlite}
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {
-  with Platform, BunSqlite(path: "notes.db") {
+  with Platform(), BunSqlite(path: "notes.db") {
     answer(|| route(request))
   }
 }

@@ -55,10 +55,10 @@ fn sqlite_batch(db: Connection, statements: String) -> HostOutcome
 fn new_id() -> String
 
 @external(js, "./sqlite.mjs", "ok")
-fn outcome_ok(o: HostOutcome) -> Bool uses {}
+pure fn outcome_ok(o: HostOutcome) -> Bool
 
 @external(js, "./sqlite.mjs", "result")
-fn outcome_result(o: HostOutcome) -> String uses {}
+pure fn outcome_result(o: HostOutcome) -> String
 
 ## The database in the file `path` (created if it does not exist), or a new one in memory for
 ## `:memory:`. The connection is opened by the `with` and closed when it ends; an open transaction
@@ -77,21 +77,21 @@ fn outcome_result(o: HostOutcome) -> String uses {}
 ## `savepoint`, `release`) fails, and none of it runs.
 pub handler BunSqlite(db: Connection): Sql {
   init(path: String) {
-    BunSqlite(db: sqlite_open(path))
+    Self(db: sqlite_open(path))
   }
   release {
     sqlite_close(self.db)
   }
-  suspend fn query(statement, resume) {
+  fn query(statement) {
     found = rows(result(sqlite_query(self.db, Json.to_string(encode(statement)))))
-    resume(found.map(row))
+    found.map(row)
   }
-  suspend fn execute(statement, resume) {
-    resume(count(result(sqlite_execute(self.db, Json.to_string(encode(statement))))))
+  fn execute(statement) {
+    count(result(sqlite_execute(self.db, Json.to_string(encode(statement)))))
   }
-  suspend fn batch(statements, resume) {
+  fn batch(statements) {
     json = Json.to_string(Items(statements.map(encode)))
-    resume(rows(result(sqlite_batch(self.db, json))).map(count))
+    rows(result(sqlite_batch(self.db, json))).map(count)
   }
 }
 
@@ -113,19 +113,19 @@ pub handler BunSqlite(db: Connection): Sql {
 ## statements has to keep it.
 pub handler BunSqliteTransaction(id: String): Transaction {
   init() {
-    BunSqliteTransaction(id: new_id())
+    Self(id: new_id())
   }
-  suspend fn begin(resume) {
+  fn begin() {
     run("begin", self.id)
-    resume(())
+    ()
   }
-  suspend fn commit(resume) {
+  fn commit() {
     run("commit", self.id)
-    resume(())
+    ()
   }
-  suspend fn rollback(resume) {
+  fn rollback() {
     run("rollback", self.id)
-    resume(())
+    ()
   }
 }
 
