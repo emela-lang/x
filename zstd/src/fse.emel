@@ -1,0 +1,374 @@
+# FSE, the entropy coder of the sequences and of the Huffman weights (RFC 8878, 4.1).
+#
+# A distribution shares the 2^log states of a table out to the symbols. A decoder in a state gives
+# the symbol of that state, reads as many bits as the state says, and adds them to the base of the
+# state, which is the next state.
+
+import Std.Array
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+import Bits
+import Bits.{Damaged, Writer}
+
+## How many states each symbol gets. -1 stands for a probability of less than one state: the symbol
+## gets one, at the end of the table.
+pub type Distribution(log: Int, shares: Array[Int])
+
+## The states of a decoder. A cell holds the symbol of the state in its low 8 bits, the number of
+## bits to read in the 4 bits above, and the base in the rest.
+pub type Table(log: Int, cells: Array[Int])
+
+## How often each number from 0 to `size` - 1 is in `xs`, which holds no other numbers.
+pub fn tally(xs: Array[Int], size: Int) -> Array[Int] {
+  loop count(i: 0, acc: Bits.zeros(size)) {
+    xs.get(i) match {
+      None    -> acc
+      Some(x) -> count(i + 1, acc.set(x, acc.get(x).or(0) + 1))
+    }
+  }
+}
+
+## The symbol, the number of bits to read and the base in a cell of a Table.
+pub fn symbol(cell: Int) -> Int {
+  Int.bit_and(cell, 0xFF)
+}
+
+pub fn bits(cell: Int) -> Int {
+  Int.bit_and(cell / 0x100, 0xF)
+}
+
+pub fn base(cell: Int) -> Int {
+  cell / 0x1000
+}
+
+## The table that always gives `symbol` and reads nothing (RLE_Mode, 3.1.1.3.2.1).
+pub fn only(symbol: Int) -> Table {
+  Table(log: 0, cells: Array.from_list([symbol]))
+}
+
+## The decoding table of `d` (4.1.1).
+pub fn table(d: Distribution) -> Table {
+  symbols = spread(d)
+  # The states of a symbol with a share of n are numbered n to 2n - 1 in their order. A state reads
+  # as many bits as take its number up into the range of 2^log to 2^(log + 1).
+  Table(
+    log: d.log,
+    cells: cells(symbols, d.log, 0, d.shares.map(Int.abs), Bits.zeros(symbols.size())),
+  )
+}
+
+fn cells(
+  symbols: Array[Int],
+  log: Int,
+  state: Int,
+  numbers: Array[Int],
+  acc: Array[Int],
+) -> Array[Int] {
+  if state >= symbols.size() {
+    acc
+  } else {
+    symbol = symbols.get(state).or(0)
+    number = numbers.get(symbol).or(1)
+    bits = log + 1 - Bits.length(number)
+    base = Int.shift_left(number, bits) - symbols.size()
+    cell = symbol + bits * 0x100 + base * 0x1000
+    cells(symbols, log, state + 1, numbers.set(symbol, number + 1), acc.set(state, cell))
+  }
+}
+
+## The symbol of each state of `d`: those of less than one state from the end of the table down, and
+## the shares of the others spread over the states that are left.
+pub fn spread(d: Distribution) -> Array[Int] {
+  size = Int.shift_left(1, d.log)
+  (rare, last) = spread_rare(d.shares, 0, size - 1, Bits.zeros(size))
+  spread_shares(d.shares, size / 2 + size / 8 + 3, last, 0, 0, 0, rare)
+}
+
+fn spread_rare(shares: Array[Int], symbol: Int, last: Int, acc: Array[Int]) -> (Array[Int], Int) {
+  if symbol >= shares.size() {
+    (acc, last)
+  } else if shares.get(symbol).or(0) < 0 {
+    spread_rare(shares, symbol + 1, last - 1, acc.set(last, symbol))
+  } else {
+    spread_rare(shares, symbol + 1, last, acc)
+  }
+}
+
+# Gives `symbol`, which has `given` states already, the state `at`. States after `last` are taken.
+fn spread_shares(
+  shares: Array[Int],
+  step: Int,
+  last: Int,
+  symbol: Int,
+  given: Int,
+  at: Int,
+  acc: Array[Int],
+) -> Array[Int] {
+  if symbol >= shares.size() {
+    acc
+  } else if given >= shares.get(symbol).or(0) {
+    spread_shares(shares, step, last, symbol + 1, 0, at, acc)
+  } else {
+    next = Int.bit_and(at + step, acc.size() - 1)
+    if at > last {
+      spread_shares(shares, step, last, symbol, given, next, acc)
+    } else {
+      spread_shares(shares, step, last, symbol, given + 1, next, acc.set(at, symbol))
+    }
+  }
+}
+
+## Reads the description of a distribution (4.1.1) that starts at byte `from` of `words`. It may
+## have up to 2^`most_log` states and `most_symbols` symbols. The Int is the byte after it.
+pub fn read(words: Array[Int], from: Int, most_log: Int, most_symbols: Int) -> (Distribution, Int)
+  fails Damaged {
+  log = Bits.read(words, from * 8, 4) + 5
+  if log > most_log {
+    fail Damaged(message: "a table has 2^#{log} states, but 2^#{most_log} is the most")
+  }
+  (shares, end) = read_shares(words, from * 8 + 4, Int.shift_left(1, log), 0, most_symbols, [])
+  if end > words.size() * 8 {
+    fail Damaged(message: "the description of a table is cut off")
+  }
+  (Distribution(log:, shares: Array.from_list(shares.reverse())), (end + 7) / 8)
+}
+
+# `left` is the number of states that are not given away yet, `symbol` the symbol whose share is
+# next.
+fn read_shares(
+  words: Array[Int],
+  at: Int,
+  left: Int,
+  symbol: Int,
+  most_symbols: Int,
+  acc: List[Int],
+) -> (List[Int], Int) fails Damaged {
+  if symbol > most_symbols {
+    fail Damaged(message: "a table has more than #{most_symbols} symbols")
+  }
+  if left == 0 {
+    (acc, at)
+  } else {
+    # A share is written with 1 added to it, so `left + 2` numbers are possible. They take `bits`
+    # bits. That leaves some numbers over, and as many of the smallest take one bit less.
+    bits = Bits.length(left + 1)
+    spare = Int.shift_left(1, bits) - (left + 2)
+    small = Bits.read(words, at, bits - 1)
+    full = Bits.read(words, at, bits)
+    (share, next) = if small < spare {
+      (small - 1, at + bits - 1)
+    } else if full < Int.shift_left(1, bits - 1) {
+      (full - 1, at + bits)
+    } else {
+      (full - spare - 1, at + bits)
+    }
+    if share == 0 {
+      (zeros, end) = read_zeros(words, next, 1, most_symbols)
+      read_shares(words, end, left, symbol + zeros, most_symbols, prepend_zeros(zeros, acc))
+    } else {
+      read_shares(words, next, left - Int.abs(share), symbol + 1, most_symbols, [share, ..acc])
+    }
+  }
+}
+
+# How many zeros there are in a row, `count` of them known. After the first come pairs of bits: 0
+# to 2 is the number of zeros still to come, 3 is three zeros and another pair.
+fn read_zeros(words: Array[Int], at: Int, count: Int, most: Int) -> (Int, Int) {
+  more = Bits.read(words, at, 2)
+  if more == 3 && count <= most {
+    read_zeros(words, at + 2, count + 3, most)
+  } else {
+    (count + more, at + 2)
+  }
+}
+
+fn prepend_zeros(count: Int, xs: List[Int]) -> List[Int] {
+  if count == 0 { xs } else { prepend_zeros(count - 1, [0, ..xs]) }
+}
+
+# ---- Writing ----
+
+## Shares 2^`log` states out to the symbols that `counts` has, in proportion as far as that goes.
+## There must not be more of them than states. `total` is the sum of `counts`.
+pub fn share_out(counts: Array[Int], total: Int, log: Int) -> Distribution {
+  size = Int.shift_left(1, log)
+  shares = counts.map(|count| {
+    if count == 0 { 0 } else if count * size < total { -1 } else { count * size / total }
+  })
+  Distribution(
+    log:,
+    shares: settle(counts, size - shares.fold(from: 0, f: |n, x| n + Int.abs(x)), shares),
+  )
+}
+
+# Gives `left` more states away, or takes back as many as it is below 0, one at a time where the
+# stream gains the most or loses the least. A symbol gains about count / (share + 1/2) from one
+# more state.
+fn settle(counts: Array[Int], left: Int, shares: Array[Int]) -> Array[Int] {
+  if left == 0 {
+    shares
+  } else {
+    change = if left > 0 { 1 } else { -1 }
+    symbol = List.range(0, counts.size()).fold(from: -1, f: |best, i| {
+      if shares.get(i).or(0) < (if left > 0 { 1 } else { 2 }) {
+        best
+      } else if best < 0 {
+        i
+      } else {
+        gain = counts.get(i).or(0) * (2 * shares.get(best).or(0) + change)
+        best_gain = counts.get(best).or(0) * (2 * shares.get(i).or(0) + change)
+        if (left > 0 && gain > best_gain) || (left < 0 && gain < best_gain) { i } else { best }
+      }
+    })
+    settle(counts, left - change, shares.set(symbol, shares.get(symbol).or(0) + change))
+  }
+}
+
+## The size of a stream of symbols that come up as often as `counts` says, in 1/256 bits.
+pub fn cost(d: Distribution, counts: Array[Int]) -> Int {
+  loop add(i: 0, sum: 0) {
+    counts.get(i) match {
+      None -> sum
+      Some(count) -> {
+        add(i + 1, sum + count * (d.log * 256 - logarithm(Int.abs(d.shares.get(i).or(0)))))
+      }
+    }
+  }
+}
+
+# The logarithm of `n` (1 to 512) to the base 2, times 256 and rounded down. Computed with Ints,
+# because the choice between two tables has to be the same on every target.
+fn logarithm(n: Int) -> Int {
+  whole = Bits.length(n) - 1
+  # The number is taken to 1 to 2 (here 2^14 to 2^15). Each squaring gives the next binary digit.
+  loop digit(left: 8, x: Int.shift_left(n, 14 - whole), acc: whole) {
+    if left == 0 {
+      acc
+    } else {
+      square = x * x / 0x4000
+      if square < 0x8000 {
+        digit(left - 1, square, acc * 2)
+      } else {
+        digit(left - 1, square / 2, acc * 2 + 1)
+      }
+    }
+  }
+}
+
+## Writes the description of `d` that `read` reads.
+pub fn write(d: Distribution) -> Bytes {
+  w = Bits.writer().put(d.log - 5, 4)
+  write_shares(d.shares, 0, Int.shift_left(1, d.log), w).finish()
+}
+
+fn write_shares(shares: Array[Int], symbol: Int, left: Int, w: Writer) -> Writer {
+  if left == 0 {
+    w
+  } else {
+    share = shares.get(symbol).or(0)
+    number = share + 1
+    bits = Bits.length(left + 1)
+    spare = Int.shift_left(1, bits) - (left + 2)
+    next = if number < spare {
+      w.put(number, bits - 1)
+    } else if number < Int.shift_left(1, bits - 1) {
+      w.put(number, bits)
+    } else {
+      w.put(number + spare, bits)
+    }
+    if share == 0 {
+      zeros = zeros_from(shares, symbol + 1)
+      write_shares(shares, symbol + 1 + zeros, left, write_zeros(zeros, next))
+    } else {
+      write_shares(shares, symbol + 1, left - Int.abs(share), next)
+    }
+  }
+}
+
+fn zeros_from(shares: Array[Int], symbol: Int) -> Int {
+  if shares.get(symbol) == Some(0) { 1 + zeros_from(shares, symbol + 1) } else { 0 }
+}
+
+fn write_zeros(count: Int, w: Writer) -> Writer {
+  if count >= 3 { write_zeros(count - 3, w.put(3, 2)) } else { w.put(count, 2) }
+}
+
+## The states of an encoder. The states of a symbol are numbered from its share on; `states` has
+## them in that order, symbol after symbol, and the one with number n is at `places` + n.
+pub type Encoder(
+  log: Int,
+  shares: Array[Int],
+  places: Array[Int],
+  widths: Array[Int],
+  states: Array[Int],
+)
+
+pub fn encoder(d: Distribution) -> Encoder {
+  shares = d.shares.map(Int.abs)
+  (_, starts) = shares.fold(from: (0, []), f: |(at, acc), share| (at + share, [at, ..acc]))
+  first = Array.from_list(starts.reverse())
+  symbols = spread(d)
+  Encoder(
+    log: d.log,
+    shares:,
+    places: Array.from_list(
+      List.range(0, shares.size()).map(|i| {
+        first.get(i).or(0) - shares.get(i).or(0)
+      }),
+    ),
+    widths: shares.map(|share| {
+      most = d.log + 1 - Bits.length(share)
+      most * 0x10000 - Int.shift_left(share, most)
+    }),
+    states: order(symbols, 0, first, Bits.zeros(symbols.size())),
+  )
+}
+
+fn order(symbols: Array[Int], state: Int, next: Array[Int], acc: Array[Int]) -> Array[Int] {
+  symbols.get(state) match {
+    None -> acc
+    Some(symbol) -> {
+      at = next.get(symbol).or(0)
+      order(symbols, state + 1, next.set(symbol, at + 1), acc.set(at, state))
+    }
+  }
+}
+
+## A state in which a decoder gives `symbol`, and then reads at least one bit if there are other
+## symbols.
+pub fn start(e: Encoder, symbol: Int) -> Int {
+  e.states.get(e.places.get(symbol).or(0) + e.shares.get(symbol).or(0)).or(0)
+}
+
+## How many bits a decoder reads to get from a state in which it gives `symbol` to `state`. They are
+## the lowest bits of `state`.
+##
+## The states of a symbol are numbered from its share up to twice that, and a state reads as many
+## bits as take its number to 2^log + `state`. That is `most` bits or, if the number would be less
+## than the share then, one bit less. Adding `most` * 2^16 - share * 2^`most`, which is what
+## `widths` has, compares and subtracts at once.
+pub fn width(e: Encoder, symbol: Int, state: Int) -> Int {
+  (e.states.size() + state + e.widths.get(symbol).or(0)) / 0x10000
+}
+
+## The state in which a decoder gives `symbol` and then gets to `state` by reading `width` bits.
+pub fn before(e: Encoder, symbol: Int, state: Int, width: Int) -> Int {
+  number = Int.shift_right(e.states.size() + state, width)
+  e.states.get(e.places.get(symbol).or(0) + number).or(0)
+}
+
+@test
+fn logarithms() {
+  assert logarithm(1) == 0
+  assert logarithm(2) == 256
+  assert logarithm(3) == 405
+  assert logarithm(512) == 9 * 256
+}
+
+@test
+fn shares_add_up() {
+  counts = Array.from_list([1000, 1, 0, 1, 30, 400, 1, 1, 1, 1])
+  d = share_out(counts, 1436, 5)
+  assert d.shares.to_list() == [18, -1, 0, -1, -1, 7, -1, -1, -1, -1]
+}
