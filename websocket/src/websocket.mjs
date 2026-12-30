@@ -69,29 +69,35 @@ export function connect(registry, url, signal) {
   ws.binaryType = "arraybuffer";
   const conn = { id: nextId++, ws, queue: [], closing: undefined, closed: undefined, wake: undefined };
   listen(conn);
+  // A connection that fails before it opens gives `error` and then `close` (WHATWG), but Node.js
+  // before 22.24 gives only `error` and leaves the socket CONNECTING. So `error` ends the wait by
+  // itself, and the socket is closed; the `close` that may follow finds no listener.
   return new Promise((resolve) => {
-    let failure;
+    let done = false;
     const finish = (o) => {
+      if (done) return;
+      done = true;
       signal?.removeEventListener("abort", onAbort);
       ws.removeEventListener("open", onOpen);
       ws.removeEventListener("error", onError);
       ws.removeEventListener("close", onClose);
       resolve(o);
     };
+    const giveUp = (message) => {
+      finish(outcome({ error: "ConnectFailed", message }));
+      try {
+        ws.close();
+      } catch {
+        // Closing a socket that failed may throw on some hosts; it is given up either way.
+      }
+    };
     const onOpen = () => {
       registry.conns.set(conn.id, conn);
       finish(outcome({ id: conn.id }));
     };
-    const onError = (e) => {
-      failure ||= describe(e);
-    };
-    const onClose = (e) => {
-      finish(outcome({ error: "ConnectFailed", message: failure || `closed with ${e.code} before it opened` }));
-    };
-    const onAbort = () => {
-      ws.close();
-      finish(outcome({ error: "ConnectFailed", message: "aborted" }));
-    };
+    const onError = (e) => giveUp(describe(e) || "the connection failed before it opened");
+    const onClose = (e) => giveUp(`closed with ${e.code} before it opened`);
+    const onAbort = () => giveUp("aborted");
     if (signal?.aborted) return onAbort();
     signal?.addEventListener("abort", onAbort, { once: true });
     ws.addEventListener("open", onOpen);
