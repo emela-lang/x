@@ -1,0 +1,195 @@
+// Host functions for SystemWebSocket (lib.emel), on the global `WebSocket` of JS (WHATWG; Node.js
+// 22 and later have it built in).
+//
+// The operations return an outcome object instead of throwing, since an external function cannot
+// fail (`[ext.exception]`): `{ error, message, id, text, data, code, reason }`. `error` is "" on
+// success, "ConnectFailed" or "Closed" for the Emela error to fail with, or the name of a defect
+// ("Foreign", "ReceiveBusy") that the handler raises, as in `Std.Tcp`.
+//
+// A registry is made by the init of each SystemWebSocket and holds the connections it opened, by
+// an id. Ids are counted across registries, so the id of a connection of another with, or of a
+// with that has ended, is told apart ("Foreign").
+//
+// A connection queues each message as it arrives, and `receive` takes from that queue, so no
+// message is lost while the program is not waiting (`[ext.boundary]`). The queue has no limit: the
+// WHATWG `WebSocket` cannot stop reading, so a limit could only drop messages or close the
+// connection. Pings are answered by the host and never reach the queue.
+//
+// Waits take the AbortSignal that the runtime appends (`[target.js.abort]`). An aborted `connect`
+// closes the socket; an aborted `receive` leaves the queue as it is. The registry keeps a closed
+// connection until its release, so that `close` on it still does nothing.
+
+let nextId = 1;
+
+const outcome = (fields) => ({
+  error: "",
+  message: "",
+  id: 0,
+  isText: true,
+  text: "",
+  data: undefined,
+  code: 0,
+  reason: "",
+  ...fields,
+});
+
+const describe = (e) => {
+  if (e instanceof Error) return e.cause instanceof Error ? `${e.message}: ${e.cause.message}` : e.message;
+  if (e?.error instanceof Error) return describe(e.error);
+  if (typeof e?.message === "string" && e.message !== "") return e.message;
+  return String(e);
+};
+
+/** A new registry, for the init of a SystemWebSocket. */
+export const openRegistry = () => ({ released: false, conns: new Map() });
+
+/** Closes the connections of `registry` that are still open, for the release of its SystemWebSocket. */
+export function releaseRegistry(registry) {
+  registry.released = true;
+  for (const conn of registry.conns.values()) shut(conn, 1000, "");
+  registry.conns.clear();
+}
+
+/** Opens a connection to `url`, and resolves once the handshake is done or has failed. */
+export function connect(registry, url, signal) {
+  if (typeof globalThis.WebSocket !== "function") {
+    return outcome({ error: "ConnectFailed", message: "this host has no WebSocket" });
+  }
+  let ws;
+  try {
+    ws = new globalThis.WebSocket(url);
+  } catch (e) {
+    return outcome({ error: "ConnectFailed", message: describe(e) });
+  }
+  ws.binaryType = "arraybuffer";
+  const conn = { id: nextId++, ws, queue: [], closing: undefined, closed: undefined, wake: undefined };
+  listen(conn);
+  return new Promise((resolve) => {
+    let failure;
+    const finish = (o) => {
+      signal?.removeEventListener("abort", onAbort);
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onClose);
+      resolve(o);
+    };
+    const onOpen = () => {
+      registry.conns.set(conn.id, conn);
+      finish(outcome({ id: conn.id }));
+    };
+    const onError = (e) => {
+      failure ??= describe(e);
+    };
+    const onClose = (e) => {
+      finish(outcome({ error: "ConnectFailed", message: failure ?? `closed with ${e.code} before it opened` }));
+    };
+    const onAbort = () => {
+      ws.close();
+      finish(outcome({ error: "ConnectFailed", message: "aborted" }));
+    };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("error", onError);
+    ws.addEventListener("close", onClose);
+  });
+}
+
+/** Queues what `conn` receives, and records how it closed. */
+function listen(conn) {
+  conn.ws.addEventListener("message", (e) => {
+    conn.queue.push(e.data);
+    wake(conn);
+  });
+  conn.ws.addEventListener("close", (e) => {
+    conn.closed = conn.closing ?? { code: e.code, reason: e.reason };
+    wake(conn);
+  });
+}
+
+function wake(conn) {
+  const w = conn.wake;
+  conn.wake = undefined;
+  w?.();
+}
+
+function shut(conn, code, reason) {
+  if (conn.closing !== undefined || conn.closed !== undefined) return;
+  conn.closing = { code, reason };
+  try {
+    conn.ws.close(code, reason);
+  } catch {
+    // The code and the reason are checked in Emela, so this does not happen.
+  }
+}
+
+/** The connection `id` of `registry`, or undefined for one of another with. */
+const lookup = (registry, id) => (registry.released ? undefined : registry.conns.get(id));
+
+/** Closed, with the code and the reason of the close, or those given to `close` while it closes. */
+const closedOutcome = (conn) => outcome({ error: "Closed", ...(conn.closed ?? conn.closing) });
+
+// Sends `value` on the connection `id`. When the peer has started closing and its close has not
+// arrived yet, waits for it, so that Closed has the peer's code and reason.
+function send(registry, id, value) {
+  const conn = lookup(registry, id);
+  if (conn === undefined) return outcome({ error: "Foreign" });
+  if (conn.closing !== undefined || conn.closed !== undefined) return closedOutcome(conn);
+  if (conn.ws.readyState === 1) {
+    conn.ws.send(value);
+    return outcome({});
+  }
+  return new Promise((resolve) => {
+    conn.ws.addEventListener("close", () => resolve(closedOutcome(conn)), { once: true });
+  });
+}
+
+export const sendText = (registry, id, text) => send(registry, id, text);
+export const sendBinary = (registry, id, data) => send(registry, id, data);
+
+/** The next message of the connection `id`, waiting for one if none has arrived. */
+export function receive(registry, id, signal) {
+  const conn = lookup(registry, id);
+  if (conn === undefined) return outcome({ error: "Foreign" });
+  if (conn.wake !== undefined) return outcome({ error: "ReceiveBusy" });
+  const take = () => {
+    if (conn.queue.length > 0) {
+      const data = conn.queue.shift();
+      return typeof data === "string"
+        ? outcome({ isText: true, text: data })
+        : outcome({ isText: false, data: new Uint8Array(data) });
+    }
+    if (conn.closed !== undefined) return closedOutcome(conn);
+    return undefined;
+  };
+  const now = take();
+  if (now !== undefined) return now;
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      conn.wake = undefined;
+      resolve(outcome({ error: "Aborted" }));
+    };
+    conn.wake = () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(take());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Starts closing the connection `id`. Closing a closed connection does nothing. */
+export function close(registry, id, code, reason) {
+  const conn = lookup(registry, id);
+  if (conn === undefined) return outcome({ error: "Foreign" });
+  shut(conn, code, reason);
+  return outcome({});
+}
+
+export const error = (o) => o.error;
+export const message = (o) => o.message;
+export const id = (o) => o.id;
+export const isText = (o) => o.isText;
+export const text = (o) => o.text;
+export const data = (o) => o.data;
+export const code = (o) => o.code;
+export const reason = (o) => o.reason;

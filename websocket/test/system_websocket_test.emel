@@ -1,0 +1,164 @@
+# SystemWebSocket against a WebSocket server on 127.0.0.1 (server.mjs), started for each test.
+
+import Std.Bytes.{Bytes}
+import Std.Clock.{SystemClock}
+import Std.Task
+import Lib.{WebSocket, SystemWebSocket, Text, Binary, ConnectFailed, Closed}
+
+## The URLs of the local server.
+effect Server {
+  fn url(path: String) -> String
+}
+
+@external
+type Handle
+
+@external(js, "./server.mjs", "start")
+suspend fn start_server() -> Handle
+
+@external(js, "./server.mjs", "url")
+fn server_url(s: Handle, path: String) -> String uses {}
+
+@external(js, "./server.mjs", "stop")
+fn stop_server(s: Handle) -> ()
+
+handler LocalServer(handle: Handle): Server {
+  init { LocalServer(handle: start_server()) }
+
+  release { stop_server(self.handle) }
+
+  fn url(path) { server_url(self.handle, path) }
+}
+
+fn url(path: String) -> String uses { Server } {
+  server <- Server
+  server.url(path)
+}
+
+@test
+fn text_and_bytes_go_and_come_back() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/hello"))
+    assert ws.receive(conn) == Text(text: "hello")
+    Lib.send_text(conn, "こんにちは")
+    every = Bytes.from_list(List.range(0, 256)).or(Bytes.empty())
+    Lib.send_binary(conn, every)
+    Lib.send_binary(conn, Bytes.empty())
+    assert ws.receive(conn) == Text(text: "こんにちは")
+    assert ws.receive(conn) == Binary(data: every)
+    assert ws.receive(conn) == Binary(data: Bytes.empty())
+    ws.close(conn, 1000, "")
+  }
+}
+
+@test
+fn a_large_message_comes_back_whole() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    big = List.range(0, 20000).map(|_| "0123456789").join("")
+    Lib.send_text(conn, big)
+    assert ws.receive(conn) == Text(text: big)
+  }
+}
+
+@test
+fn messages_that_arrive_while_nobody_waits_are_kept_in_order() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    Lib.send_text(conn, "burst 50")
+    received = List.range(0, 50).map(|_| ws.receive(conn))
+    assert received == List.range(0, 50).map(|i| Text(text: "#{i}"))
+  }
+}
+
+@test
+fn a_close_from_the_peer_gives_its_code_and_reason() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    Lib.send_text(conn, "a")
+    Lib.send_text(conn, "close 4004 authentication failed")
+    assert ws.receive(conn) == Text(text: "a")
+    closed = ws.receive(conn) escape {
+      Closed(code:, reason:) -> Text(text: "#{code} #{reason}")
+    }
+    assert closed == Text(text: "4004 authentication failed")
+    after = Lib.send_text(conn, "b") escape {
+      Closed(code:, ..) -> {
+        assert code == 4004
+        ()
+      }
+    }
+    assert after == ()
+    ws.close(conn, 1000, "")
+  }
+}
+
+@test
+fn a_lost_connection_is_closed_with_1006() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    Lib.send_text(conn, "drop")
+    code = ws.receive(conn) escape {
+      Closed(code:, ..) -> Text(text: "#{code}")
+    }
+    assert code == Text(text: "1006")
+  }
+}
+
+@test
+fn closing_ends_receive_with_the_code_given() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    ws.close(conn, 3001, "done")
+    ws.close(conn, 1000, "")
+    sent = Lib.send_text(conn, "x") escape {
+      Closed(code:, reason:) -> {
+        assert (code, reason) == (3001, "done")
+        ()
+      }
+    }
+    assert sent == ()
+    closed = ws.receive(conn) escape {
+      Closed(code:, reason:) -> Text(text: "#{code} #{reason}")
+    }
+    assert closed == Text(text: "3001 done")
+  }
+}
+
+@test
+fn a_refused_handshake_and_a_bad_url_fail_with_connect_failed() {
+  with LocalServer, SystemWebSocket {
+    ws <- WebSocket
+    refused = url("/refuse")
+    a = ws.connect(refused) escape {
+      ConnectFailed(url: u, ..) -> {
+        assert u == refused
+        ws.connect(url("/"))
+      }
+    }
+    b = ws.connect("not a url") escape {
+      ConnectFailed(message:, ..) -> {
+        assert message != ""
+        a
+      }
+    }
+    assert a == b
+  }
+}
+
+@test
+fn an_interrupted_receive_leaves_the_message_for_the_next() {
+  with LocalServer, SystemWebSocket, SystemClock {
+    ws <- WebSocket
+    conn = ws.connect(url("/"))
+    assert Task.timeout(50, || ws.receive(conn)) == None
+    Lib.send_text(conn, "late")
+    assert ws.receive(conn) == Text(text: "late")
+  }
+}

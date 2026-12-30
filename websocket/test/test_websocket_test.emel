@@ -1,0 +1,184 @@
+import Std.Bytes.{Bytes}
+import Std.State.{State}
+import Std.Exit.{Success, Failure}
+import Lib.{
+  WebSocket,
+  TestWebSocket,
+  TestServer,
+  TestConnection,
+  Text,
+  Binary,
+  Send,
+  Close,
+  Open,
+  ClosedByClient,
+  ClosedByServer,
+  ConnectFailed,
+  Closed,
+}
+
+fn repeat(s: String, n: Int) -> String {
+  List.range(0, n).map(|_| s).join("")
+}
+
+@test
+fn the_echo_server_sends_back_text_and_bytes() {
+  (received, after) = State.run(Lib.echo_server(), || {
+    with TestWebSocket {
+      ws <- WebSocket
+      conn = ws.connect("wss://example.com/echo")
+      Lib.send_text(conn, "hi")
+      Lib.send_binary(conn, Bytes.hex("00ff"))
+      [ws.receive(conn), ws.receive(conn)]
+    }
+  })
+  assert received == [Text(text: "hi"), Binary(data: Bytes.hex("00ff"))]
+  assert after.connections
+    == [
+      TestConnection(
+        url: "wss://example.com/echo",
+        sent: [Text(text: "hi"), Binary(data: Bytes.hex("00ff"))],
+        pending: [],
+        state: Open,
+      ),
+    ]
+}
+
+## A gateway in the manner of Discord: says hello on connect, and is ready after `identify`.
+fn gateway() -> TestServer {
+  TestServer(
+    accept: |_| Some([Send(message: Text(text: "hello"))]),
+    respond: |_, m| {
+      m match {
+        Text(text: "identify") -> [Send(message: Text(text: "ready"))]
+        _                      -> [Close(code: 4002, reason: "decode error")]
+      }
+    },
+    connections: [],
+  )
+}
+
+@test
+fn replies_come_in_order_after_the_ones_sent_on_connect() {
+  (received, _) = State.run(gateway(), || {
+    with TestWebSocket {
+      ws <- WebSocket
+      conn = ws.connect("wss://gateway.example")
+      ws.send(conn, Text(text: "identify"))
+      [ws.receive(conn), ws.receive(conn)]
+    }
+  })
+  assert received == [Text(text: "hello"), Text(text: "ready")]
+}
+
+@test
+fn a_close_from_the_server_fails_receive_and_send_with_its_code() {
+  ((first, closed, refused), after) = State.run(gateway(), || {
+    with TestWebSocket {
+      ws <- WebSocket
+      conn = ws.connect("wss://gateway.example")
+      ws.send(conn, Binary(data: Bytes.empty()))
+      first = ws.receive(conn)
+      closed = ws.receive(conn) escape {
+        Closed(code:, reason:) -> Text(text: "closed #{code} #{reason}")
+      }
+      refused = {
+        ws.send(conn, Text(text: "identify"))
+        0
+      } escape {
+        Closed(code:, ..) -> code
+      }
+      (first, closed, refused)
+    }
+  })
+  assert first == Text(text: "hello")
+  assert closed == Text(text: "closed 4002 decode error")
+  assert refused == 4002
+  assert after.connections.map(|c| c.state) == [ClosedByServer(code: 4002, reason: "decode error")]
+}
+
+@test
+fn after_the_client_closes_what_arrived_is_received_and_then_closed() {
+  ((first, closed, refused), after) = State.run(Lib.echo_server(), || {
+    with TestWebSocket {
+      ws <- WebSocket
+      conn = ws.connect("wss://example.com")
+      Lib.send_text(conn, "a")
+      ws.close(conn, 1000, "bye")
+      ws.close(conn, 3000, "again")
+      first = ws.receive(conn)
+      closed = ws.receive(conn) escape {
+        Closed(code:, reason:) -> Text(text: "#{code} #{reason}")
+      }
+      refused = {
+        Lib.send_text(conn, "b")
+        0
+      } escape {
+        Closed(code:, ..) -> code
+      }
+      (first, closed, refused)
+    }
+  })
+  assert first == Text(text: "a")
+  assert closed == Text(text: "1000 bye")
+  assert refused == 1000
+  assert after.connections.map(|c| (c.sent, c.state))
+    == [([Text(text: "a")], ClosedByClient(code: 1000, reason: "bye"))]
+}
+
+@test
+fn a_refused_connection_fails_with_connect_failed() {
+  refusing = TestServer(
+    accept: |url| if url == "wss://ok" { Some([]) } else { None },
+    ..Lib.echo_server(),
+  )
+  (refused, after) = State.run(refusing, || {
+    with TestWebSocket {
+      ws <- WebSocket
+      conn = ws.connect("wss://ok")
+      refused = {
+        ws.connect("wss://no")
+        ""
+      } escape {
+        ConnectFailed(url:, ..) -> url
+      }
+      ws.send(conn, Text(text: "x"))
+      refused
+    }
+  })
+  assert refused == "wss://no"
+  assert after.connections.map(|c| (c.url, c.sent)) == [("wss://ok", [Text(text: "x")])]
+}
+
+fn defect_of(f: fn() -> () fails ConnectFailed | Closed uses { WebSocket }) -> String {
+  exit = Exit.attempt(|| State.run(Lib.echo_server(), || with TestWebSocket { f() }))
+  exit match {
+    Success(_)     -> "no defect"
+    Failure(cause) -> cause.to_string()
+  }
+}
+
+@test
+fn receiving_with_nothing_to_receive_is_a_defect() {
+  message = defect_of(|| {
+    ws <- WebSocket
+    conn = ws.connect("wss://example.com")
+    ws.receive(conn)
+    ()
+  })
+  assert message.contains("would wait forever")
+}
+
+@test
+fn a_code_or_reason_that_cannot_be_sent_is_a_defect() {
+  code = defect_of(|| {
+    ws <- WebSocket
+    ws.close(ws.connect("wss://example.com"), 1001, "")
+  })
+  assert code.contains("code 1001")
+  reason = defect_of(|| {
+    ws <- WebSocket
+    ws.close(ws.connect("wss://example.com"), 4000, repeat("あ", 42))
+  })
+  assert reason.contains("126 bytes")
+}

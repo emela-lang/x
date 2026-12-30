@@ -1,0 +1,351 @@
+# A WebSocket client as an effect, with the host's client (SystemWebSocket, JS only) and a test
+# handler (TestWebSocket).
+#
+# ```emela
+# import WebSocket.{WebSocket, Text, Binary, ConnectFailed, Closed}
+#
+# fn greet(url: String) -> String fails ConnectFailed | Closed uses { WebSocket } {
+#   ws <- WebSocket
+#   conn = ws.connect(url)
+#   ws.send(conn, Text("hello"))
+#   reply = ws.receive(conn)
+#   ws.close(conn, 1000, "")
+#   reply match {
+#     Text(text:) -> text
+#     Binary(..)  -> "(bytes)"
+#   }
+# }
+# ```
+#
+# This is a trial in x until std has a WebSocket of its own (emela-lang/emela#715). SystemWebSocket
+# wraps the `WebSocket` of the JS host, so it runs only on the js target; a pure Emela client on
+# every target waits for Std.Tcp to reach WASM and native.
+#
+# The host answers pings by itself and does not show them, as the WHATWG `WebSocket` does not.
+# Messages that arrive while nothing waits on `receive` are kept on the host, in the order they
+# came, until `receive` takes them; there is no limit (the WHATWG `WebSocket` cannot stop reading,
+# so a limit could only drop messages or close the connection).
+
+import Std.Bytes.{Bytes}
+import Std.State.{State}
+
+## A message, as the peer sent it or as `send` sends it.
+pub enum Message {
+  ## A text message.
+  Text(text: String)
+  ## A binary message.
+  Binary(data: Bytes)
+}
+  derive Eq, Show
+
+## The connection could not be opened (an invalid URL, name resolution, refusal, TLS, or a
+## response that is not a WebSocket handshake). `message` says why, as the host puts it.
+pub error ConnectFailed(url: String, message: String) derive Show
+
+## The connection is closed. `code` and `reason` are those of the close: the peer's when the peer
+## closed it, the ones given to `close` when this side did, and 1006 with an empty reason when it
+## was lost without a close.
+pub error Closed(code: Int, reason: String) derive Show
+
+## A connection opened by `connect`, open or closed. It belongs to the handler of the `with` that
+## opened it; using it with another handler, or after that `with` has ended, is a defect.
+pub opaque type Connection(id: Int) derive Eq, Show
+
+## A WebSocket client.
+pub effect WebSocket {
+  ## Opens a connection to `url` (`ws://` or `wss://`), and returns once the handshake is done.
+  suspend fn connect(url: String) -> Connection fails ConnectFailed
+  ## Hands `message` to the host to send. Fails with Closed when the connection is closed, or
+  ## closing because `close` was called.
+  suspend fn send(conn: Connection, message: Message) -> () fails Closed
+  ## The next message, in the order they arrived; waits for one if none has. After the connection
+  ## is closed, the messages that arrived before are still returned, and then it fails with
+  ## Closed. Two `receive` at once on one connection is a defect.
+  suspend fn receive(conn: Connection) -> Message fails Closed
+  ## Starts closing the connection with `code` and `reason`, and returns without waiting for the
+  ## peer. Closing a closed connection does nothing. `code` is 1000 or from 3000 to 4999, and
+  ## `reason` at most 123 bytes in UTF-8; anything else is a defect.
+  suspend fn close(conn: Connection, code: Int, reason: String) -> ()
+}
+
+## Sends a text message.
+pub fn send_text(conn: Connection, text: String) -> () fails Closed uses { WebSocket } {
+  ws <- WebSocket
+  ws.send(conn, Text(text:))
+}
+
+## Sends a binary message.
+pub fn send_binary(conn: Connection, data: Bytes) -> () fails Closed uses { WebSocket } {
+  ws <- WebSocket
+  ws.send(conn, Binary(data:))
+}
+
+## Stops with a defect when `close` was given a code or a reason that cannot be sent. These are
+## the rules of the WHATWG `WebSocket.close`, checked here so that both handlers agree.
+fn check_close(code: Int, reason: String) -> () {
+  if code != 1000 && (code < 3000 || code > 4999) {
+    panic("WebSocket.close was given code #{code}, which is not 1000 or from 3000 to 4999")
+  }
+  size = Bytes.size(Bytes.encode_utf8(reason))
+  if size > 123 {
+    panic("WebSocket.close was given a reason of #{size} bytes, more than 123")
+  }
+}
+
+# ---- SystemWebSocket ----
+
+## The connections that one SystemWebSocket opened.
+@external
+type Registry
+
+## The result of a host operation: the name of the error or the defect (`""` on success), and
+## what came with it.
+@external
+type Outcome
+
+@external(js, "./websocket.mjs", "openRegistry")
+fn host_open_registry() -> Registry
+
+## Closes the connections of the registry that are still open. Afterwards, every connection of
+## the registry is one of a with that has ended.
+@external(js, "./websocket.mjs", "releaseRegistry")
+fn host_release_registry(registry: Registry) -> ()
+
+@external(js, "./websocket.mjs", "connect")
+suspend fn host_connect(registry: Registry, url: String) -> Outcome
+
+@external(js, "./websocket.mjs", "sendText")
+suspend fn host_send_text(registry: Registry, id: Int, text: String) -> Outcome
+
+@external(js, "./websocket.mjs", "sendBinary")
+suspend fn host_send_binary(registry: Registry, id: Int, data: Bytes) -> Outcome
+
+@external(js, "./websocket.mjs", "receive")
+suspend fn host_receive(registry: Registry, id: Int) -> Outcome
+
+@external(js, "./websocket.mjs", "close")
+fn host_close(registry: Registry, id: Int, code: Int, reason: String) -> Outcome
+
+@external(js, "./websocket.mjs", "error")
+fn outcome_error(o: Outcome) -> String uses {}
+
+@external(js, "./websocket.mjs", "message")
+fn outcome_message(o: Outcome) -> String uses {}
+
+## The id of the connection opened by `host_connect`.
+@external(js, "./websocket.mjs", "id")
+fn outcome_id(o: Outcome) -> Int uses {}
+
+## The message received: whether it is text, and its text or its bytes.
+@external(js, "./websocket.mjs", "isText")
+fn outcome_is_text(o: Outcome) -> Bool uses {}
+
+@external(js, "./websocket.mjs", "text")
+fn outcome_text(o: Outcome) -> String uses {}
+
+@external(js, "./websocket.mjs", "data")
+fn outcome_data(o: Outcome) -> Bytes uses {}
+
+## The code and the reason of Closed.
+@external(js, "./websocket.mjs", "code")
+fn outcome_code(o: Outcome) -> Int uses {}
+
+@external(js, "./websocket.mjs", "reason")
+fn outcome_reason(o: Outcome) -> String uses {}
+
+## Stops with the defect that the host named, if it named one.
+fn check_defect(code: String) -> () {
+  code match {
+    "Foreign"     -> panic("a connection was used outside the with of the handler that opened it")
+    "ReceiveBusy" -> panic("two receives of a connection ran at once")
+    _             -> ()
+  }
+}
+
+fn check_closed(o: Outcome) -> () fails Closed {
+  code = outcome_error(o)
+  check_defect(code)
+  code match {
+    "Closed" -> fail Closed(code: outcome_code(o), reason: outcome_reason(o))
+    _        -> ()
+  }
+}
+
+## The host's WebSocket client: the global `WebSocket` of JS (Node.js 22 and later, Bun, Deno,
+## browsers). Its release closes the connections it opened that are still open, with 1000.
+## Interrupting the fiber waiting on `connect` gives up the connection, and the one waiting on
+## `receive` leaves the message for the next `receive`.
+pub handler SystemWebSocket(registry: Registry): WebSocket {
+  init { SystemWebSocket(registry: host_open_registry()) }
+
+  release { host_release_registry(self.registry) }
+
+  suspend fn connect(url, resume) {
+    o = host_connect(self.registry, url)
+    outcome_error(o) match {
+      "" -> resume(Connection(id: outcome_id(o)))
+      _  -> fail ConnectFailed(url:, message: outcome_message(o))
+    }
+  }
+  suspend fn send(conn, message, resume) {
+    o = message match {
+      Text(text:)   -> host_send_text(self.registry, conn.id, text)
+      Binary(data:) -> host_send_binary(self.registry, conn.id, data)
+    }
+    check_closed(o)
+    resume(())
+  }
+  suspend fn receive(conn, resume) {
+    o = host_receive(self.registry, conn.id)
+    check_closed(o)
+    resume(
+      if outcome_is_text(o) {
+        Text(text: outcome_text(o))
+      } else {
+        Binary(data: outcome_data(o))
+      },
+    )
+  }
+  suspend fn close(conn, code, reason, resume) {
+    check_close(code, reason)
+    check_defect(outcome_error(host_close(self.registry, conn.id, code, reason)))
+    resume(())
+  }
+}
+
+# ---- TestWebSocket ----
+
+## What the test server does on a connection: send a message to the client, or close the
+## connection with a code and a reason.
+pub enum Reply {
+  Send(message: Message)
+  Close(code: Int, reason: String)
+}
+  derive Eq, Show
+
+## Where a connection of TestWebSocket is.
+pub enum TestState {
+  Open
+  ## The client called `close`.
+  ClosedByClient(code: Int, reason: String)
+  ## The server closed it with a `Close` reply.
+  ClosedByServer(code: Int, reason: String)
+}
+  derive Eq, Show
+
+## A connection to the test server. `sent` holds the messages the client sent, in order, and
+## `pending` the replies the client has not received yet.
+pub type TestConnection(url: String, sent: List[Message], pending: List[Reply], state: TestState)
+  derive Eq, Show
+
+## The server that TestWebSocket connects to. `accept` gets the URL and returns the replies to send
+## as soon as the connection opens, or `None` to refuse it (ConnectFailed). `respond` gets the URL
+## and each message the client sends, and returns the replies to it. `connections` holds the
+## connections in the order they were opened.
+pub type TestServer(
+  accept: fn(String) -> Option[List[Reply]],
+  respond: fn(String, Message) -> List[Reply],
+  connections: List[TestConnection],
+)
+
+## A server that accepts every connection, sends nothing first and echoes each message back.
+pub fn echo_server() -> TestServer {
+  TestServer(accept: |_| Some([]), respond: |_, m| [Send(message: m)], connections: [])
+}
+
+## The test handler. The server is `State[TestServer]`, so use it inside `State.run`:
+##
+## ```emela
+## (reply, server) = State.run(WebSocket.echo_server(), || {
+##   with TestWebSocket { greet("wss://example.com") }
+## })
+## ```
+##
+## Every operation takes effect at once and never suspends. `receive` takes the next pending reply:
+## a `Send` is returned, and a `Close` closes the connection and fails with Closed. After the
+## client closes, the pending `Send` replies are still returned, and then `receive` fails with
+## the client's code and reason. A `receive` on an open connection with nothing pending would wait
+## forever, so it is a defect.
+pub handler TestWebSocket: WebSocket {
+  suspend fn connect(url, resume) {
+    st <- State[TestServer]
+    server = st.get()
+    accept = server.accept
+    accept(url) match {
+      None -> fail ConnectFailed(url:, message: "the TestServer refused the connection")
+      Some(replies) -> {
+        opened = TestConnection(url:, sent: [], pending: replies, state: Open)
+        st.set(TestServer(connections: server.connections.append([opened]), ..server))
+        resume(Connection(id: server.connections.length()))
+      }
+    }
+  }
+  suspend fn send(conn, message, resume) {
+    st <- State[TestServer]
+    server = st.get()
+    c = test_connection(server, conn)
+    if c.state != Open { fail_closed(c.state) }
+    respond = server.respond
+    replies = respond(c.url, message)
+    updated = TestConnection(
+      sent: c.sent.append([message]),
+      pending: c.pending.append(replies),
+      ..c,
+    )
+    st.set(with_connection(server, conn, updated))
+    resume(())
+  }
+  suspend fn receive(conn, resume) {
+    st <- State[TestServer]
+    server = st.get()
+    c = test_connection(server, conn)
+    c.pending match {
+      [Send(message:), ..rest] -> {
+        st.set(with_connection(server, conn, TestConnection(pending: rest, ..c)))
+        resume(message)
+      }
+      [Close(code:, reason:), ..] -> {
+        state = if c.state == Open { ClosedByServer(code:, reason:) } else { c.state }
+        st.set(with_connection(server, conn, TestConnection(pending: [], state:, ..c)))
+        fail_closed(state)
+      }
+      [] -> fail_closed(c.state)
+    }
+  }
+  suspend fn close(conn, code, reason, resume) {
+    check_close(code, reason)
+    st <- State[TestServer]
+    server = st.get()
+    c = test_connection(server, conn)
+    if c.state == Open {
+      st.set(
+        with_connection(server, conn, TestConnection(state: ClosedByClient(code:, reason:), ..c)),
+      )
+    }
+    resume(())
+  }
+}
+
+fn test_connection(server: TestServer, conn: Connection) -> TestConnection {
+  server.connections.get(conn.id) match {
+    Some(c) -> c
+    None    -> panic("a connection was used outside the with of the handler that opened it")
+  }
+}
+
+fn with_connection(server: TestServer, conn: Connection, c: TestConnection) -> TestServer {
+  connections = server.connections.enumerate().map(|(i, old)| if i == conn.id { c } else { old })
+  TestServer(connections:, ..server)
+}
+
+## Fails with the Closed of a closed connection. An open connection has nothing to receive and
+## would wait forever, so that is a defect.
+fn fail_closed(state: TestState) -> Never fails Closed {
+  state match {
+    Open -> panic(
+      "TestWebSocket.receive would wait forever: the TestServer has nothing more to send",
+    )
+    ClosedByClient(code:, reason:) -> fail Closed(code:, reason:)
+    ClosedByServer(code:, reason:) -> fail Closed(code:, reason:)
+  }
+}
