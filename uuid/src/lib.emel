@@ -24,7 +24,7 @@ import Std.Random.{Random}
 pub opaque type Uuid(bytes: Bytes) derive Eq, Ord
 
 ## The nil UUID, whose 128 bits are all 0 (`00000000-0000-0000-0000-000000000000`).
-pub fn nil() -> Uuid {
+pub fn nil_uuid() -> Uuid {
   Uuid(bytes: Bytes.hex("00000000000000000000000000000000"))
 }
 
@@ -82,7 +82,7 @@ pub fn from_bytes(b: Bytes) -> Option[Uuid] {
   if b.size() == 16 { Some(Uuid(bytes: b)) } else { None }
 }
 
-## The version field: 4 for `v4`, 7 for `v7`, and 0 for `nil`. Only a UUID of the RFC 9562
+## The version field: 4 for `v4`, 7 for `v7`, and 0 for `nil_uuid`. Only a UUID of the RFC 9562
 ## variant has one; for others this reads the same 4 bits all the same.
 pub fn version(u: Uuid) -> Int {
   byte(u, 6).shift_right(4)

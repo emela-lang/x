@@ -91,15 +91,18 @@ fn input(points: List[Int], offset: Int, chars: List[String], restricted: List[I
 
 fn check_unquoted(end: Rest) -> () fails SyntaxError {
   end.restricted match {
-    [offset, ..] if offset < end.offset -> fail SyntaxError(message: "invalid character", offset:)
-    _                                   -> ()
+    [offset, ..] where offset < end.offset -> fail SyntaxError(
+      message: "invalid character",
+      offset:,
+    )
+    _ -> ()
   }
 }
 
 fn after_quoted(end: Rest) -> Rest {
   end.restricted match {
-    [offset, ..more] if offset < end.offset -> after_quoted(Rest(restricted: more, ..end))
-    _                                       -> end
+    [offset, ..more] where offset < end.offset -> after_quoted(Rest(restricted: more, ..end))
+    _                                          -> end
   }
 }
 
@@ -201,9 +204,9 @@ fn past_line_end(rest: Rest) -> Rest {
 # Skips spaces and tabs, and a comment up to the end of the line.
 fn skip_inline(rest: Rest) -> Rest fails SyntaxError {
   rest.chars match {
-    [c, ..] if c == " " || c == "\t" -> skip_inline(advance(rest, 1))
-    ["#", ..]                        -> to_line_end(rest)
-    _                                -> rest
+    [c, ..] where c == " " || c == "\t" -> skip_inline(advance(rest, 1))
+    ["#", ..]                           -> to_line_end(rest)
+    _                                   -> rest
   }
 }
 
@@ -264,13 +267,13 @@ fn enter_collection(depth: Int, at: Rest) -> Int fails SyntaxError {
 fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Rest)
   fails SyntaxError {
   rest.chars match {
-    ["-", ..more] if is_break(more) -> {
+    ["-", ..more] where is_break(more) -> {
       if !collections {
         fail SyntaxError(message: "a sequence cannot start here", offset: rest.offset)
       }
       sequence(rest, enter_collection(depth, rest), [])
     }
-    ["?", ..more] if is_break(more) -> fail SyntaxError(
+    ["?", ..more] where is_break(more) -> fail SyntaxError(
       message: "complex keys are not supported",
       offset: rest.offset,
     )
@@ -279,7 +282,7 @@ fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Res
     ["!", ..] -> fail SyntaxError(message: "tags are not supported", offset: rest.offset)
     ["|", ..] -> block_scalar(rest, parent, True)
     [">", ..] -> block_scalar(rest, parent, False)
-    [c, ..] if c == "[" || c == "{" -> {
+    [c, ..] where c == "[" || c == "{" -> {
       (value, after) = flow_node(rest, depth)
       (value, line_end(after))
     }
@@ -302,8 +305,8 @@ fn node(rest: Rest, parent: Int, collections: Bool, depth: Int) -> (Dynamic, Res
 
 fn skip_spaces(rest: Rest) -> Rest {
   rest.chars match {
-    [c, ..] if c == " " || c == "\t" -> skip_spaces(advance(rest, 1))
-    _                                -> rest
+    [c, ..] where c == " " || c == "\t" -> skip_spaces(advance(rest, 1))
+    _                                   -> rest
   }
 }
 
@@ -378,11 +381,11 @@ fn is_plain_break(chars: List[String], flow: Bool) -> Bool {
 # also before `,`, `[`, `]`, `{` and `}`. Trailing whitespace is not part of it.
 fn plain(rest: Rest, flow: Bool, reversed: List[String]) -> (String, Rest) fails SyntaxError {
   ends = rest.chars match {
-    []                                      -> True
-    [":", ..more]                           -> is_plain_break(more, flow)
-    [c, ..] if flow && is_flow_indicator(c) -> True
-    [c, "#", ..] if c == " " || c == "\t"   -> True
-    _                                       -> at_line_end(rest)
+    []                                         -> True
+    [":", ..more]                              -> is_plain_break(more, flow)
+    [c, ..] where flow && is_flow_indicator(c) -> True
+    [c, "#", ..] where c == " " || c == "\t"   -> True
+    _                                          -> at_line_end(rest)
   }
   if ends {
     check_unquoted(rest)
@@ -394,8 +397,8 @@ fn plain(rest: Rest, flow: Bool, reversed: List[String]) -> (String, Rest) fails
 
 fn drop_spaces(reversed: List[String]) -> List[String] {
   reversed match {
-    [c, ..more] if c == " " || c == "\t" -> drop_spaces(more)
-    _                                    -> reversed
+    [c, ..more] where c == " " || c == "\t" -> drop_spaces(more)
+    _                                       -> reversed
   }
 }
 
@@ -596,15 +599,15 @@ fn mapping(
 # The key at `at`, the first content of a line, and the rest after its `:`.
 fn key_at(at: Rest) -> (String, Rest) fails SyntaxError {
   (scalar, after) = at.chars match {
-    ["-", ..more] if is_break(more) -> fail SyntaxError(
+    ["-", ..more] where is_break(more) -> fail SyntaxError(
       message: "expected a key",
       offset: at.offset,
     )
-    ["?", ..more] if is_break(more) -> fail SyntaxError(
+    ["?", ..more] where is_break(more) -> fail SyntaxError(
       message: "complex keys are not supported",
       offset: at.offset,
     )
-    [c, ..] if c == "[" || c == "{" -> fail SyntaxError(
+    [c, ..] where c == "[" || c == "{" -> fail SyntaxError(
       message: "flow collections as keys are not supported",
       offset: at.offset,
     )
@@ -628,7 +631,7 @@ fn block_scalar(rest: Rest, parent: Int, literal: Bool) -> (Dynamic, Rest) fails
     _         -> ("", after_indicator)
   }
   after_chomp.chars match {
-    [c, ..] if c >= "1" && c <= "9" -> fail SyntaxError(
+    [c, ..] where c >= "1" && c <= "9" -> fail SyntaxError(
       message: "indentation indicators are not supported",
       offset: after_chomp.offset,
     )
@@ -671,8 +674,8 @@ fn block_lines(
 
 fn line_text(rest: Rest, reversed: List[String]) -> (String, Rest) {
   rest.chars match {
-    [c, ..] if !is_newline(c) -> line_text(advance(rest, 1), [c, ..reversed])
-    _                         -> (reversed.reverse().join(""), rest)
+    [c, ..] where !is_newline(c) -> line_text(advance(rest, 1), [c, ..reversed])
+    _                            -> (reversed.reverse().join(""), rest)
   }
 }
 
@@ -754,7 +757,7 @@ fn flow_node(rest: Rest, depth: Int) -> (Dynamic, Rest) fails SyntaxError {
     ["&", ..] -> fail SyntaxError(message: "anchors are not supported", offset: rest.offset)
     ["*", ..] -> fail SyntaxError(message: "aliases are not supported", offset: rest.offset)
     ["!", ..] -> fail SyntaxError(message: "tags are not supported", offset: rest.offset)
-    [c, ..] if c == "|" || c == ">" -> fail SyntaxError(
+    [c, ..] where c == "|" || c == ">" -> fail SyntaxError(
       message: "a block scalar cannot be in a flow collection",
       offset: rest.offset,
     )
@@ -794,15 +797,15 @@ fn flow_mapping(depth: Int, rest: Rest, fields: Map[String, Dynamic]) -> (Dynami
   rest.chars match {
     ["}", ..] -> (Fields(fields), advance(rest, 1))
     []        -> fail SyntaxError(message: "unexpected end of input", offset: rest.offset)
-    [c, ..] if c == "[" || c == "{" -> fail SyntaxError(
+    [c, ..] where c == "[" || c == "{" -> fail SyntaxError(
       message: "flow collections as keys are not supported",
       offset: rest.offset,
     )
     _ -> {
       # A `:` that begins a value here comes after an empty key.
       (scalar, after_key) = rest.chars match {
-        [":", ..more] if is_plain_break(more, True) -> (Plain(""), rest)
-        _                                           -> scalar(rest, True)
+        [":", ..more] where is_plain_break(more, True) -> (Plain(""), rest)
+        _                                              -> scalar(rest, True)
       }
       name = key(scalar)
       if fields.contains(name) {
@@ -813,8 +816,8 @@ fn flow_mapping(depth: Int, rest: Rest, fields: Map[String, Dynamic]) -> (Dynami
         [":", ..] -> {
           start = skip_flow(advance(colon, 1))
           start.chars match {
-            [c, ..] if c == "," || c == "}" -> (Null, start)
-            _                               -> flow_node(start, depth)
+            [c, ..] where c == "," || c == "}" -> (Null, start)
+            _                                  -> flow_node(start, depth)
           }
         }
         _ -> (Null, colon)

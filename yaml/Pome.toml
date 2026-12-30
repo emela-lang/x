@@ -1,7 +1,7 @@
 [pome]
 name = "github.com/emela-lang/x/yaml"
-version = "0.2.4"
-emela = "0.29.0"
+version = "0.2.5"
+emela = "0.29.1"
 license = "Apache-2.0"
 
 [dependencies]

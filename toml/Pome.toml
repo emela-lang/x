@@ -1,7 +1,7 @@
 [pome]
 name = "github.com/emela-lang/x/toml"
-version = "0.2.1"
-emela = "0.29.0"
+version = "0.2.2"
+emela = "0.29.1"
 license = "Apache-2.0"
 
 [dependencies]

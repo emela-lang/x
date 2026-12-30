@@ -49,7 +49,7 @@ pub handler DotEnv(vars: Map[String, String]): Env {
     text = file_system.read_text(path) escape {
       FileNotFound(..) -> ""
     }
-    DotEnv(vars: Map.from_list(parse(path, text)))
+    Self(vars: Map.from_list(parse(path, text)))
   }
   fn get(name) {
     env <- Env
@@ -144,8 +144,8 @@ fn value(chars: List[String]) -> String fails Invalid {
 
 fn skip_spaces(chars: List[String]) -> List[String] {
   chars match {
-    [c, ..rest] if c == " " || c == "\t" -> skip_spaces(rest)
-    _                                    -> chars
+    [c, ..rest] where c == " " || c == "\t" -> skip_spaces(rest)
+    _                                       -> chars
   }
 }
 
@@ -184,8 +184,8 @@ fn trailing(chars: List[String]) -> () fails Invalid {
 # `double_quoted`.
 fn before_comment(chars: List[String], before: List[String]) -> List[String] {
   chars match {
-    []                                    -> before.reverse()
-    [c, "#", ..] if c == " " || c == "\t" -> before.reverse()
-    [c, ..rest]                           -> before_comment(rest, [c, ..before])
+    []                                       -> before.reverse()
+    [c, "#", ..] where c == " " || c == "\t" -> before.reverse()
+    [c, ..rest]                              -> before_comment(rest, [c, ..before])
   }
 }

@@ -56,8 +56,8 @@ fn classify(s: String) -> Plain {
 # `.inf`, `-.inf` and `.nan` in their three spellings.
 fn is_special(s: String) -> Bool {
   body = s.code_points().filter_map(String.from_code_point) match {
-    [sign, ..rest] if sign == "-" || sign == "+" -> rest.join("")
-    _                                            -> s
+    [sign, ..rest] where sign == "-" || sign == "+" -> rest.join("")
+    _                                               -> s
   }
   [".inf", ".Inf", ".INF"].any(|t| t == body) || [".nan", ".NaN", ".NAN"].any(|t| t == s)
 }
@@ -124,10 +124,10 @@ fn decimal(sign: String, chars: List[String]) -> Plain {
   }
   exponent_ok = after_fraction match {
     [] -> True
-    [e, ..rest] if e == "e" || e == "E" -> {
+    [e, ..rest] where e == "e" || e == "E" -> {
       digits = rest match {
-        [s, ..more] if s == "-" || s == "+" -> more
-        _                                   -> rest
+        [s, ..more] where s == "-" || s == "+" -> more
+        _                                      -> rest
       }
       digits != [] && digits.all(is_digit)
     }
@@ -151,8 +151,8 @@ fn span_digits(chars: List[String]) -> (List[String], List[String]) {
 
 fn span_digits_from(chars: List[String], reversed: List[String]) -> (List[String], List[String]) {
   chars match {
-    [c, ..rest] if is_digit(c) -> span_digits_from(rest, [c, ..reversed])
-    _                          -> (reversed.reverse(), chars)
+    [c, ..rest] where is_digit(c) -> span_digits_from(rest, [c, ..reversed])
+    _                             -> (reversed.reverse(), chars)
   }
 }
 

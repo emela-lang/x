@@ -108,9 +108,9 @@ fn parse_keeps_any_version() {
 
 @test
 fn nil_is_all_zero() {
-  assert Lib.nil().to_string() == "00000000-0000-0000-0000-000000000000"
-  assert Lib.nil().version() == 0
-  assert Lib.nil() < v4_from([0, 0, 0, 0])
+  assert Lib.nil_uuid().to_string() == "00000000-0000-0000-0000-000000000000"
+  assert Lib.nil_uuid().version() == 0
+  assert Lib.nil_uuid() < v4_from([0, 0, 0, 0])
 }
 
 @test
@@ -124,7 +124,7 @@ fn bytes_go_both_ways() {
 
 @test
 fn show_is_the_text_form() {
-  assert Lib.nil().show() == "00000000-0000-0000-0000-000000000000"
+  assert Lib.nil_uuid().show() == "00000000-0000-0000-0000-000000000000"
 }
 
 @test

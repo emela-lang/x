@@ -1,7 +1,7 @@
 [pome]
 name = "github.com/emela-lang/x/config"
-version = "0.3.3"
-emela = "0.29.0"
+version = "0.3.4"
+emela = "0.29.1"
 license = "Apache-2.0"
 
 [dev-dependencies]
