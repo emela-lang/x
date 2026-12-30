@@ -1,0 +1,110 @@
+# Roots.
+
+import Parts
+
+## The correctly rounded square root. `sqrt(-0.0)` is `-0.0`. A negative argument other than
+## `-0.0`, and `-Infinity`, give NaN.
+pub fn sqrt(x: Float) -> Float {
+  if x < 0.0 {
+    0.0 / 0.0
+  } else if x == 0.0 || x - x != 0.0 {
+    # A zero, `+Infinity` or a NaN.
+    x
+  } else {
+    scaled_sqrt(x, 1.0)
+  }
+}
+
+# `sqrt(x) * scale`. Multiplies `x` by powers of 4 until it is in `[1, 4)`, and `scale` by the
+# square roots of their inverses. All of these products are exact, and so is the last one: the
+# square root of a finite Float is never subnormal.
+fn scaled_sqrt(x: Float, scale: Float) -> Float {
+  if x >= 4.0 {
+    if x >= 1.8446744073709552e19 {
+      # 2^64
+      scaled_sqrt(x * 5.421010862427522e-20, scale * 4294967296.0)
+    } else if x >= 65536.0 {
+      scaled_sqrt(x * 0.0000152587890625, scale * 256.0)
+    } else {
+      scaled_sqrt(x * 0.25, scale * 2.0)
+    }
+  } else if x < 1.0 {
+    if x < 5.421010862427522e-20 {
+      # 2^-64
+      scaled_sqrt(x * 1.8446744073709552e19, scale * 2.3283064365386963e-10)
+    } else if x < 0.0000152587890625 {
+      scaled_sqrt(x * 65536.0, scale * 0.00390625)
+    } else {
+      scaled_sqrt(x * 4.0, scale * 0.5)
+    }
+  } else {
+    unit_sqrt(x) * scale
+  }
+}
+
+# The square root of `x` in `[1, 4)`, by Newton's method. The first value is off by at most 6%,
+# and each step about squares the relative error, so four steps leave only the rounding, below one
+# place. The last step decides between the neighbours: with `u` the place 2^-52 of `[1, 2)`, the
+# exact `x - s * s` is a multiple of `u * u`, so it is above `s * u` exactly when the square root
+# is above the midpoint `s + u / 2`.
+fn unit_sqrt(x: Float) -> Float {
+  s0 = 0.6875 + 0.34375 * x
+  s1 = 0.5 * (s0 + x / s0)
+  s2 = 0.5 * (s1 + x / s1)
+  s3 = 0.5 * (s2 + x / s2)
+  s = 0.5 * (s3 + x / s3)
+  p = s * s
+  h = Parts.high(s)
+  l = s - h
+  # `p + e` is the square of `s`.
+  e = l * l - (p - h * h - 2.0 * h * l)
+  r = x - p - e
+  half = s * 2.220446049250313e-16
+  if r > half {
+    s + 2.220446049250313e-16
+  } else if r <= -half {
+    s - 2.220446049250313e-16
+  } else {
+    s
+  }
+}
+
+## The cube root. It keeps the sign of `x`, also that of a zero.
+pub fn cbrt(x: Float) -> Float {
+  if x == 0.0 || x - x != 0.0 {
+    # A zero, an infinity or a NaN.
+    x
+  } else if x < 0.0 {
+    -positive_cbrt(-x)
+  } else {
+    positive_cbrt(x)
+  }
+}
+
+# `x` is `2^(3 n) * y`, with `y` from 0.35 to 2.83. A cubic polynomial gives the root of `y` with a
+# relative error below 2^-13. Rounded to 17 bits, it is a `t` whose cube is exact, and so is the
+# difference of `y` and the cube. The rest of the root, `t * ((1 + d)^(1/3) - 1)`, comes from the
+# first terms of its series.
+fn positive_cbrt(x: Float) -> Float {
+  (k, m) = Parts.normalize(x)
+  n = (if k >= 0 { k + 1 } else { k - 1 }) / 3
+  start = 0.49250966845984173
+    + m * (0.7397176741969368 + m * (-0.290378962134172 + m * 0.05822086697905986))
+  k - 3 * n match {
+    0 -> Parts.scale(refined_cbrt(m, start), n)
+    1 -> Parts.scale(refined_cbrt(2.0 * m, 1.2599210498948732 * start), n)
+    _ -> Parts.scale(refined_cbrt(0.5 * m, 0.7937005259840998 * start), n)
+  }
+}
+
+fn refined_cbrt(y: Float, start: Float) -> Float {
+  c = 68719476737.0 * start
+  t = c - (c - start)
+  cube = t * t * t
+  d = (y - cube) / cube
+  t
+    + t
+      * d
+      * (0.3333333333333333
+        + d * (-0.1111111111111111 + d * (0.06172839506172839 + d * -0.0411522633744856)))
+}

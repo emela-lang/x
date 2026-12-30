@@ -1,0 +1,176 @@
+# Logarithms.
+#
+# `x` is `2^k * m`, with `m` from sqrt(1/2) to sqrt(2).
+#
+# `kernel` and `series` are derived from `e_log.c` of FreeBSD msun, `log1p` from its `s_log1p.c`,
+# and `log2_parts` from the first half of its `e_pow.c`. The notice of `e_log.c` follows.
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunSoft, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
+# The notice of `s_log1p.c` follows.
+#
+# ====================================================
+# Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+#
+# Developed at SunPro, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
+# The notice of `e_pow.c` follows.
+#
+# ====================================================
+# Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+#
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+
+import Parts
+
+## The natural logarithm.
+pub fn log(x: Float) -> Float {
+  if x > 0.0 && x - x == 0.0 {
+    (k, m) = Parts.normalize(x)
+    kernel(Float.from_int(k), m - 1.0, 0.0)
+  } else {
+    edge(x)
+  }
+}
+
+# The logarithm of a zero, a negative value, `+Infinity` or a NaN.
+fn edge(x: Float) -> Float {
+  if x == 0.0 {
+    -1.0 / 0.0
+  } else if x < 0.0 {
+    0.0 / 0.0
+  } else {
+    x
+  }
+}
+
+## `k * ln(2) + ln(1 + f) + c`, for an integer `k`, an `f` from sqrt(1/2) - 1 to sqrt(2) - 1 and a
+## small `c`.
+pub fn kernel(k: Float, f: Float, c: Float) -> Float {
+  # With `s` as here, `1 + f` is `(1 + s) / (1 - s)`, and `2 s` is `f - s * f`. The terms are
+  # ordered so that `f` and `k * ln(2)`, the largest ones, are added last. The first part of ln(2)
+  # has few enough bits for its product to be exact.
+  s = f / (2.0 + f)
+  half = 0.5 * f * f
+  below = half - (s * (half + series(s * s)) + (k * 1.9082149292705877e-10 + c))
+  k * 0.6931471803691238 - (below - f)
+}
+
+## `(ln((1 + s) / (1 - s)) - 2 s) / s`, for the square `z` of an `s` of at most 0.1716.
+pub fn series(z: Float) -> Float {
+  w = z * z
+  even = w * (0.3999999999940942 + w * (0.22222198432149784 + w * 0.15313837699209373))
+  odd = z
+    * (0.6666666666666735
+      + w * (0.2857142874366239 + w * (0.1818357216161805 + w * 0.14798198605116586)))
+  even + odd
+}
+
+## `ln(1 + x)`.
+pub fn log1p(x: Float) -> Float {
+  if x > -0.29289321881345254 && x < 0.41421356237309503 {
+    # Below 2^-53, `x` is the nearest value.
+    if Float.abs(x) < 1.1102230246251565e-16 { x } else { kernel(0.0, x, 0.0) }
+  } else if x > -1.0 && x - x == 0.0 {
+    log1p_sum(x, 0.0)
+  } else {
+    edge(1.0 + x)
+  }
+}
+
+## `ln(1 + a + b)`, for a finite `a` above -1 and a small `b`.
+pub fn log1p_sum(a: Float, b: Float) -> Float {
+  if a > -0.29289321881345254 && a < 0.41421356237309503 {
+    kernel(0.0, a, b / (1.0 + a))
+  } else {
+    u = 1.0 + a
+    # What the rounding of `u` left out.
+    lost = if a >= 1.0 { 1.0 - (u - a) } else { a - (u - 1.0) }
+    log_sum(u, lost + b)
+  }
+}
+
+## `ln(a + b)`, for a finite `a` above 0 and a small `b`.
+pub fn log_sum(a: Float, b: Float) -> Float {
+  (k, m) = Parts.normalize(a)
+  kernel(Float.from_int(k), m - 1.0, b / a)
+}
+
+## The logarithm to base 2.
+pub fn log2(x: Float) -> Float {
+  if x > 0.0 && x - x == 0.0 {
+    (high, low) = log2_parts(x)
+    high + low
+  } else {
+    edge(x)
+  }
+}
+
+## The logarithm to base 10.
+pub fn log10(x: Float) -> Float {
+  if x > 0.0 && x - x == 0.0 {
+    (high, low) = log2_parts(x)
+    # The product with log10(2), whose first part has few enough bits for its product to be exact.
+    high * 0.3010299950838089 + (high * 5.801722962879576e-10 + low * 0.3010299956639812)
+  } else {
+    edge(x)
+  }
+}
+
+## The logarithm to base 2 as the sum of a value of 26 bits and its tail, for a finite `x` above 0.
+pub fn log2_parts(x: Float) -> (Float, Float) {
+  (k, m) = Parts.normalize(x)
+  if m < 0.8660254037844386 {
+    log2_near(Float.from_int(k - 1), 2.0 * m, 1.5, 0.5849624872207642, 1.350039202129749e-8)
+  } else if m < 1.224744871391589 {
+    log2_near(Float.from_int(k), m, 1.0, 0.0, 0.0)
+  } else {
+    log2_near(Float.from_int(k), m, 1.5, 0.5849624872207642, 1.350039202129749e-8)
+  }
+}
+
+# `n + log2(m)` as a sum, for an `m` near `b`, whose logarithm is `base + base_tail`. With `s` the
+# quotient `(m - b) / (m + b)`, `ln(m / b)` is `2/3 * s * (3 + s * s + r)`, where `r` is a
+# polynomial. Each of the factors is held as a sum whose first part has at most 26 bits.
+fn log2_near(n: Float, m: Float, b: Float, base: Float, base_tail: Float) -> (Float, Float) {
+  difference = m - b
+  inverse = 1.0 / (m + b)
+  s = difference * inverse
+  sh = Parts.high(s)
+  dh = Parts.high(m + b)
+  dl = m - (dh - b)
+  sl = inverse * (difference - sh * dh - sh * dl)
+  z = s * s
+  w = z * z
+  polynomial = 0.5999999999999946
+    + z * 0.4285714285785502
+    + w * (0.33333332981837743 + z * 0.272728123808534)
+    + w * w * (0.23066074577556175 + z * 0.20697501780033842)
+  r = w * polynomial + sl * (sh + s)
+  zh = sh * sh
+  ph = Parts.high(3.0 + zh + r)
+  pl = r - (ph - 3.0 - zh)
+  # `qh + ql` is the product of the two sums, which is multiplied by `2 / (3 ln(2))`.
+  a = sh * ph
+  c = sl * ph + pl * s
+  qh = Parts.high(a + c)
+  ql = c - (qh - a)
+  lh = 0.9617967009544373 * qh
+  ll = -7.028461650952758e-9 * qh + ql * 0.9617966939259756 + base_tail
+  high = Parts.high(lh + ll + base + n)
+  (high, ll - (high - n - base - lh))
+}

@@ -1,0 +1,70 @@
+# What the tests of this Pome share.
+
+pub const INFINITY: Float = 1.0 / 0.0
+
+pub const NAN: Float = 0.0 / 0.0
+
+## The distance from `a`, which is neither 0 nor infinite, to the next Float away from 0.
+pub fn place(a: Float) -> Float {
+  # The product is too small for a Float when `a` is subnormal or close to it.
+  Float.max(power_of_two(Float.abs(a), 1.0) * 2.220446049250313e-16, 5.0e-324)
+}
+
+# The greatest power of 2 that is at most `a`, going from `p`.
+fn power_of_two(a: Float, p: Float) -> Float {
+  if p > a {
+    power_of_two(a, p * 0.5)
+  } else if p * 2.0 <= a {
+    power_of_two(a, p * 2.0)
+  } else {
+    p
+  }
+}
+
+## Rows outside the allowed interval. Each row holds the argument, the decimal reference for
+## diagnostics and the first and last allowed Floats. Subtract and add the tolerance at the
+## precision of the reference, then round the lower bound up and the upper bound down.
+pub fn far[A](
+  values: List[(A, String, Float, Float)],
+  f: fn(A) -> Float,
+) -> List[(A, String, Float, Float)] {
+  values |> List.filter(|(x, reference, low, high)| {
+    # Check the table itself without using the rounded value to set the bounds.
+    nearest = Float.parse(reference) escape { ParseError(_) -> NAN }
+    actual = f(x)
+    !(low <= nearest && nearest <= high && low <= actual && actual <= high)
+  })
+}
+
+## The arguments whose result is not the nearest Float.
+pub fn not_nearest(values: List[(Float, Float)], f: fn(Float) -> Float) -> List[Float] {
+  values
+    |> List.filter(|(x, expected)| f(x) != expected)
+    |> List.map(|(x, _)| x)
+}
+
+## The positive arguments in `at` around which `f` decreases within 100 steps on either side.
+pub fn falls(at: List[Float], f: fn(Float) -> Float) -> List[Float] {
+  at |> List.filter(|x| falls_from(before(x, 100), 200, f))
+}
+
+# Below a power of two the spacing is half as large as above it.
+fn before(x: Float, steps: Int) -> Float {
+  if steps == 0 { x } else { before(x - place(x * 0.9999999999999999), steps - 1) }
+}
+
+fn falls_from(x: Float, steps: Int, f: fn(Float) -> Float) -> Bool {
+  next = x + place(x)
+  if steps == 0 {
+    False
+  } else if f(next) >= f(x) {
+    falls_from(next, steps - 1, f)
+  } else {
+    True
+  }
+}
+
+## Whether `x` is a zero with the sign of `sign`.
+pub fn is_zero(x: Float, sign: Float) -> Bool {
+  x == 0.0 && 1.0 / x == sign / 0.0
+}
