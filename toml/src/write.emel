@@ -103,7 +103,7 @@ fn key(k: String) -> String {
 }
 
 fn quote(s: String) -> String {
-  "\"#{s.chars().map(escaped).join("")}\""
+  "\"#{s.code_points().filter_map(String.from_code_point).map(escaped).join("")}\""
 }
 
 fn escaped(c: String) -> String {
