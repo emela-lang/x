@@ -50,8 +50,16 @@ pub fn command_name(route: Route) -> String {
 ## a help goes without saying.
 pub fn usage(route: Route) -> String {
   node = route.node
-  options = route.nodes().flat_map(|node| node.args).filter(|arg| !arg.positional)
-  (required, others) = options.partition(|arg| arg.required)
+  (required, others) = route.nodes().flat_map(options_of).partition(|arg| arg.required)
+  (names, early) = names_with_options(route.nodes())
+  later = if early.is_empty() {
+    required
+  } else {
+    required.filter(|arg| {
+      key = Spec.key(arg)
+      !early.any(|k| k == key)
+    })
+  }
   positionals = node.args.filter(|arg| arg.positional)
   command = (node.commands.is_empty(), node.may_omit) match {
     (True, _)      -> []
@@ -59,13 +67,36 @@ pub fn usage(route: Route) -> String {
     (False, False) -> ["<COMMAND>"]
   }
   words = [
-    [command_name(route)],
+    [names.join(" ")],
     if others.is_empty() { [] } else { ["[OPTIONS]"] },
-    required.map(|arg| "--#{arg.name}#{value(arg)}"),
+    later.map(required_option),
     positionals.map(Spec.shown),
     command,
   ].flatten()
   Layout.paragraph("Usage: ", words.map(Layout.unbroken).join(" "))
+}
+
+fn options_of(node: Node) -> List[Arg] {
+  node.args.filter(|arg| !arg.positional)
+}
+
+fn required_option(arg: Arg) -> String {
+  "--#{arg.name}#{value(arg)}"
+}
+
+# The names of `nodes`, each followed by those of its required options that an inner command has an
+# option of the same name for: written after that command, they would be its own. Also the
+# `Spec.key` of these options.
+fn names_with_options(nodes: List[Node]) -> (List[String], List[String]) {
+  nodes match {
+    [] -> ([], [])
+    [node, ..inner] -> {
+      hidden = inner.flat_map(options_of).flat_map(Spec.names_of)
+      early = options_of(node).filter(|arg| arg.required && hidden.any(|name| name == arg.name))
+      (names, keys) = names_with_options(inner)
+      ([node.name, ..early.map(required_option).append(names)], early.map(Spec.key).append(keys))
+    }
+  }
 }
 
 # ---- Rows ----
@@ -86,14 +117,20 @@ fn option_row(arg: Arg, letter: Option[String]) -> (String, String) {
 }
 
 # The rows of the options of the commands around. One of `inner` with the same name hides an
-# option, and one with the same letter hides its letter.
+# option, or only its `--no-name`, and one with the same letter hides its letter.
 fn outer_rows(outer: List[Arg], inner: List[Arg]) -> List[(String, String)] {
   outer match {
     [] -> []
     [arg, ..rest] -> {
       rows = outer_rows(rest, [arg, ..inner])
       letter = if inner.any(|i| i.note.letter == arg.note.letter) { None } else { arg.note.letter }
-      if inner.any(|i| i.name == arg.name) { rows } else { [option_row(arg, letter), ..rows] }
+      taken = inner.flat_map(Spec.names_of)
+      if taken.any(|name| name == arg.name) {
+        rows
+      } else {
+        negatable = arg.negatable && !taken.any(|name| name == "no-#{arg.name}")
+        [option_row(Arg(negatable:, ..arg), letter), ..rows]
+      }
     }
   }
 }

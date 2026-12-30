@@ -79,6 +79,10 @@ fn a_flag_takes_no_value() {
   assert answer(PACK, ["-n=", "a"]) == "--dry-run: takes no value, got \"\""
   assert answer(PACK, ["--no-color=1", "a"]) == "--no-color: takes no value, got \"1\""
   assert answer(TOOL, ["-v=3", "clean"]) == "--verbose: takes no value, got \"3\""
+  assert answer(PACK, ["--help=no"]) == "--help: takes no value, got \"no\""
+  assert answer(PACK, ["--version=", "a"]) == "--version: takes no value, got \"\""
+  assert answer(PACK, ["-nh=x"]) == "--help: takes no value, got \"x\""
+  assert answer(PACK, ["-V=x"]) == "--version: takes no value, got \"x\""
 }
 
 @test
@@ -374,6 +378,26 @@ fn a_problem_of_the_whole_type_names_no_argument() {
   assert answer(RANGE, ["--last", "9"]) == "Range(first: 1, last: 9)"
   assert answer(RANGE, ["--first", "3", "--last", "2"])
     == "expected the first page to be before the last"
+}
+
+type Book(copies: Int, action: Printing) derive Show, Shaped, Decode
+
+enum Printing { Print(Range), List } derive Show, Shaped, Decode
+
+const BOOK: Command[Book] = Lib.command("book", "", [])
+
+@test
+fn a_problem_of_a_whole_subcommand_comes_with_the_others() {
+  together = "expected the first page to be before the last"
+  pages = |first, last| ["print", "--first", first, "--last", last]
+  assert answer(BOOK, ["--copies=1", ..pages("3", "2")]) == together
+  assert answer(BOOK, ["--copies=x", ..pages("3", "2")])
+    == "--copies: expected an integer, got \"x\"; #{together}"
+  # It could not be read without the first page. Only that is reported.
+  assert answer(BOOK, ["--copies=x", ..pages("y", "2")])
+    == "--copies: expected an integer, got \"x\"; --first: expected an integer, got \"y\""
+  assert answer(BOOK, ["--copies=x"])
+    == "--copies: expected an integer, got \"x\"; <COMMAND>: is missing; expected print or list"
 }
 
 # ---- Environment variables ----

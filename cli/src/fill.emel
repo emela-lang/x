@@ -1,6 +1,8 @@
 # The values of the words of a command line, as the `Dynamic` that the Decode of the type reads, and
 # what is wrong with them. Not part of the API of this Pome.
 
+import Std.Array
+import Std.Array.{Array}
 import Std.Dynamic
 import Std.Dynamic.{Dynamic, DecodeError, Segment, Index, Null, Bool, Number, Items}
 import Std.Dynamic.Number
@@ -180,25 +182,46 @@ pub fn dynamic(levels: List[Level]) -> Dynamic {
 }
 
 ## Every mistake in the values, in the order of the arguments: those found by `fill`, and
-## `errors`, those of the Decode of the type.
+## `errors`, those of the Decode of the type. The last are those of no single argument.
 pub fn faults(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
   found = levels.flat_map(|level| level.values).flat_map(|f| {
-    if f.faults.is_empty() { errors.filter_map(|e| of_error(f, e)) } else { f.faults }
-  }).append(levels.last().map(|level| no_command(level.node)).or([]))
-  if found.is_empty() {
-    # A Decode written by the program can fail for the arguments together.
-    errors.map(|e| Fault(argument: "", message: "expected #{e.expected}"))
-  } else {
-    found
+    if f.faults.is_empty() { of_errors(f, errors) } else { f.faults }
+  })
+  levels.last().map(|level| no_command(level.node)).or([]) match {
+    []      -> found.append(together(levels, errors))
+    missing -> found.append(missing)
   }
 }
 
-# The fault of the words of `f`, if `e` is about them.
-fn of_error(f: Filled, e: DecodeError) -> Option[Fault] {
+# The faults of a Decode written by the program, which can fail for the arguments of a command
+# together. It can also fail because `fill` left a value out, of the command or of a subcommand in
+# it, and nothing here tells which it was. So it is left out when there is such a value, whose
+# fault is reported.
+fn together(levels: List[Level], errors: List[DecodeError]) -> List[Fault] {
+  errors.filter(|e| {
+    is_of_one = levels.any(|level| level.values.any(|f| below(f.arg.path, e.path) != None))
+    outside = levels.filter(|level| below(level.node.path, e.path) != None).length() - 1
+    !is_of_one && levels.drop(outside).all(|level| level.values.all(|f| f.faults.is_empty()))
+  }).map(|e| Fault(argument: "", message: "expected #{e.expected}"))
+}
+
+# The faults of the words of `f` among `errors`.
+fn of_errors(f: Filled, errors: List[DecodeError]) -> List[Fault] {
+  errors.filter(|e| below(f.arg.path, e.path) != None) match {
+    [] -> []
+    own -> {
+      texts = Array.from_list(f.texts)
+      own.filter_map(|e| of_error(f, texts, e))
+    }
+  }
+}
+
+# The fault of the words of `f`, which are `texts`, if `e` is about them.
+fn of_error(f: Filled, texts: Array[String], e: DecodeError) -> Option[Fault] {
   below(f.arg.path, e.path).map(|rest| {
     text = rest match {
-      [Index(i), ..] -> f.texts.get(i)
-      _              -> f.texts.head()
+      [Index(i), ..] -> texts.get(i)
+      _              -> texts.get(0)
     }
     expected = e.expected match {
       "duration"  -> "a duration such as 1h30m"
@@ -238,7 +261,7 @@ pub fn check(route: Route, errors: fn(Dynamic) -> List[DecodeError]) -> () {
       around = route.outer.reverse().map(|node| Level(node:, values: []))
       levels = around.append([Level(node: route.node, values: [filled])])
       faults = if filled.faults.is_empty() {
-        errors(dynamic(levels)).filter_map(|e| of_error(filled, e))
+        of_errors(filled, errors(dynamic(levels)))
       } else {
         filled.faults
       }

@@ -115,9 +115,17 @@ fn long(state: State, word: String) -> Step {
   )
   found match {
     Some((_, arg)) -> Next(option(state, arg, "--#{arg.name}" == name, value))
-    None where name == "--help" -> Done(AsksHelp(state.route))
-    None where name == "--version" && state.has_version -> Done(AsksVersion)
+    None where name == "--help" -> built_in(state, name, value, AsksHelp(state.route))
+    None where name == "--version" && state.has_version -> built_in(state, name, value, AsksVersion)
     None -> Next(with_fault(state, shown_name(name), "no such option#{hint(state, name)}"))
+  }
+}
+
+# `--help` or `--version`, which asks for `text` and takes no value, as a flag of the program.
+fn built_in(state: State, name: String, value: Option[String], text: Sorted) -> Step {
+  value match {
+    None        -> Done(text)
+    Some(value) -> Next(with_fault(state, name, "takes no value, got #{inspect(value)}"))
   }
 }
 
@@ -128,18 +136,24 @@ fn letters(state: State, rest: List[Int], word: String) -> Step {
     [] -> Next(state)
     [c, ..rest] -> {
       letter = text([c])
-      value = rest match {
-        []            -> None
+      # What follows `=`. The rest of the word is put together only for an option that takes it:
+      # done for each letter, it would make a word of many flags slow.
+      after_equals = rest match {
         [61, ..after] -> Some(text(after))
-        _             -> Some(text(rest))
+        _             -> None
       }
       options(state).find(|arg| arg.note.letter == Some(letter)) match {
-        Some(arg) where takes_word(arg) || rest.head() == Some(61) -> {
-          Next(option(state, arg, True, value))
+        Some(arg) where takes_word(arg) && after_equals == None && rest != [] -> {
+          Next(option(state, arg, True, Some(text(rest))))
+        }
+        Some(arg) where takes_word(arg) || after_equals != None -> {
+          Next(option(state, arg, True, after_equals))
         }
         Some(arg) -> letters(give(state, arg, "true"), rest, word)
-        None where letter == "h" -> Done(AsksHelp(state.route))
-        None where letter == "V" && state.has_version -> Done(AsksVersion)
+        None where letter == "h" -> built_in(state, "--help", after_equals, AsksHelp(state.route))
+        None where letter == "V" && state.has_version -> {
+          built_in(state, "--version", after_equals, AsksVersion)
+        }
         None -> Next(
           with_fault(state, shown_name("-#{letter}"), unknown_letter(state, letter, word)),
         )

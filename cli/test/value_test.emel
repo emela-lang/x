@@ -77,6 +77,8 @@ fn what_no_float_holds_is_not_a_number() {
     |w| outcome(Real, w),
   )
     == List.range(0, 10).map(|_| "expected a number")
+  assert ["1..2", "0..1", "-1..2e2", "1..", ".5.", "1.-2", "1.+2", "1. 2"].map(|w| outcome(Real, w))
+    == List.range(0, 8).map(|_| "expected a number")
   assert outcome(Real, "-1e309") == "expected a number from -1.8e308 to 1.8e308"
   assert outcome(Real, "1e-400") == "1e-400"
 }
