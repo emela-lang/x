@@ -102,6 +102,8 @@ fn of_two_rules_of_a_kind_the_shape_carries_the_stricter() {
   assert Lib.annotate(number, [Lib.at_least(1), Lib.at_most(99)]) == number
   lengths = [Lib.min_length(3), Lib.min_length(2), Lib.max_length(8), Lib.max_length(9)]
   assert Lib.annotate(String, lengths) == (String |> Shape.min_length(3) |> Shape.max_length(8))
+  assert Lib.annotate(String, lengths.reverse())
+    == (String |> Shape.max_length(8) |> Shape.min_length(3))
   counts: List[Rule[List[Int]]] = [
     Lib.min_items(1),
     Lib.min_items(0),
@@ -109,4 +111,139 @@ fn of_two_rules_of_a_kind_the_shape_carries_the_stricter() {
     Lib.max_items(3),
   ]
   assert Lib.annotate(List(Int), counts) == (List(Int) |> Shape.min_items(1) |> Shape.max_items(2))
+  assert Lib.annotate(List(Int), counts.reverse())
+    == (List(Int) |> Shape.max_items(2) |> Shape.min_items(1))
+}
+
+@test
+fn repeated_notes_leave_only_the_strictest() {
+  shape = Annotated(shape: Int, notes: [("minimum", number(5)), ("minimum", number(1))])
+  assert Lib.annotate(shape, [Lib.at_least(5)]) == Shape.minimum(Int, 5)
+  nested = Annotated(shape: shape, notes: [("minimum", number(2)), ("maximum", number(9))])
+  assert Lib.annotate(nested, [Lib.at_least(4)]) == (Int |> Shape.maximum(9) |> Shape.minimum(5))
+  upper = Annotated(shape: Int, notes: [("maximum", number(3)), ("maximum", number(-2))])
+  assert Lib.annotate(upper, [Lib.at_most(0)]) == Shape.maximum(Int, -2)
+}
+
+@test
+fn the_rule_puts_its_note_last() {
+  shape = String |> Shape.min_length(5) |> Shape.annotate("minLength", number(1))
+  assert Lib.annotate(shape, [Lib.min_length(5)])
+    == (String |> Shape.annotate("minLength", number(1)) |> Shape.min_length(5))
+}
+
+@test
+fn a_negative_max_length_rules_out_even_the_empty_string() {
+  rules = [Lib.max_length(-1), Lib.max_length(2)]
+  assert Lib.annotate(String, rules) == (String |> Shape.min_length(1) |> Shape.max_length(0))
+  assert Lib.annotate(String, rules.reverse())
+    == (String |> Shape.max_length(0) |> Shape.min_length(1))
+  assert Lib.broken("", rules).length() == 1
+}
+
+@test
+fn a_negative_max_items_rules_out_even_the_empty_list() {
+  rules: List[Rule[List[Int]]] = [Lib.max_items(-1), Lib.max_items(2)]
+  assert Lib.annotate(List(Int), rules) == (List(Int) |> Shape.min_items(1) |> Shape.max_items(0))
+  assert Lib.annotate(List(Int), rules.reverse())
+    == (List(Int) |> Shape.max_items(0) |> Shape.min_items(1))
+  assert Lib.broken([], rules).length() == 1
+}
+
+@test
+fn negative_lengths_on_their_own() {
+  assert Lib.annotate(String, [Lib.min_length(-1)]) == String
+  assert Lib.annotate(String, [Lib.max_length(-1)])
+    == (String |> Shape.max_length(0) |> Shape.min_length(1))
+  rules = [Lib.min_length(-1), Lib.min_length(2)]
+  assert Lib.annotate(String, rules) == Shape.min_length(String, 2)
+  assert Lib.annotate(String, rules.reverse()) == Shape.min_length(String, 2)
+}
+
+@test
+fn negative_item_counts_on_their_own() {
+  lower: Rule[List[Int]] = Lib.min_items(-1)
+  upper: Rule[List[Int]] = Lib.max_items(-1)
+  assert Lib.annotate(List(Int), [lower]) == List(Int)
+  assert Lib.annotate(List(Int), [upper]) == (List(Int) |> Shape.max_items(0) |> Shape.min_items(1))
+  rules = [lower, Lib.min_items(2)]
+  assert Lib.annotate(List(Int), rules) == Shape.min_items(List(Int), 2)
+  assert Lib.annotate(List(Int), rules.reverse()) == Shape.min_items(List(Int), 2)
+}
+
+@test
+fn a_negative_minimum_also_tidies_the_notes_already_there() {
+  twice = Annotated(shape: String, notes: [("min_length", number(5)), ("min_length", number(1))])
+  assert Lib.annotate(twice, [Lib.min_length(-1)]) == Shape.min_length(String, 5)
+  assert Lib.annotate(Shape.min_length(String, -2), [Lib.min_length(-1)]) == String
+  lower: Rule[List[Int]] = Lib.min_items(-1)
+  assert Lib.annotate(Shape.min_items(List(Int), -2), [lower]) == List(Int)
+}
+
+@test
+fn a_negative_maximum_keeps_a_stricter_minimum() {
+  assert Lib.annotate(Shape.min_length(String, 5), [Lib.max_length(-1)])
+    == (String |> Shape.max_length(0) |> Shape.min_length(5))
+  assert Lib.annotate(Shape.max_length(String, -3), [Lib.max_length(2)])
+    == (String |> Shape.max_length(0) |> Shape.min_length(1))
+}
+
+@test
+fn a_shape_can_have_many_layers_of_notes() {
+  layers = |notes| {
+    List.range(0, 10000).fold(from: Int, f: |shape, _| Annotated(shape:, notes:))
+  }
+  bounds = layers([("minimum", number(5))])
+  assert Lib.annotate(bounds, [Lib.at_least(1)]) == Shape.minimum(Int, 5)
+  kept = Lib.annotate(layers([("minimum", number(5)), ("x", number(0))]), [Lib.at_least(1)])
+  assert kept match {
+    Annotated(shape: _, notes:) -> notes == [("x", number(0)), ("minimum", number(5))]
+    _                           -> False
+  }
+}
+
+@test
+fn bounds_are_not_rounded_to_float() {
+  low = Int |> Shape.annotate("minimum", Number(Number.parse("0.99999999999999999")))
+  high = Int |> Shape.annotate("maximum", Number(Number.parse("1.00000000000000001")))
+  tiny = Int |> Shape.annotate("minimum", Number(Number.parse("-1e-400")))
+  length = String |> Shape.annotate("min_length", Number(Number.parse("4.99999999999999999")))
+  assert Lib.annotate(low, [Lib.at_least(1)]) == Shape.minimum(Int, 1)
+  assert Lib.annotate(high, [Lib.at_most(1)]) == Shape.maximum(Int, 1)
+  assert Lib.annotate(tiny, [Lib.at_least(0)]) == Shape.minimum(Int, 0)
+  assert Lib.annotate(length, [Lib.min_length(5)]) == Shape.min_length(String, 5)
+}
+
+@test
+fn only_notes_that_fit_an_int_take_part() {
+  large = Int |> Shape.annotate("minimum", Number(Number.parse("2147483648")))
+  assert Lib.annotate(large, [Lib.at_least(1)]) == Shape.minimum(Int, 1)
+  small = Int |> Shape.annotate("maximum", Number(Number.parse("-1.5")))
+  assert Lib.annotate(small, [Lib.at_most(1)]) == Shape.maximum(Int, 1)
+}
+
+@test
+fn a_rule_on_a_name_stays_outside_the_name() {
+  named = Named(name: "X", shape: Shape.minimum(Int, 5))
+  assert Lib.annotate(named, [Lib.at_least(4)]) == Shape.minimum(named, 4)
+}
+
+@test
+fn repeated_rules_stop_at_the_outermost_name() {
+  named = List.range(0, 32).fold(
+    from: Shape.minimum(Int, 5),
+    f: |s, i| Named(name: "T#{i}", shape: s),
+  )
+  rules = List.range(0, 32).map(|_| Lib.at_least(1))
+  assert Lib.annotate(named, rules) == Shape.minimum(named, 1)
+}
+
+@test
+fn bounds_at_the_ends_of_int_survive_repeated_calls() {
+  low = -2147483647 - 1
+  high = 2147483647
+  shape = Int |> Shape.minimum(high) |> Shape.maximum(low)
+  rules = [Lib.at_least(low), Lib.at_least(-2), Lib.at_least(high)]
+  assert Lib.annotate(shape, rules) == (Int |> Shape.maximum(low) |> Shape.minimum(high))
+  assert (shape |> Lib.annotate(rules) |> Lib.annotate([Lib.at_most(high)])) == shape
 }
