@@ -117,3 +117,43 @@ fn a_blank_help_line_has_no_indent() {
   cmd: Command[Tags] = Lib.command("tags", "", [option("names", "One\n\nTwo")])
   assert cmd.help([]).contains("One\n\n")
 }
+
+type RemoteRun(host: String, command: String, args: List[String], quiet: Bool)
+  derive Eq, Shaped, Decode
+
+@test
+fn options_end_at_the_second_required_word() {
+  cmd: Command[RemoteRun] = Lib.command(
+    "remote",
+    "",
+    [positional("host", ""), positional("command", ""), positional("args", "").trailing()],
+  )
+  assert cmd.parse(["host", "--quiet", "ls", "--help", "-l"])
+    == RemoteRun(host: "host", command: "ls", args: ["--help", "-l"], quiet: True)
+}
+
+@test
+fn a_command_of_only_variants_requires_a_subcommand() {
+  cmd: Command[Method] = Lib.command("request", "", [])
+  assert cmd.help([]).starts_with("Usage: request <COMMAND>")
+}
+
+@test
+fn an_option_name_with_a_space_is_shown_as_written_but_delete_is_quoted() {
+  assert answer(TOOL, ["--bad name"]).starts_with("--bad name:")
+  assert answer(TOOL, ["--bad\u{7f}name"]).starts_with(inspect("--bad\u{7f}name"))
+}
+
+@test
+fn an_inner_option_with_a_different_letter_leaves_the_outer_letter_alone() {
+  assert TOOL.help(["build"]).contains("-v, --verbose")
+}
+
+enum Only { Start } derive Eq, Shaped, Decode
+type SingleCommand(action: Only) derive Eq, Shaped, Decode
+
+@test
+fn a_note_can_make_a_single_variant_a_subcommand() {
+  cmd: Command[SingleCommand] = Lib.command("tool", "", [subcommand("Start", "", [])])
+  assert cmd.parse(["start"]) == SingleCommand(action: Start)
+}

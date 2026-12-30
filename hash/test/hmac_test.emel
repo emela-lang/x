@@ -150,3 +150,21 @@ fn constant_time_equal_is_byte_equality() {
   assert !Lib.constant_time_equal(a, Bytes.hex("00ff"))
   assert !Lib.constant_time_equal(a, Bytes.hex("00ff1000"))
 }
+
+@test
+fn a_key_of_exactly_one_block_is_used_as_it_is() {
+  message = text("Hi There")
+  key = filled(0x0b, 20)
+  # RFC 2104: padding the short key to one block with zeros leaves the MAC unchanged.
+  assert Lib.hmac_sha256(key.append(filled(0, 44)), message) == Lib.hmac_sha256(key, message)
+  assert Lib.hmac_sha512(key.append(filled(0, 108)), message) == Lib.hmac_sha512(key, message)
+}
+
+@test
+fn a_difference_in_any_byte_makes_the_bytes_unequal() {
+  original = filled(0, 32)
+  assert List.range(0, 32).all(|i| {
+    changed = filled(0, i).append(Bytes.hex("01")).append(filled(0, 31 - i))
+    !Lib.constant_time_equal(original, changed)
+  })
+}

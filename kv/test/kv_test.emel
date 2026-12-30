@@ -54,3 +54,39 @@ fn the_store_starts_from_the_state() {
   (again, _) = State.run(Map.from_list([("a", "seen")]), || with TestKv { remember("a") })
   assert (first, again) == (False, True)
 }
+
+@test
+fn the_latest_operation_on_each_key_wins() {
+  # The model is a log, newest first. A deletion records None.
+  changes = [
+    ("a", Some("first")),
+    ("b", Some("")),
+    ("a", Some("next")),
+    ("a", None),
+    ("a", None),
+    ("a", Some("again")),
+    ("b", None),
+  ]
+  (matches, store) = State.run(Map.empty(), || {
+    with TestKv {
+      kv <- Kv
+      changes.enumerate().all(|(i, change)| {
+        (key, value) = change
+        value match {
+          Some(text) -> kv.put(key, text)
+          None       -> kv.delete(key)
+        }
+        log = changes.take(i + 1).reverse()
+        ["a", "b", "c"].all(|name| {
+          expected = log.find(|(k, _)| k == name) match {
+            Some((_, v)) -> v
+            None         -> None
+          }
+          kv.get(name) == expected
+        })
+      })
+    }
+  })
+  assert matches
+  assert store.to_list() == [("a", "again")]
+}

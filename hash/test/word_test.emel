@@ -1,0 +1,33 @@
+import Word
+
+@test
+fn words_round_trip_in_either_byte_order() {
+  words = [0, 1, -1, 2147483647, (-2147483647 - 1), 0x12345678]
+  assert words.all(|word| {
+    big = Word.to_big_endian(word)
+    little = Word.to_little_endian(word)
+    big == little.reverse()
+      && Word.big_endian(Word.to_bytes(big), 0) == word
+      && Word.little_endian(Word.to_bytes(little), 0) == word
+  })
+}
+
+# FIPS 180-4 section 5.1. These messages have fewer than 65536 bits, so only the
+# final two bytes of the length can be nonzero.
+@test
+fn padding_uses_the_first_block_boundary_that_fits_the_length() {
+  assert [(64, 8), (128, 16)].all(|(block, length)| {
+    List.range(0, 2 * block + 1).all(|n| {
+      bytes = List.range(0, n).map(|i| i % 256)
+      padded = Word.pad(Word.to_bytes(bytes), block, length)
+      size = padded.size()
+      size % block == 0
+        && size > n + length
+        && size <= n + length + block
+        && padded.slice(0, n).to_list() == bytes
+        && padded.get(n) == Some(0x80)
+        && padded.slice(n + 1, size - 2).to_list().all(|b| b == 0)
+        && padded.slice(size - 2, size).to_list() == [n * 8 / 256, n * 8 % 256]
+    })
+  })
+}

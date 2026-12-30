@@ -9,7 +9,8 @@
 # and NO_EXP has no "exp". JWKS has an EC key, which is left out, and the two RSA keys.
 
 import Std.Bytes.{Bytes}
-import Std.Dynamic.{Dynamic, Text}
+import Std.Dynamic.{Dynamic, Text, Number}
+import Std.Dynamic.Number
 import Std.Instant.{Instant}
 import Std.Instant
 import Std.Map.{Map}
@@ -296,3 +297,79 @@ const NO_EXP: String = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJmYyJ9.eyJpc3MiOiJodHRwczo
 const JWKS: String = "{\"keys\": [{\"kty\": \"EC\", \"crv\": \"P-256\", \"kid\": \"ec\", \"x\": \"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uE3MOjo\", \"y\": \"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}, {\"kty\": \"RSA\", \"kid\": \"rfc\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\", \"e\": \"AQAB\"}, {\"kty\": \"RSA\", \"kid\": \"other\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"t6vnH4sFheHGRMWHQqxqEwpTq4cqKcFydRVaX9Ae-7xAC36wgapaAuBzXpwI_noTpO5wNDDJGsPUgRZS20FVNiR-1vEU7Jt-S0b91Lg1pTdSvKXo8qgSglG8C-LEPDousx4Hz5tvj3J4ukEwY2XSXATtUshhiY0txb5Jq19k_ckuIyWTp5rNcLhB9qDVqHuxFFBn9eas8xt7wdzAPd1isaUnKrtqQb4yQOSu3yBfNklL3cIi6-nbiUgqD2wjDhPfdo5LSah8o6SxAqUcm34GCzTl6eXiXYX7oK3O-LGrZThcOkBNsGBJbReTSnvIZCfWsFN_j3MKjA6tgOwST8lUPw\", \"e\": \"AQAB\"}]}"
 
 const RFC_N: String = "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+
+@test
+fn a_second_before_the_epoch_starts_at_minus_one_thousand_milliseconds() {
+  claims = Map.from_list(
+    [
+      ("iss", Text(ISSUER)),
+      ("aud", Text(AUDIENCE)),
+      ("nbf", Number(Number.from_int(-1))),
+      ("exp", Number(Number.from_int(0))),
+    ],
+  )
+  check = |ms: Int64| {
+    now = Instant.from_unix_milliseconds(ms)
+    {
+      Lib.check(claims, Expected(issuer: ISSUER, audience: AUDIENCE, now:))
+      None
+    } escape {
+      InvalidToken(reason:) -> Some(reason)
+    }
+  }
+  assert check(-1001) == Some(NotYetValid)
+  assert check(-1000) == None
+  assert check(-1) == None
+  assert check(0) == Some(Expired)
+}
+
+@test
+fn a_key_set_observes_both_use_and_algorithm() {
+  text = "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"enc\"},{\"kty\":\"RSA\",\"alg\":\"RS512\"},{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"sign\",\"n\":\"#{RFC_N}\",\"e\":\"AQAB\"}]}"
+  assert Jwk.parse_set(text).map(|key| key.id) == [Some("sign")]
+}
+
+@test
+fn a_non_object_in_a_key_set_is_not_silently_dropped() {
+  rejected = {
+    Jwk.parse_set("{\"keys\":[null]}")
+    False
+  } escape {
+    JwkError(..) -> True
+  }
+  assert rejected
+}
+
+@test
+fn without_nbf_only_the_expiration_limits_the_time() {
+  claims = Map.from_list(
+    [("iss", Text(ISSUER)), ("aud", Text(AUDIENCE)), ("exp", Number(Number.from_int(-2)))],
+  )
+  now = Instant.from_unix_milliseconds(-2001)
+  Lib.check(claims, Expected(issuer: ISSUER, audience: AUDIENCE, now:))
+}
+
+@test
+fn the_modulus_limits_count_bits_without_leading_zeros() {
+  n = Base64.decode_url(RFC_N)
+  e = Bytes.hex("03")
+  assert key_failure(n.append(n), e) == ""
+  assert key_failure(Bytes.hex("01").append(n).append(n), e)
+    == "the modulus has 4097 bits; 2048 to 4096 are accepted"
+  assert key_failure(Bytes.hex("7f").append(n.slice(1, 256)), e)
+    == "the modulus has 2047 bits; 2048 to 4096 are accepted"
+  assert key_failure(n, Bytes.hex("01").append(n.slice(1, 256))) == ""
+}
+
+@test
+fn leading_zeros_do_not_change_the_key_of_rfc_7515_a2() {
+  n = Bytes.hex("00").append(Base64.decode_url(RFC_N))
+  key = Rsa.public_key(n, Bytes.hex("00010001"))
+  (header, payload, signature) = parts(RFC_TOKEN)
+  assert Rsa.byte_length(key) == 256
+  assert Rsa.verify_sha256(
+    key,
+    Bytes.encode_utf8("#{header}.#{payload}"),
+    Base64.decode_url(signature),
+  )
+}
