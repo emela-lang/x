@@ -1,9 +1,9 @@
 # SystemWebSocket against a WebSocket server on 127.0.0.1 (server.mjs), started for each test.
 
 import Std.Bytes.{Bytes}
-import Std.Clock.{SystemClock}
+import Std.Clock.{Clock, SystemClock}
 import Std.Task
-import Lib.{WebSocket, SystemWebSocket, Text, Binary, ConnectFailed, Closed}
+import Lib.{WebSocket, SystemWebSocket, Connection, Text, Binary, ConnectFailed, Closed}
 
 ## The URLs of the local server.
 effect Server {
@@ -33,6 +33,27 @@ handler LocalServer(handle: Handle): Server {
 fn url(path: String) -> String uses { Server } {
   server <- Server
   server.url(path)
+}
+
+## The code and the reason of the Closed that sending `text` fails with, or `None` if it is sent.
+fn send_refused(conn: Connection, text: String) -> Option[(Int, String)] uses { WebSocket } {
+  {
+    Lib.send_text(conn, text)
+    None
+  } escape {
+    Closed(code:, reason:) -> Some((code, reason))
+  }
+}
+
+## The URL and the message of the ConnectFailed of connecting to `url`, or `None` if it connects.
+fn connect_refused(url: String) -> Option[(String, String)] uses { WebSocket } {
+  {
+    ws <- WebSocket
+    ws.connect(url)
+    None
+  } escape {
+    ConnectFailed(url:, message:) -> Some((url, message))
+  }
 }
 
 @test
@@ -86,13 +107,7 @@ fn a_close_from_the_peer_gives_its_code_and_reason() {
       Closed(code:, reason:) -> Text(text: "#{code} #{reason}")
     }
     assert closed == Text(text: "4004 authentication failed")
-    after = Lib.send_text(conn, "b") escape {
-      Closed(code:, ..) -> {
-        assert code == 4004
-        ()
-      }
-    }
-    assert after == ()
+    assert send_refused(conn, "b") == Some((4004, "authentication failed"))
     ws.close(conn, 1000, "")
   }
 }
@@ -117,13 +132,7 @@ fn closing_ends_receive_with_the_code_given() {
     conn = ws.connect(url("/"))
     ws.close(conn, 3001, "done")
     ws.close(conn, 1000, "")
-    sent = Lib.send_text(conn, "x") escape {
-      Closed(code:, reason:) -> {
-        assert (code, reason) == (3001, "done")
-        ()
-      }
-    }
-    assert sent == ()
+    assert send_refused(conn, "x") == Some((3001, "done"))
     closed = ws.receive(conn) escape {
       Closed(code:, reason:) -> Text(text: "#{code} #{reason}")
     }
@@ -134,21 +143,12 @@ fn closing_ends_receive_with_the_code_given() {
 @test
 fn a_refused_handshake_and_a_bad_url_fail_with_connect_failed() {
   with LocalServer, SystemWebSocket {
-    ws <- WebSocket
     refused = url("/refuse")
-    a = ws.connect(refused) escape {
-      ConnectFailed(url: u, ..) -> {
-        assert u == refused
-        ws.connect(url("/"))
-      }
-    }
-    b = ws.connect("not a url") escape {
-      ConnectFailed(message:, ..) -> {
-        assert message != ""
-        a
-      }
-    }
-    assert a == b
+    assert connect_refused(refused).map(|(u, _)| u) == Some(refused)
+    bad = connect_refused("not a url")
+    assert bad.map(|(u, _)| u) == Some("not a url")
+    assert bad.map(|(_, message)| message != "") == Some(True)
+    assert connect_refused(url("/")) == None
   }
 }
 
@@ -160,5 +160,21 @@ fn an_interrupted_receive_leaves_the_message_for_the_next() {
     assert Task.timeout(50, || ws.receive(conn)) == None
     Lib.send_text(conn, "late")
     assert ws.receive(conn) == Text(text: "late")
+  }
+}
+
+@test
+fn a_receive_that_loses_a_race_leaves_its_message() {
+  with LocalServer, SystemWebSocket, SystemClock {
+    ws <- WebSocket
+    clock <- Clock
+    a = ws.connect(url("/"))
+    b = ws.connect(url("/"))
+    Lib.send_text(a, "a")
+    Lib.send_text(b, "b")
+    clock.sleep(100)
+    first = Task.race([|| ws.receive(a), || ws.receive(b)])
+    assert first == Text(text: "a")
+    assert Task.timeout(1000, || ws.receive(b)) == Some(Text(text: "b"))
   }
 }

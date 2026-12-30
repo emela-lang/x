@@ -33,11 +33,16 @@ const outcome = (fields) => ({
   ...fields,
 });
 
+/** The host's description of `e` (an Error, or the event of an `error`), or "" when it has none. */
 const describe = (e) => {
-  if (e instanceof Error) return e.cause instanceof Error ? `${e.message}: ${e.cause.message}` : e.message;
+  if (e instanceof Error) {
+    const own = e.message || e.name;
+    const cause = e.cause instanceof Error ? describe(e.cause) : "";
+    return cause === "" ? own : `${own}: ${cause}`;
+  }
   if (e?.error instanceof Error) return describe(e.error);
-  if (typeof e?.message === "string" && e.message !== "") return e.message;
-  return String(e);
+  if (typeof e?.message === "string") return e.message;
+  return "";
 };
 
 /** A new registry, for the init of a SystemWebSocket. */
@@ -59,7 +64,7 @@ export function connect(registry, url, signal) {
   try {
     ws = new globalThis.WebSocket(url);
   } catch (e) {
-    return outcome({ error: "ConnectFailed", message: describe(e) });
+    return outcome({ error: "ConnectFailed", message: describe(e) || "the URL was refused" });
   }
   ws.binaryType = "arraybuffer";
   const conn = { id: nextId++, ws, queue: [], closing: undefined, closed: undefined, wake: undefined };
@@ -78,10 +83,10 @@ export function connect(registry, url, signal) {
       finish(outcome({ id: conn.id }));
     };
     const onError = (e) => {
-      failure ??= describe(e);
+      failure ||= describe(e);
     };
     const onClose = (e) => {
-      finish(outcome({ error: "ConnectFailed", message: failure ?? `closed with ${e.code} before it opened` }));
+      finish(outcome({ error: "ConnectFailed", message: failure || `closed with ${e.code} before it opened` }));
     };
     const onAbort = () => {
       ws.close();
@@ -113,8 +118,12 @@ function wake(conn) {
   w?.();
 }
 
+// Starts closing `conn` with `code` and `reason`. When the peer has already started closing, the
+// host's close does nothing, and the close that arrives has the peer's code and reason; so they
+// are not recorded then.
 function shut(conn, code, reason) {
   if (conn.closing !== undefined || conn.closed !== undefined) return;
+  if (conn.ws.readyState >= 2) return;
   conn.closing = { code, reason };
   try {
     conn.ws.close(code, reason);
@@ -147,14 +156,29 @@ function send(registry, id, value) {
 export const sendText = (registry, id, text) => send(registry, id, text);
 export const sendBinary = (registry, id, data) => send(registry, id, data);
 
-/** The next message of the connection `id`, waiting for one if none has arrived. */
+/**
+ * The next message of the connection `id`, waiting for one if none has arrived.
+ *
+ * The fiber can be interrupted even after the message is taken, before it goes on with it (it
+ * loses a `Task.race`, for example); the runtime then aborts `signal`, and the message goes back
+ * to the front of the queue for the next `receive`. The runtime does not abort `signal` once the
+ * fiber has gone on (`[target.js.abort]`), so the listener is left on it.
+ */
 export function receive(registry, id, signal) {
   const conn = lookup(registry, id);
   if (conn === undefined) return outcome({ error: "Foreign" });
   if (conn.wake !== undefined) return outcome({ error: "ReceiveBusy" });
+  let taken;
+  let resolveAborted;
+  const waiter = () => {
+    const resolve = resolveAborted;
+    resolveAborted = undefined;
+    resolve(take());
+  };
   const take = () => {
     if (conn.queue.length > 0) {
       const data = conn.queue.shift();
+      taken = { data };
       return typeof data === "string"
         ? outcome({ isText: true, text: data })
         : outcome({ isText: false, data: new Uint8Array(data) });
@@ -162,18 +186,24 @@ export function receive(registry, id, signal) {
     if (conn.closed !== undefined) return closedOutcome(conn);
     return undefined;
   };
+  signal?.addEventListener(
+    "abort",
+    () => {
+      if (conn.wake === waiter) conn.wake = undefined;
+      if (taken !== undefined) {
+        conn.queue.unshift(taken.data);
+        taken = undefined;
+        wake(conn);
+      }
+      resolveAborted?.(outcome({ error: "Aborted" }));
+    },
+    { once: true },
+  );
   const now = take();
   if (now !== undefined) return now;
   return new Promise((resolve) => {
-    const onAbort = () => {
-      conn.wake = undefined;
-      resolve(outcome({ error: "Aborted" }));
-    };
-    conn.wake = () => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve(take());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
+    resolveAborted = resolve;
+    conn.wake = waiter;
   });
 }
 
