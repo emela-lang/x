@@ -243,7 +243,9 @@ fn the_sign_marks_an_expanded_year() {
   assert date(0, 1, 1).to_string() == "0000-01-01"
   assert parsed("+123456789-01-01") == Some(date(123456789, 1, 1))
   assert parsed("+12345-01-01") == None
-  assert parsed("+1234567890-01-01") == None
+  assert parsed("+1234567890-01-01") == Some(date(1234567890, 1, 1))
+  # Beyond an Int.
+  assert parsed("+2147483648-01-01") == None
 }
 
 @test
