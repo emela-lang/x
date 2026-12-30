@@ -8,6 +8,8 @@ import Date.{Date}
 import TimeOfDay.{TimeOfDay}
 
 ## Every pair is a valid DateTime. Eq and Ord are by date and then by time, which is by time.
+## For `add_days`, `add` and `subtract`, the resulting number of days since 1970-01-01 must fit
+## in an Int64 or it wraps around.
 pub type DateTime(date: Date, time: TimeOfDay)
   derive Eq, Ord
 
@@ -16,15 +18,34 @@ const DAY: Int = 86400000
 ## The DateTime `d` later; earlier if `d` is negative. Every day is 24 hours long, as there is no
 ## time zone.
 pub fn add(dt: DateTime, d: Duration) -> DateTime {
-  from_local_milliseconds(dt.to_local_milliseconds() + d.to_milliseconds())
+  ms = d.to_milliseconds()
+  later(dt, ms / Int64.from_int(DAY), ms % Int64.from_int(DAY))
 }
 
+## The DateTime `d` earlier; later if `d` is negative.
 pub fn subtract(dt: DateTime, d: Duration) -> DateTime {
-  from_local_milliseconds(dt.to_local_milliseconds() - d.to_milliseconds())
+  # The least Duration cannot be negated before it is divided.
+  ms = d.to_milliseconds()
+  later(dt, 0 - ms / Int64.from_int(DAY), 0 - ms % Int64.from_int(DAY))
 }
 
-## The duration from `earlier` to `dt`; negative if `earlier` is later.
-## Reads as `end.since(start)`.
+# `days` and then `ms` later, where `ms` is less than a day in either direction. The date is not
+# counted in milliseconds, which can go beyond an Int64.
+fn later(dt: DateTime, days: Int64, ms: Int64) -> DateTime {
+  of_day = dt.time.to_milliseconds_of_day() + ms.to_int()
+  (more, rest) = if of_day < 0 {
+    (-1, of_day + DAY)
+  } else if of_day >= DAY {
+    (1, of_day - DAY)
+  } else {
+    (0, of_day)
+  }
+  date = Date.from_unix_days(dt.date.to_unix_days() + days + Int64.from_int(more))
+  DateTime(date:, time: TimeOfDay.from_milliseconds_of_day(rest).or(TimeOfDay.midnight()))
+}
+
+## The duration from `earlier` to `dt`; negative if `earlier` is later. It must fit in a Duration,
+## which holds about 292 million years. Reads as `end.since(start)`.
 pub fn since(dt: DateTime, earlier: DateTime) -> Duration {
   Duration.milliseconds(dt.to_local_milliseconds() - earlier.to_local_milliseconds())
 }
@@ -34,23 +55,30 @@ pub fn add_days(dt: DateTime, n: Int) -> DateTime {
   DateTime(date: dt.date.add_days(n), time: dt.time)
 }
 
-## The same time `n` months later, on the day `Date.add_months` gives.
+## The same time `n` months later, on the day `Date.add_months` gives. Like it, panics if the
+## resulting year does not fit in an Int.
 pub fn add_months(dt: DateTime, n: Int) -> DateTime {
   DateTime(date: dt.date.add_months(n), time: dt.time)
 }
 
 ## The milliseconds from 1970-01-01T00:00:00.000 to `dt`, as if the clock were in UTC. With an
-## offset, this minus the offset is the Unix time (OffsetDateTime does it).
+## offset, this minus the offset is the Unix time. Beyond about 292 million years from 1970
+## it does not fit in an Int64 and wraps around.
 pub fn to_local_milliseconds(dt: DateTime) -> Int64 {
-  dt.date.to_unix_days() * Int64.from_int(DAY) + Int64.from_int(dt.time.to_milliseconds_of_day())
+  day = Int64.from_int(DAY)
+  days = dt.date.to_unix_days()
+  ms = Int64.from_int(dt.time.to_milliseconds_of_day())
+  # Midnight on the first day of Instant is below the least Int64.
+  if days < 0 { (days + 1) * day + (ms - day) } else { days * day + ms }
 }
 
 ## The inverse of `to_local_milliseconds`.
 pub fn from_local_milliseconds(ms: Int64) -> DateTime {
   day = Int64.from_int(DAY)
-  days = if ms >= 0 { ms / day } else { (ms - day + 1) / day }
-  of_day = (ms - days * day).to_int()
-  time = TimeOfDay.from_milliseconds_of_day(of_day).or(TimeOfDay.midnight())
+  rest = ms % day
+  days = if rest < 0 { ms / day - 1 } else { ms / day }
+  of_day = if rest < 0 { rest + day } else { rest }
+  time = TimeOfDay.from_milliseconds_of_day(of_day.to_int()).or(TimeOfDay.midnight())
   DateTime(date: Date.from_unix_days(days), time:)
 }
 

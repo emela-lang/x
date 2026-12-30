@@ -86,6 +86,10 @@ fn duration_to_string_writes_hours_minutes_seconds() {
   ].map(Lib.duration_to_string)
   assert strings
     == ["PT1H30M", "PT0.5S", "PT1.05S", "PT1.005S", "PT36H", "PT0S", "-PT1.5S", "PT1H30M0.001S"]
+  longest = Duration.milliseconds(9223372036854775807)
+  assert Lib.duration_to_string(longest) == "PT2562047788015H12M55.807S"
+  assert Lib.duration_to_string(h(0).subtract(longest).subtract(ms(1)))
+    == "-PT2562047788015H12M55.808S"
 }
 
 @test

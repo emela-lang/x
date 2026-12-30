@@ -33,6 +33,9 @@ fn add_goes_round_the_clock() {
   assert time(23, 0, 0).add(Duration.hours(2)) == time(1, 0, 0)
   assert time(1, 0, 0).add(Duration.hours(-2)) == time(23, 0, 0)
   assert time(9, 0, 0).add(Duration.hours(48)) == time(9, 0, 0)
+  # 9223372036854775807 ms are a whole number of days and 25975807 ms.
+  assert Some(time(9, 0, 0).add(Duration.milliseconds(9223372036854775807)))
+    == TimeOfDay.from_milliseconds_of_day(9 * 3600000 + 25975807)
 }
 
 @test

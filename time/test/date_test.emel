@@ -1,4 +1,6 @@
-import Date.{Date, Monday, Thursday, Saturday, Sunday}
+import Std.Cause
+import Std.Exit.{Success, Failure}
+import Date.{Date, Monday, Saturday, Sunday, Thursday, Wednesday}
 
 fn date(year: Int, month: Int, day: Int) -> Date {
   Date.from_calendar(year, month, day).or(Date.from_unix_days(0))
@@ -78,6 +80,82 @@ fn add_months_keeps_the_day_or_takes_the_last() {
 }
 
 @test
+fn add_months_and_add_years_take_any_int() {
+  epoch = date(1970, 1, 1)
+  far = epoch.add_months(2147483647)
+  assert (far.year(), far.month(), far.day()) == (178958940, 8, 1)
+  assert epoch.add_years(357913942).year() == 357915912
+  assert epoch.add_years(-357913942).year() == -357911972
+}
+
+fn year_out_of_range(f: fn() -> Date) -> Bool {
+  Exit.attempt(f) match {
+    Success(_)     -> False
+    Failure(cause) -> Cause.to_string(cause) == "defect: x/time: the year does not fit in an Int"
+  }
+}
+
+@test
+fn calendar_steps_stop_at_the_first_and_last_year() {
+  first = date(0, 1, 1).add_years(-2147483647 - 1)
+  last = date(0, 12, 31).add_years(2147483647)
+  assert first == date(-2147483647 - 1, 1, 1)
+  assert last == date(2147483647, 12, 31)
+  assert first.add_months(0) == first
+  assert last.add_months(0) == last
+  assert year_out_of_range(|| Date.from_unix_days(0).add_years(2147483647))
+  assert year_out_of_range(|| first.add_years(-1))
+  assert year_out_of_range(|| first.add_months(-1))
+  assert year_out_of_range(|| last.add_months(1))
+}
+
+# `add_days` goes on where the year does not fit in an Int, and the calendar steps come back.
+@test
+fn dates_beyond_the_first_and_last_year() {
+  after = date(2147483647, 12, 31).add_days(1)
+  before = date(-2147483647 - 1, 1, 1).add_days(-1)
+  assert after.to_unix_days() == 784351576777
+  assert before.to_unix_days() == -784353015834
+  assert (after.to_string(), after.month(), after.day()) == ("+2147483648-01-01", 1, 1)
+  assert (before.to_string(), before.month(), before.day()) == ("-2147483649-12-31", 12, 31)
+  assert (after.weekday(), before.weekday()) == (Wednesday, Monday)
+  assert after.add_months(-1) == date(2147483647, 12, 1)
+  assert after.add_years(-2147483647 - 1) == date(0, 1, 1)
+  assert before.add_months(1) == date(-2147483647 - 1, 1, 31)
+  assert before.add_years(2147483647) == date(-2, 12, 31)
+  assert year_out_of_range(|| after.add_months(0))
+  assert year_out_of_range(|| before.add_months(0))
+}
+
+@test
+fn every_number_of_days_is_a_date() {
+  last = Date.from_unix_days(9223372036854775807)
+  first = Date.from_unix_days(-9223372036854775807 - 1)
+  assert (last.to_string(), last.weekday()) == ("+25252734927768524-07-27", Thursday)
+  assert (first.to_string(), first.weekday()) == ("-25252734927764585-06-07", Wednesday)
+}
+
+@test
+fn february_at_the_limits_of_the_year() {
+  leap = date(0, 2, 29)
+  first = leap.add_years(-2147483647 - 1)
+  assert first == date(-2147483647 - 1, 2, 29)
+  assert first.add_months(0) == first
+  assert first.add_months(12) == date(-2147483647, 2, 28)
+  assert leap.add_years(2147483647) == date(2147483647, 2, 28)
+  assert leap.add_years(2147483644) == date(2147483644, 2, 29)
+  assert year_out_of_range(|| date(2000, 2, 29).add_years(2147481700))
+  assert year_out_of_range(|| date(2000, 2, 29).add_years(2147481796))
+}
+
+@test
+fn days_since_at_the_limits_of_int() {
+  epoch = Date.from_unix_days(0)
+  assert Date.from_unix_days(2147483647).days_since(epoch) == 2147483647
+  assert Date.from_unix_days(-2147483648).days_since(epoch) == -2147483647 - 1
+}
+
+@test
 fn dates_compare_by_day() {
   assert date(2026, 10, 29) < date(2026, 10, 30)
   assert date(-1, 1, 1) < date(0, 1, 1)
@@ -107,12 +185,26 @@ fn parse_reads_what_to_string_writes() {
 }
 
 @test
+fn ten_digit_years_go_there_and_back() {
+  dates = [1000000000, -1000000000, 2147483647, -2147483647 - 1].map(|y| date(y, 1, 1))
+  assert dates.map(Date.to_string)
+    == ["+1000000000-01-01", "-1000000000-01-01", "+2147483647-01-01", "-2147483648-01-01"]
+  assert dates.map(|d| parsed(d.to_string())) == dates.map(Some)
+  assert parsed("+2147483648-01-01") == None
+  assert parsed("-2147483649-01-01") == None
+  assert parsed("+9999999999-01-01") == None
+  assert parsed("-+000001-01-01") == None
+}
+
+@test
 fn parse_refuses_other_forms_and_days_that_do_not_exist() {
   assert parsed("2026-02-30") == None
   assert parsed("2026-2-3") == None
   assert parsed("20261029") == None
   assert parsed("2026-10-29T00:00") == None
   assert parsed("+2026-10-29") == None
+  assert parsed("+123456+7-01-01") == None
+  assert parsed("+010000+x-01-01") == None
   assert parsed("12026-10-29") == None
   assert parsed(" 2026-10-29") == None
   assert parsed("2026-10-+9") == None
