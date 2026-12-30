@@ -5,38 +5,52 @@ import Scalar
 # Writes `value` in block style with an indentation of two spaces, ending with a newline. Keys
 # come in the order of the Map. Empty collections are written `[]` and `{}`.
 pub fn write(value: Dynamic) -> String {
-  lines(value).map(|line| "#{line}\n").join("")
+  pieces([Node(value, 0)], []).reverse().join("")
 }
 
-# The lines of `value` without indentation.
-fn lines(value: Dynamic) -> List[String] {
-  value match {
-    Items([]) -> ["[]"]
-    Items(xs) -> xs.flat_map(|x| nest("- ", "  ", lines(x)))
-    Fields(m) -> {
-      if m.is_empty() {
-        ["{}"]
-      } else {
-        m.to_list().flat_map(|(k, x)| {
-          key = text(k, False)
-          if is_block(x) {
-            ["#{key}:", ..lines(x).map(|line| "  #{line}")]
-          } else {
-            ["#{key}: #{scalar(x)}"]
-          }
-        })
+# What is left to write. The number is how many collections there are around it.
+enum Job {
+  # A value whose line has begun.
+  Node(Dynamic, Int)
+  # The next items or entries of a collection, which begin their lines with an indentation.
+  More(List[(String, Dynamic)], Int, String)
+}
+
+# The text of `jobs`, the last piece first, before what is `done`. The collections that are open
+# are in `jobs` and not on the stack: only a tail call to the function itself is sure not to use
+# the stack, and a value can nest to any depth.
+fn pieces(jobs: List[Job], done: List[String]) -> List[String] {
+  jobs match {
+    []                       -> done
+    [Node(value, depth), ..rest] -> children(value, depth) match {
+      []           -> pieces(rest, ["#{scalar(value, depth == 0)}\n", ..done])
+      [(label, x)] -> pieces([Node(x, depth + 1), ..rest], [label, ..done])
+      [(label, x), ..xs] -> {
+        pieces([Node(x, depth + 1), More(xs, depth, indent(depth)), ..rest], [label, ..done])
       }
     }
-    _         -> [scalar(value)]
+    [More([], _, _), ..rest] -> pieces(rest, done)
+    [More([(label, x), ..xs], depth, margin), ..rest] -> {
+      pieces([Node(x, depth + 1), More(xs, depth, margin), ..rest], ["#{margin}#{label}", ..done])
+    }
   }
 }
 
-# Prefixes the first line with `first` and the others with `others`.
-fn nest(first: String, others: String, ls: List[String]) -> List[String] {
-  ls match {
-    [head, ..tail] -> ["#{first}#{head}", ..tail.map(|line| "#{others}#{line}")]
-    []             -> []
+# The items or entries of a collection, each after the text that comes before it on its line. A
+# collection as the value of a key begins on the next line.
+fn children(value: Dynamic, depth: Int) -> List[(String, Dynamic)] {
+  value match {
+    Items(xs) -> xs.map(|x| ("- ", x))
+    Fields(m) -> m.to_list().map(|(k, x)| {
+      key = text(k, False, depth == 0)
+      (if is_block(x) { "#{key}:\n#{indent(depth + 1)}" } else { "#{key}: " }, x)
+    })
+    _         -> []
   }
+}
+
+fn indent(depth: Int) -> String {
+  List.range(0, depth).map(|_| "  ").join("")
 }
 
 fn is_block(value: Dynamic) -> Bool {
@@ -48,30 +62,28 @@ fn is_block(value: Dynamic) -> Bool {
 }
 
 # A value that is written on one line.
-fn scalar(value: Dynamic) -> String {
+fn scalar(value: Dynamic, root: Bool) -> String {
   value match {
     Null      -> "null"
     Bool(b)   -> if b { "true" } else { "false" }
     Number(n) -> n.to_string()
-    Text(s)   -> text(s, True)
-    Binary(b) -> text(Base64.encode(b), True)
+    Text(s)   -> text(s, True, root)
+    Binary(b) -> text(Base64.encode(b), True, root)
     Items(_)  -> "[]"
     Fields(_) -> "{}"
   }
 }
 
-# `s` plain when that reads back as the same string, and in double quotes otherwise. A key is
-# never typed, so `resolve` is only asked for a value.
-fn text(s: String, typed: Bool) -> String {
+# A key is never typed. Only a string at the start of a line can end the document.
+fn text(s: String, typed: Bool, line_start: Bool) -> String {
   chars = s.code_points().filter_map(String.from_code_point)
   safe = chars match {
-    # At the start of a line, these end the document.
-    [".", ".", "."]          -> False
-    [".", ".", ".", " ", ..] -> False
-    [first, ..]              -> is_safe_start(first) && chars.all(is_safe)
-    []                       -> False
+    [".", ".", "."] if line_start          -> False
+    [".", ".", ".", " ", ..] if line_start -> False
+    [first, ..]                            -> is_safe_start(first) && chars.all(is_safe)
+    []                                     -> False
   }
-  if safe && !s.ends_with(" ") && (!typed || Scalar.resolve(s) == Some(Text(s))) {
+  if safe && !s.ends_with(" ") && (!typed || Scalar.is_text(s)) {
     s
   } else {
     quote(s)

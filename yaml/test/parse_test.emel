@@ -53,6 +53,38 @@ fn reads_quoted_scalars() {
 }
 
 @test
+fn rejects_raw_controls_even_in_quotes() {
+  message = "invalid character"
+  List.range(0, 32).filter(|p| p != 9 && p != 10 && p != 13).map(|p| {
+    c = String.from_code_point(p).or("")
+    assert failure("a: plain#{c}") == (message, 8)
+    assert failure("a: \"a#{c}b\"") == (message, 5)
+    assert failure("'😀#{c}'") == (message, 2)
+    assert failure("# #{c}\n1") == (message, 2)
+    assert failure("|\r\n  あ#{c}") == (message, 6)
+  })
+  assert failure("\"\\u00\u{1}0\"") == (message, 5)
+  assert Lib.parse("\"\\x01\\u0000\"") == Text("\u{1}\u{0}")
+  assert Lib.parse("a\tb\r\n") == Text("a\tb")
+}
+
+@test
+fn reads_non_printable_characters_only_in_quotes() {
+  message = "invalid character"
+  points = List.range(127, 160).filter(|p| p != 0x85).append([0xFFFE, 0xFFFF])
+  points.map(|p| {
+    c = String.from_code_point(p).or("")
+    assert failure("a#{c}: 1") == (message, 1)
+    assert failure("[a#{c}]") == (message, 2)
+    assert failure("a: |\n  a#{c}b") == (message, 8)
+    assert failure("true # x#{c}") == (message, 8)
+    assert Lib.parse("'#{c}': \"#{c}\"") == object([(c, Text(c))])
+  })
+  assert failure("['\u{7f}\u{ffff}', x\u{80}]") == (message, 8)
+  assert Lib.parse("a\u{85}b # \u{85}") == Text("a\u{85}b")
+}
+
+@test
 fn keeps_escaped_whitespace_at_the_end_of_a_line() {
   assert Lib.parse("\"a\\t\n  b\"") == Text("a\t b")
   assert Lib.parse("\"a\\t  \n  b\"") == Text("a\t b")
@@ -64,6 +96,18 @@ fn keeps_escaped_whitespace_at_the_end_of_a_line() {
 fn reads_empty_lines_after_an_escaped_line_break() {
   assert Lib.parse("\"a \\\n\n  b\"") == Text("a \nb")
   assert Lib.parse("\"a\\\n \n\n  b\"") == Text("a\n\nb")
+}
+
+@test
+fn rejects_document_markers_in_quoted_scalars() {
+  message = "document marker in a quoted scalar"
+  assert failure("a: \"x\n---\nb\"") == (message, 6)
+  assert failure("'a\r\n... b'") == (message, 4)
+  assert failure("\"a\\\n...\tb\"") == (message, 4)
+  assert failure("\"a\\\n\n---\n  b\"") == (message, 5)
+  assert failure("'a\n \n...\nb'") == (message, 5)
+  assert Lib.parse("'a\n  --- b'") == Text("a --- b")
+  assert Lib.parse("\"a\n...b\"") == Text("a ...b")
 }
 
 @test
@@ -103,6 +147,34 @@ fn reads_flow_collections() {
 }
 
 @test
+fn a_dash_or_a_question_mark_alone_is_no_scalar_in_a_flow_collection() {
+  ["-", "?"].map(|c| {
+    ["]", ",", "[", "{", "}", " ", "\t", "\n", "\r", ""].map(|after| {
+      assert failure("[#{c}#{after}") == ("unexpected character: #{c}", 1)
+    })
+  })
+  assert failure("[-, -]") == ("unexpected character: -", 1)
+  assert Lib.parse("[-1, -a, ?a, :a]") == Items([number(-1), Text("-a"), Text("?a"), Text(":a")])
+  assert Lib.parse("{-: 1}") == object([("-", number(1))])
+  assert Lib.parse("-]") == Text("-]")
+}
+
+@test
+fn a_key_in_a_flow_mapping_can_be_empty() {
+  ["{:}", "{: }", "{:,}", "{ :\n}", "{: # nothing\n}"].each(|s| {
+    assert (s, Lib.parse(s)) == (s, object([("", Null)]))
+  })
+  ["{: [1]}", "{:[1]}", "{:\t[1]}", "{\n: [1]}"].each(|s| {
+    assert (s, Lib.parse(s)) == (s, object([("", Items([number(1)]))]))
+  })
+  assert Lib.parse("{:, a: b}") == object([("", Null), ("a", Text("b"))])
+  assert Lib.parse("{a: b, : c d}") == object([("a", Text("b")), ("", Text("c d"))])
+  assert Lib.parse("{:a: 1, ::: 2}") == object([(":a", number(1)), ("::", number(2))])
+  assert failure("{: 1, : 2}") == ("repeated key: ", 6)
+  assert failure("[:]") == ("unexpected character: :", 1)
+}
+
+@test
 fn reads_block_scalars() {
   assert Lib.parse("a: |\n  x\n   y\n\n  z\nb: 1")
     == object([("a", Text("x\n y\n\nz\n")), ("b", number(1))])
@@ -114,6 +186,24 @@ fn reads_block_scalars() {
   assert Lib.parse("a: |\nb: 1") == object([("a", Text("")), ("b", number(1))])
   assert Lib.parse("- |\n  x\n- y") == Items([Text("x\n"), Text("y")])
   assert Lib.parse("|\n x # not a comment\n") == Text("x # not a comment\n")
+}
+
+@test
+fn folds_and_chomps_block_scalars() {
+  lines = "\n\n  a\n  b\n\n  c\n    d\n\n  e\n\n"
+  literal = "\na\nb\n\nc\n  d\n\ne"
+  folded = "\na b\nc\n  d\n\ne"
+  [("-", ""), ("", "\n"), ("+", "\n\n")].map(|(chomp, end)| {
+    assert Lib.parse("|#{chomp}#{lines}") == Text("#{literal}#{end}")
+    assert Lib.parse(">#{chomp}#{lines}") == Text("#{folded}#{end}")
+  })
+  assert Lib.parse("|+\n\n\n") == Text("\n\n")
+  # A line of spaces that ends the input counts too (JEF9 of the YAML test suite).
+  assert Lib.parse("- |+\n   ") == Items([Text("\n")])
+  assert Lib.parse(">\n\n\n") == Text("")
+  assert Lib.parse(">+\n  x\n  y") == Text("x y")
+  each = List.range(0, 4000)
+  assert Lib.parse("|\n#{each.map(|_| " x\n").join("")}") == Text(each.map(|_| "x\n").join(""))
 }
 
 @test
@@ -129,11 +219,74 @@ fn reads_document_markers() {
 }
 
 @test
+fn skips_end_markers_before_the_document() {
+  assert Lib.parse("...\n---\na: 1\n") == object([("a", number(1))])
+  assert Lib.parse("... # end\n# comment\n...\na: 1") == object([("a", number(1))])
+  assert failure("---\n...\n---\na: 1\n") == ("more than one document is not supported", 8)
+  assert failure("... extra") == ("expected the end of the line", 4)
+}
+
+@test
 fn skips_a_byte_order_mark_at_the_start() {
   assert Lib.parse("\u{feff}a: 1\nb: 2\n") == object([("a", number(1)), ("b", number(2))])
   assert Lib.parse("\u{feff}---\n- 1\n") == Items([number(1)])
   assert Lib.parse("\u{feff}") == Null
   assert failure("\u{feff}a: *x") == ("aliases are not supported", 4)
+}
+
+@test
+fn skips_a_byte_order_mark_where_a_document_can_begin() {
+  assert Lib.parse("...\n\u{feff}true") == Bool(True)
+  assert Lib.parse("...\n\u{feff}[1]") == Items([number(1)])
+  assert Lib.parse("...\n\u{feff}---\na: 1") == object([("a", number(1))])
+  assert Lib.parse("# c\n\u{feff}# c\n\n\u{feff}a: 1") == object([("a", number(1))])
+  assert Lib.parse("a: 1\n...\n\u{feff}") == object([("a", number(1))])
+  assert failure("...\n\u{feff}a: 1\na: 2") == ("repeated key: a", 10)
+  assert failure("a: 1\n...\n\u{feff}b: 1") == ("more than one document is not supported", 10)
+}
+
+@test
+fn rejects_a_byte_order_mark_outside_the_prefix_and_quotes() {
+  message = "invalid character"
+  assert failure("...\n---\n\u{feff}a: 1\na: 2") == (message, 8)
+  assert failure("...\n---\n# c\n\u{feff}true") == (message, 12)
+  assert failure("a: x\u{feff}y") == (message, 4)
+  assert failure(">\n x\u{feff}") == (message, 4)
+  assert failure("# '\u{feff}'") == (message, 3)
+  assert failure("\u{feff}'\u{feff}': x\u{feff}") == (message, 7)
+  assert Lib.parse("'\u{feff}': \"\u{feff}\"") == object([("\u{feff}", Text("\u{feff}"))])
+}
+
+@test
+fn refuses_document_markers_in_a_flow_collection() {
+  marker = "document marker in a flow collection"
+  assert failure("[\n--- ,\n...\n]") == (marker, 2)
+  assert failure("{\n... : x\n}") == (marker, 2)
+  assert failure("[a,\n# c\n---\n]") == (marker, 8)
+  assert Lib.parse("[\n ---, ...a\n]") == Items([Text("---"), Text("...a")])
+  assert Lib.parse("[\n---a\n]") == Items([Text("---a")])
+}
+
+@test
+fn refuses_a_key_over_several_lines() {
+  assert failure("\"a\nb\": 0") == ("a key must be on one line", 0)
+  assert failure("x: 1\n'a\n\nb' : 0") == ("a key must be on one line", 5)
+  assert failure("- - \"a\\\n b\": 0") == ("a key must be on one line", 4)
+  assert Lib.parse("\"a\\nb\": 0") == object([("a\nb", number(0))])
+  assert Lib.parse("{\"a\nb\": 0}") == object([("a b", number(0))])
+}
+
+@test
+fn a_comment_needs_whitespace_before_it() {
+  end = "expected the end of the line"
+  assert failure("a: \"x\"#c") == (end, 6)
+  assert failure("[a]#c") == (end, 3)
+  assert failure("|#c\n x") == (end, 1)
+  assert failure("[a, 'b'#c\n]") == ("expected `,` or `]`", 7)
+  assert failure("[a,#c\n]") == ("unexpected character: #", 3)
+  assert Lib.parse("a: \"x\"\t#c") == object([("a", Text("x"))])
+  assert Lib.parse("[a, #c\n#d\n'b' #e\n] #f") == Items([Text("a"), Text("b")])
+  assert Lib.parse("| #c\n x") == Text("x")
 }
 
 @test
@@ -153,6 +306,29 @@ fn failure(s: String) -> (String, Int) {
   } escape {
     SyntaxError(message:, offset:) -> (message, offset)
   }
+}
+
+@test
+fn limits_flow_nesting() {
+  pairs = List.range(0, 128)
+  before = pairs.map(|_| "[{a: ").join("")
+  after = pairs.map(|_| "}]").join("")
+  assert Lib.parse("#{before}0#{after}") != Null
+  assert failure("#{before}[]#{after}") == ("too many nested collections", 640)
+  assert failure("#{before}{}#{after}") == ("too many nested collections", 640)
+}
+
+@test
+fn limits_block_nesting() {
+  levels = List.range(0, 256)
+  items = levels.map(|_| "- ").join("")
+  assert Lib.parse("#{items}0") != Null
+  assert failure("#{items}- 0") == ("too many nested collections", 512)
+  assert failure("#{items}[]") == ("too many nested collections", 512)
+  keys = levels.map(|i| "#{List.range(0, i).map(|_| " ").join("")}a:\n").join("")
+  indent = levels.map(|_| " ").join("")
+  assert Lib.parse("#{keys}#{indent}0") != Null
+  assert failure("#{keys}#{indent}a: 0") == ("too many nested collections", keys.byte_size() + 256)
 }
 
 @test

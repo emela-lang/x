@@ -3,19 +3,53 @@
 import Std.Dynamic.{Dynamic, Null, Bool, Number, Text}
 import Std.Dynamic.Number
 
+# Recognize numbers before converting them. Even one outside the range of Number needs quotes
+# when written as a string.
+enum Plain {
+  Literal(Dynamic)
+  Special
+  Radix(List[Int], Int)
+  Decimal(String)
+  Other
+}
+
+pub fn is_text(s: String) -> Bool {
+  classify(s) match {
+    Other -> True
+    _     -> False
+  }
+}
+
 ## What a plain scalar is in the core schema. `None` for `.inf`, `-.inf` and `.nan`, which no
 ## Number can hold.
 pub fn resolve(s: String) -> Option[Dynamic] {
+  classify(s) match {
+    Literal(v) -> Some(v)
+    Special    -> None
+    Radix(values, base) -> {
+      n = in_base(values, Int64.from_int(base), 0)
+      Some(n.map(|i| Number(Number.from_int64(i))).or(Text(s)))
+    }
+    Decimal(text) -> {
+      Some(Number(Number.parse(text))) escape {
+        ParseError(..) -> Some(Text(s))
+      }
+    }
+    Other      -> Some(Text(s))
+  }
+}
+
+fn classify(s: String) -> Plain {
   if ["", "~", "null", "Null", "NULL"].any(|t| t == s) {
-    Some(Null)
+    Literal(Null)
   } else if ["true", "True", "TRUE"].any(|t| t == s) {
-    Some(Bool(True))
+    Literal(Bool(True))
   } else if ["false", "False", "FALSE"].any(|t| t == s) {
-    Some(Bool(False))
+    Literal(Bool(False))
   } else if is_special(s) {
-    None
+    Special
   } else {
-    Some(number(s.code_points().filter_map(String.from_code_point)).map(|n| Number(n)).or(Text(s)))
+    number(s.code_points().filter_map(String.from_code_point))
   }
 }
 
@@ -28,7 +62,7 @@ fn is_special(s: String) -> Bool {
   [".inf", ".Inf", ".INF"].any(|t| t == body) || [".nan", ".NaN", ".NAN"].any(|t| t == s)
 }
 
-fn number(chars: List[String]) -> Option[Number.Number] {
+fn number(chars: List[String]) -> Plain {
   chars match {
     ["0", "x", ..digits] -> radix(digits, 16)
     ["0", "o", ..digits] -> radix(digits, 8)
@@ -38,13 +72,13 @@ fn number(chars: List[String]) -> Option[Number.Number] {
   }
 }
 
-# `0x[0-9a-fA-F]+` and `0o[0-7]+` that Int64 holds.
-fn radix(digits: List[String], base: Int) -> Option[Number.Number] {
+# `0x[0-9a-fA-F]+` and `0o[0-7]+`.
+fn radix(digits: List[String], base: Int) -> Plain {
   values = digits.filter_map(|c| digit(c, base))
   if digits == [] || values.length() != digits.length() {
-    None
+    Other
   } else {
-    in_base(values, Int64.from_int(base), 0).map(Number.from_int64)
+    Radix(values, base)
   }
 }
 
@@ -79,7 +113,7 @@ fn digit(c: String, base: Int) -> Option[Int] {
 
 # `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`, rewritten into the grammar of
 # `Number.parse`: without leading zeros, with a digit on each side of the point.
-fn decimal(sign: String, chars: List[String]) -> Option[Number.Number] {
+fn decimal(sign: String, chars: List[String]) -> Plain {
   (whole, after_whole) = span_digits(chars)
   (fraction, after_fraction, point) = after_whole match {
     [".", ..rest] -> {
@@ -100,17 +134,14 @@ fn decimal(sign: String, chars: List[String]) -> Option[Number.Number] {
     _  -> False
   }
   if whole == [] && fraction == [] || !exponent_ok || whole == [] && !point {
-    None
+    Other
   } else {
     integer = drop_zeros(whole) match {
       [] -> "0"
       ds -> String.concat(ds)
     }
     tail = if fraction == [] { "" } else { ".#{String.concat(fraction)}" }
-    text = "#{sign}#{integer}#{tail}#{String.concat(after_fraction)}"
-    Some(Number.parse(text)) escape {
-      ParseError(..) -> None
-    }
+    Decimal("#{sign}#{integer}#{tail}#{String.concat(after_fraction)}")
   }
 }
 

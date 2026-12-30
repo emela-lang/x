@@ -37,6 +37,33 @@ fn quotes_strings_that_would_read_differently() {
 }
 
 @test
+fn quotes_numbers_out_of_range() {
+  ["0x8000000000000000", "0o1000000000000000000000", "1.2e2147483648", ".5E+9999999999"].map(|s| {
+    assert Lib.parse(s) == Text(s)
+    assert Lib.to_string(Text(s)) == "\"#{s}\"\n"
+  })
+  assert Lib.to_string(Text("0x8000000000000000g")) == "0x8000000000000000g\n"
+  assert Lib.to_string(Text("1e9999999999x")) == "1e9999999999x\n"
+}
+
+@test
+fn writes_any_depth_and_reads_256_levels_back() {
+  nested = |levels: Int| List.range(0, levels).fold(Text("x"), |v, n| {
+    if n % 2 == 0 { Items([v]) } else { object([("a", v)]) }
+  })
+  assert Lib.parse(Lib.to_string(nested(256))) == nested(256)
+  refused = {
+    Lib.parse(Lib.to_string(nested(257)))
+    ""
+  } escape {
+    Lib.SyntaxError(message:, ..) -> message
+  }
+  assert refused == "too many nested collections"
+  deep = List.range(0, 100_000).fold(Text("x"), |v, _| Items([v]))
+  assert Lib.to_string(deep).byte_size() == 200_002
+}
+
+@test
 fn writes_collections_in_block_style() {
   assert Lib.to_string(Items([])) == "[]\n"
   assert Lib.to_string(Fields(Map.empty())) == "{}\n"
@@ -47,6 +74,15 @@ fn writes_collections_in_block_style() {
   )
     == "1: {}\na:\n  b: 1\n  c:\n    - null\n"
   assert Lib.to_string(Items([object([("x", number(1)), ("y", number(2))])])) == "- x: 1\n  y: 2\n"
+  assert Lib.to_string(
+    object(
+      [
+        ("a", Items([Items([object([("b", Items([])), ("c", Items([number(1)]))])]), number(2)])),
+        ("d", number(3)),
+      ],
+    ),
+  )
+    == "a:\n  - - b: []\n      c:\n        - 1\n  - 2\nd: 3\n"
 }
 
 @test
@@ -87,6 +123,34 @@ fn quotes_the_marker_of_the_end_of_a_document() {
   assert Lib.to_string(object([("... a", Null)])) == "\"... a\": null\n"
   assert Lib.to_string(Text("...a")) == "...a\n"
   assert ["...", "... a", "...a", ".."].all(|s| Lib.parse(Lib.to_string(Text(s))) == Text(s))
+}
+
+@test
+fn writes_end_markers_plain_away_from_column_zero() {
+  key = "... #{List.range(0, 1019).map(|_| "x").join("")}"
+  assert Lib.to_string(object([("parent", object([(key, Null)]))])) == "parent:\n  #{key}: null\n"
+  assert Lib.to_string(object([("...", Text("... a"))])) == "\"...\": ... a\n"
+  assert Lib.to_string(Items([Text("..."), object([("... a", Null)])])) == "- ...\n- ... a: null\n"
+}
+
+@test
+fn escapes_controls_and_byte_order_marks_in_keys_and_values() {
+  points = List.range(0, 32).append(List.range(127, 160)).append([0xFEFF, 0xFFFE, 0xFFFF])
+  points.map(|p| {
+    c = String.from_code_point(p).or("")
+    s = "x#{c}y"
+    value = object([(s, Text(s))])
+    written = Lib.to_string(value)
+    assert Lib.encode(Map.from_list([(s, s)])) == written
+    assert written.starts_with("\"x\\")
+    assert written.contains("y\": \"x\\")
+    if c == "\n" {
+      assert written == "\"x\\ny\": \"x\\ny\"\n"
+    } else {
+      assert !written.contains(c)
+    }
+    assert Lib.parse(written) == value
+  })
 }
 
 @test
