@@ -166,3 +166,26 @@ fn escapes_characters_that_are_not_printable() {
     |s| Lib.parse(Lib.to_string(Text(s))) == Text(s),
   )
 }
+
+@test
+fn ascii_text_round_trips_in_keys_and_values() {
+  assert List.range(0, 128).filter_map(String.from_code_point).all(|s| {
+    value = object([(s, Text(s))])
+    Lib.parse(Lib.to_string(value)) == value
+  })
+}
+
+@test
+fn plain_text_and_binary_keep_their_scalar_type() {
+  assert Lib.to_string(Text("aAzZ09")) == "aAzZ09\n"
+  assert Lib.to_string(Text("\u{7f}\u{feff}")) == "\"\\u007f\\ufeff\"\n"
+  # The base64 text of these bytes would be a boolean without quotes.
+  assert Lib.to_string(Binary(Bytes.hex("b6bb9e"))) == "\"true\"\n"
+}
+
+@test
+fn inline_values_in_a_mapping_keep_their_types_and_trailing_spaces() {
+  value = object([("a", Bool(False)), ("b", Items([])), ("c", Text("end "))])
+  assert Lib.to_string(value) == "a: false\nb: []\nc: \"end \"\n"
+  assert Lib.parse(Lib.to_string(value)) == value
+}

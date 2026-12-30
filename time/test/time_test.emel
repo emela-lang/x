@@ -129,3 +129,17 @@ fn parse_duration_refuses_calendar_units_and_other_forms() {
   assert duration("PT12345678901S") == None
   assert duration("") == None
 }
+
+@test
+fn durations_keep_the_last_millisecond_of_each_unit() {
+  assert Lib.duration_to_string(ms(61000)) == "PT1M1S"
+  assert [1, 999, 1000, 1001, 59999, 60000, 60001, 3599999, 3600000, 3600001].all(|n| {
+    duration(Lib.duration_to_string(ms(n))) == Some(ms(n))
+      && duration(Lib.duration_to_string(ms(0 - n))) == Some(ms(0 - n))
+  })
+  assert duration("PT0.9S") == Some(ms(900))
+  assert duration("PT0.S") == None
+  assert duration("PT0.123:S") == None
+  assert duration("PT0./S") == None
+  assert duration("PT:S") == None
+}

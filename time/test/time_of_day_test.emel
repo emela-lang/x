@@ -66,3 +66,28 @@ fn parse_refuses_out_of_range_and_other_forms() {
   assert parsed("09:05:30Z") == None
   assert parsed("") == None
 }
+
+@test
+fn midnight_is_the_first_millisecond() {
+  assert TimeOfDay.from_hms(0, 0, 0) == Some(TimeOfDay.midnight())
+  assert TimeOfDay.from_hms(0, -1, 0) == None
+  assert TimeOfDay.from_hms(0, 0, -1) == None
+  assert TimeOfDay.from_milliseconds_of_day(-1) == None
+  assert TimeOfDay.from_milliseconds_of_day(0) == Some(TimeOfDay.midnight())
+  assert time(23, 0, 0).add(Duration.hours(1)) == TimeOfDay.midnight()
+}
+
+@test
+fn fractions_are_decimal_digits_even_beyond_milliseconds() {
+  assert parsed("00:00:00.09") == TimeOfDay.from_milliseconds_of_day(90)
+  assert parsed("00:00:00.9") == TimeOfDay.from_milliseconds_of_day(900)
+  assert parsed("00:00:00.123x") == None
+  assert parsed("00:00:00./") == None
+  assert parsed("00:00:00.:") == None
+}
+
+@test
+fn a_minute_has_two_ascii_digits() {
+  assert parsed("00:0/") == None
+  assert parsed("00:0a") == None
+}

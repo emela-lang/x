@@ -1,3 +1,5 @@
+import Std.Cause.{Die}
+import Std.Exit.{Success, Failure}
 import Lib
 import Lib.{Regex, Match, SyntaxError}
 
@@ -48,6 +50,26 @@ fn the_leftmost_match_is_found() {
   assert found("b|ab", "xab") == Some("ab")
   assert found("a|ab", "ab") == Some("a")
   assert found("ab|a", "ab") == Some("ab")
+}
+
+@test
+fn a_shorter_match_survives_when_the_preferred_branch_fails_late() {
+  pattern = Lib.literal("(abc)|(a)")
+  assert pattern.find("xabx")
+    == Some(Match(before: "x", text: "a", after: "bx", groups: [None, Some("a")]))
+  assert pattern.find("xabc")
+    == Some(Match(before: "x", text: "abc", after: "", groups: [Some("abc"), None]))
+}
+
+@test
+fn an_invalid_literal_names_the_pattern_in_the_defect() {
+  Exit.attempt(|| Lib.literal("ab(")) match {
+    Success(_) -> assert False
+    Failure(cause) -> {
+      assert cause.kind() == Die
+      assert cause.to_string().contains("ab(")
+    }
+  }
 }
 
 @test
@@ -148,4 +170,92 @@ fn patterns_that_make_backtracking_explode_end() {
   assert !Lib.literal("(a*)*b").is_match(many)
   assert !Lib.literal("^(a|a)+$").is_match(many.append("b"))
   assert Lib.literal("(?:a?){40}a{40}").is_match(many)
+}
+
+@test
+fn shorthand_classes_include_both_ends() {
+  assert found("\\d+", "/09:") == Some("09")
+  assert found("\\w+", "@AZ_az09[") == Some("AZ_az09")
+  assert found("\\W+", "Z[\\]^\u{60}a") == Some("[\\]^\u{60}")
+  assert found("\\s+", "\u{8}\t\n\u{b}\u{c}\r \u{e}") == Some("\t\n\u{b}\u{c}\r ")
+  assert found("\\t\\n\\v\\f\\r", "\t\n\u{b}\u{c}\r") == Some("\t\n\u{b}\u{c}\r")
+}
+
+@test
+fn dot_skips_only_line_ends() {
+  assert found(".", "\n\r\u{2028}\u{2029}") == None
+  assert found(".+", "\u{0}\t\u{b}\u{c}\u{e}\u{2027}\u{202a}\u{10ffff}")
+    == Some("\u{0}\t\u{b}\u{c}\u{e}\u{2027}\u{202a}\u{10ffff}")
+}
+
+@test
+fn a_range_may_have_just_one_character() {
+  assert found("[a-a]+", "aab") == Some("aa")
+  assert found("[\\-]", "-") == Some("-")
+  assert offset("\\-") == Some(0)
+  assert offset("[\\d-z]") == Some(1)
+}
+
+@test
+fn counts_include_their_limits() {
+  assert found("a{2,2}", "aaa") == Some("aa")
+  assert offset("a{1000}") == None
+  assert offset("a{0,1001}") == Some(1)
+  assert offset("a{2,3") == Some(1)
+}
+
+@test
+fn control_escapes_match_only_the_named_character() {
+  assert found("\\t", "\n") == None
+  assert found("\\n", "\u{b}") == None
+  assert found("\\v", "\u{c}") == None
+  assert found("\\f", "\r") == None
+  assert found("\\r", "\u{e}") == None
+  assert found("[^\u{0}-\u{10fffe}]", "\u{10ffff}") == Some("\u{10ffff}")
+}
+
+@test
+fn a_repeat_can_skip_or_take_multiple_copies() {
+  assert found("^a*b$", "b") == Some("b")
+  assert found("^a?b$", "aab") == None
+  assert found("^a{0,3}$", "aaa") == Some("aaa")
+  assert found("^a{0,3}$", "aaaa") == None
+  assert found("a{2,}b", "aaac") == None
+  assert found("^(?:ab|c){1,4}d$", "abcabd") == Some("abcabd")
+  assert found("^(?:a+|b?)c$", "aaac") == Some("aaac")
+  assert groups("()a", "a") == Some([Some("")])
+  assert found("$a", "") == None
+}
+
+@test
+fn unmatched_metacharacters_are_errors() {
+  assert offset("+") == Some(0)
+  assert offset("?") == Some(0)
+  assert offset("{1}") == Some(0)
+  assert offset("}") == Some(0)
+  assert offset("[\\q]") == Some(1)
+}
+
+@test
+fn the_size_limit_counts_the_expanded_pattern() {
+  # Nine thousand characters, then the tail and the two saves for the whole match.
+  prefix = times("a{1000}", 9)
+  assert offset(prefix.append("a{997}")) == None
+  assert offset(prefix.append("a{998}")) == Some(0)
+}
+
+@test
+fn a_choice_can_follow_a_counted_group() {
+  assert found("^(ab){2,}(x|y)$", "abababy") == Some("abababy")
+  assert found("^(ab){2,3}(x|y)$", "ababy") == Some("ababy")
+}
+
+@test
+fn word_and_non_word_partition_ascii() {
+  word = Lib.literal("\\w")
+  other = Lib.literal("\\W")
+  alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+  assert List.range(0, 128).filter_map(String.from_code_point).all(|c| {
+    word.is_match(c) == alphabet.contains(c) && other.is_match(c) == !alphabet.contains(c)
+  })
 }
