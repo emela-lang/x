@@ -49,3 +49,14 @@ fn parse_refuses_other_forms() {
   assert parsed("+-09:00") == None
   assert parsed("") == None
 }
+
+@test
+fn offsets_round_trip_on_both_sides_of_utc() {
+  assert Offset.from_minutes(-1440) == None
+  assert parsed("+0/:00") == None
+  assert parsed("+0a:00") == None
+  assert [-1439, -720, -1, 0, 1, 345, 1439].all(|n| {
+    offset = Offset.from_minutes(n)
+    offset.map(Offset.to_minutes) == Some(n) && offset.and_then(|o| parsed(o.to_string())) == offset
+  })
+}

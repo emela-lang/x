@@ -416,3 +416,125 @@ fn counts_offsets_in_code_points() {
   assert Lib.parse("'e\u{301}'") == Text("e\u{301}")
   assert failure("\"e\u{301}\" x") == ("expected the end of the line", 5)
 }
+
+@test
+fn a_radix_prefix_needs_digits_in_that_base() {
+  assert Lib.parse("[0x09, 0xaF, 0xAf, 0o70]")
+    == Items([number(9), number(175), number(175), number(56)])
+  assert ["0x", "0o", "0o8", "0xg", "0xG", "0x@", "0x/", "0x\u{60}"].all(
+    |s| Lib.parse(s) == Text(s),
+  )
+}
+
+@test
+fn hex_escapes_have_a_fixed_width() {
+  assert Lib.parse("\"\\x09\\xaF\\u00Af\\U0001F600\"") == Text("\t\u{af}\u{af}😀")
+  assert failure("\"\\x0\"") == ("expected 2 hexadecimal digits", 3)
+  assert failure("\"\\u000\"") == ("expected 4 hexadecimal digits", 3)
+  assert failure("\"\\U0000000\"") == ("expected 8 hexadecimal digits", 3)
+  assert failure("\"\\uD800\"") == ("invalid code point", 3)
+  assert failure("\"\\U00110000\"") == ("invalid code point", 3)
+  assert ["g", "G", "@", "/", ":", "\u{60}"].all(|c| {
+    failure("\"\\x0#{c}\"") == ("expected 2 hexadecimal digits", 3)
+  })
+}
+
+@test
+fn offsets_include_comments_and_both_parts_of_crlf() {
+  assert failure("# あ\r\nx: 0\r\nx: 1") == ("repeated key: x", 11)
+  assert failure("---\r\n- a\r\n- *x") == ("aliases are not supported", 12)
+}
+
+@test
+fn signs_and_exponents_need_a_number() {
+  assert Lib.parse("[2E+2, 30e-1, 1E0]") == Items([number(200), number(3), number(1)])
+  assert [".", "+", "e1", "1e", "1e+", "1E-x", "1x2", "1..2"].all(|s| Lib.parse(s) == Text(s))
+  assert failure("-.Inf") == ("infinity and NaN are not supported", 0)
+  assert failure("+.INF") == ("infinity and NaN are not supported", 0)
+}
+
+@test
+fn plain_scalars_in_block_and_flow_contexts() {
+  assert failure("{? a: b}") == ("unexpected character: ?", 1)
+  assert Lib.parse("a,b: ?yes\nc,d: :ok") == object([("a,b", Text("?yes")), ("c,d", Text(":ok"))])
+  assert Lib.parse("[[],{a: 1,b: 2},3]")
+    == Items([Items([]), object([("a", number(1)), ("b", number(2))]), number(3)])
+  assert failure("@name") == ("unexpected character: @", 0)
+  assert failure("a: 1\n? b") == ("complex keys are not supported", 5)
+  assert failure("a: 1\n[b]: 2") == ("flow collections as keys are not supported", 5)
+  assert failure("{[a]: 1}") == ("flow collections as keys are not supported", 1)
+  assert failure("[|]") == ("a block scalar cannot be in a flow collection", 1)
+  assert failure("--- a: b") == ("a mapping cannot start here", 4)
+}
+
+@test
+fn a_sequence_ends_at_a_dedent_or_document_marker() {
+  assert Lib.parse("- - a\n- b") == Items([Items([Text("a")]), Text("b")])
+  assert Lib.parse("a:\n - b\nc: 1") == object([("a", Items([Text("b")])), ("c", number(1))])
+  assert Lib.parse("- a\n...\n") == Items([Text("a")])
+  assert Lib.parse("-\n...\n") == Items([Null])
+  assert failure("- a\n---\n") == ("more than one document is not supported", 4)
+  assert failure("- a\n  b") == ("unexpected indentation", 6)
+  assert failure("- a\n-b") == ("expected the end of input", 4)
+}
+
+@test
+fn literal_blocks_keep_spaces_beyond_the_indent() {
+  assert Lib.parse("|\n  a\n    \n  b\n") == Text("a\n  \nb\n")
+  assert Lib.parse("|+\n\n") == Text("\n")
+  assert Lib.parse("|\na\n...\n") == Text("a\n")
+  assert failure("|1\n a") == ("indentation indicators are not supported", 1)
+  assert failure(">9\n a") == ("indentation indicators are not supported", 1)
+}
+
+@test
+fn a_colon_between_digits_is_not_a_hex_digit() {
+  assert Lib.parse("0x1:2") == Text("0x1:2")
+}
+
+@test
+fn a_document_marker_ends_a_root_block() {
+  assert failure("|\na\n---\nb") == ("more than one document is not supported", 4)
+}
+
+@test
+fn core_schema_spellings_apply_only_to_plain_values() {
+  assert Lib.parse("[Null, TRUE, FALSE, 'Null', \"TRUE\", 'FALSE']")
+    == Items([Null, Bool(True), Bool(False), Text("Null"), Text("TRUE"), Text("FALSE")])
+  assert [".nan", ".NaN", ".NAN"].all(|s| {
+    failure("n: #{s}") == ("infinity and NaN are not supported", 3)
+  })
+}
+
+@test
+fn named_escapes_in_double_quotes() {
+  assert Lib.parse("\"\\0\\a\\b\\t\\\t\\n\\v\\f\\r\\e\"")
+    == Text("\u{0}\u{7}\u{8}\t\t\n\u{b}\u{c}\r\u{1b}")
+  assert Lib.parse("\"\\ \\/\\N\\_\\L\\P\"") == Text(" /\u{85}\u{a0}\u{2028}\u{2029}")
+}
+
+@test
+fn a_line_break_folds_once_and_trims_only_separating_space() {
+  assert Lib.parse("'a\t\r\n  b'") == Text("a b")
+  assert Lib.parse("a\tb\t \n") == Text("a\tb")
+  assert Lib.parse(">\n  a\n  \tb\n  c\n") == Text("a\n\tb\nc\n")
+}
+
+@test
+fn clipping_keeps_leading_breaks_and_one_final_break_after_content() {
+  assert Lib.parse("|\n\n  a\n\n\n") == Text("\na\n")
+  assert Lib.parse("|\n\n") == Text("")
+  assert failure("| x") == ("expected the end of the line", 2)
+  assert failure("a\n... x") == ("expected the end of the line", 6)
+}
+
+@test
+fn indicators_in_flow_collections_report_their_own_offset() {
+  assert failure("[- ]") == ("unexpected character: -", 1)
+  assert failure("[: ]") == ("unexpected character: :", 1)
+  assert failure("[a: b]") == ("a mapping in a flow sequence is not supported", 2)
+  assert failure("{{a: 1}: 2}") == ("flow collections as keys are not supported", 1)
+  assert failure("[&x a]") == ("anchors are not supported", 1)
+  assert failure("[*x]") == ("aliases are not supported", 1)
+  assert failure("{k: !tag a}") == ("tags are not supported", 4)
+}

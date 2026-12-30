@@ -29,6 +29,8 @@ fn number(n: Int) -> Dynamic.Dynamic {
 
 @test
 fn check_fails_with_the_first_broken_rule() {
+  assert Lib.check(1, QUANTITY) == 1
+  assert Lib.check(99, QUANTITY) == 99
   assert Lib.check(5, QUANTITY) == 5
   assert (Lib.check(0, QUANTITY).to_string() escape { Broken(message:) -> message }) == "at least 1"
   assert (Lib.check(100, QUANTITY).to_string() escape { Broken(message:) -> message })
@@ -72,17 +74,21 @@ fn broken_lists_without_failing() {
 
 @test
 fn a_length_counts_code_points() {
+  assert Lib.check("東京", [Lib.min_length(1)]) == "東京"
   assert Lib.check("東京", [Lib.min_length(2), Lib.max_length(2)]) == "東京"
   # One grapheme cluster of five code points: too long for a length of 1.
   family = "👨‍👩‍👧"
   assert Lib.broken(family, [Lib.max_length(1)]).length() == 1
+  assert Lib.broken(family, [Lib.max_length(4)]).map(Lib.message) == ["at most 4 characters"]
 }
 
 @test
 fn items_are_counted() {
   rules: List[Rule[List[Int]]] = [Lib.min_items(1), Lib.max_items(2)]
   assert Lib.broken([], rules).map(Lib.message) == ["at least 1 items"]
+  assert Lib.broken([1], rules).is_empty()
   assert Lib.broken([1, 2], rules).is_empty()
+  assert Lib.broken([1, 2, 3], rules).map(Lib.message) == ["at most 2 items"]
 }
 
 @test
@@ -246,4 +252,12 @@ fn bounds_at_the_ends_of_int_survive_repeated_calls() {
   rules = [Lib.at_least(low), Lib.at_least(-2), Lib.at_least(high)]
   assert Lib.annotate(shape, rules) == (Int |> Shape.maximum(low) |> Shape.minimum(high))
   assert (shape |> Lib.annotate(rules) |> Lib.annotate([Lib.at_most(high)])) == shape
+}
+
+@test
+fn applying_the_same_bounds_twice_keeps_the_shape() {
+  shape = Lib.annotate(Int, QUANTITY)
+  assert Lib.annotate(shape, QUANTITY) == shape
+  reversed = Lib.annotate(Int, QUANTITY.reverse())
+  assert Lib.annotate(reversed, QUANTITY.reverse()) == reversed
 }

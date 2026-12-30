@@ -143,3 +143,31 @@ fn reads_back_what_it_writes() {
   )
   assert Lib.parse(Lib.to_string(value)) == value
 }
+
+@test
+fn ascii_text_round_trips_in_keys_and_values() {
+  assert List.range(0, 128).filter_map(String.from_code_point).all(|s| {
+    value = table([(s, Text(s))])
+    Lib.parse(Lib.to_string(value)) == value
+  })
+  assert Lib.to_string(table([("AZ09", Text("\u{10}"))])) == "AZ09 = \"\\u0010\"\n"
+}
+
+@test
+fn a_mixed_array_keeps_all_fields_of_an_inline_table() {
+  pair = table([("x", number(1)), ("y", number(2))])
+  value = table([("a", Items([pair, Bool(False)]))])
+  assert Lib.to_string(value) == "a = [{ x = 1, y = 2 }, false]\n"
+  assert Lib.parse(Lib.to_string(value)) == value
+}
+
+@test
+fn a_long_fractional_number_is_not_a_large_integer() {
+  value = table([("n", decimal("9223372036854775807.5"))])
+  assert Lib.parse(Lib.to_string(value)) == value
+}
+
+@test
+fn writes_short_escapes_for_control_characters() {
+  assert Lib.to_string(table([("s", Text("\r\u{8}\u{c}"))])) == "s = \"\\r\\b\\f\"\n"
+}
