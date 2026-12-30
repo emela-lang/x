@@ -77,8 +77,8 @@ pub fn variables(shape: Shape, prefix: String) -> List[String] {
 }
 
 ## A `.env.example` for the record `shape`: each variable with a comment saying its type and its
-## description, if it has one. A variable of an Option field is commented out, since it may be
-## left unset.
+## description, if it has one. Each line of the description is a comment. LF, CRLF and CR
+## are written as LF. A variable of an Option field is commented out, since it may be left unset.
 ##
 ## ```
 ## # Int: the port to listen on
@@ -94,8 +94,11 @@ pub fn example(shape: Shape, prefix: String) -> String {
       inner               -> (inner.name_of(), "#{name}=")
     }
     about = field.shape.note("description") match {
-      Some(Text(text)) -> "#{kind}: #{text}"
-      _                -> kind
+      Some(Text(text)) -> {
+        description = text.split("\r\n").join("\n").split("\r").join("\n")
+        "#{kind}: #{description}"
+      }
+      _ -> kind
     }
     "# #{about.split("\n").join("\n# ")}\n#{line}\n"
   }).join("")
