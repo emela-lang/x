@@ -1,0 +1,51 @@
+# The alphabets of DEFLATE (RFC 1951, 3.2.5 and 3.2.6).
+
+import Std.Array.{Array}
+
+pub const END_OF_BLOCK: Int = 256
+
+## For each length symbol, from 257 on, the number of extra bits.
+pub const LENGTH_EXTRAS: Array[Int] = Array.from_list(
+  [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0],
+)
+
+## For each length symbol the shortest length: 3, 4, 5, ... The last symbol is an exception, it
+## stands for the longest length alone, which is also the last one of the symbol before it.
+pub const LENGTH_BASES: Array[Int] = bases(3, LENGTH_EXTRAS).set(28, 258)
+
+## For each distance symbol the number of extra bits: 0, 0, 0, 0, 1, 1, 2, 2, ..., 13, 13.
+pub const DISTANCE_EXTRAS: Array[Int] = Array.from_list(
+  List.map(List.range(0, 30), |d| Int.max(d / 2 - 1, 0)),
+)
+
+## For each distance symbol the shortest distance: 1, 2, 3, 4, 5, 7, 9, 13, ..., 24577.
+pub const DISTANCE_BASES: Array[Int] = bases(1, DISTANCE_EXTRAS)
+
+# A symbol with `x` extra bits stands for 2^x values, and the next symbol goes on after them.
+fn bases(first: Int, extras: Array[Int]) -> Array[Int] {
+  loop go(bases: repeat(0, extras.size()), s: 0, base: first) {
+    if s == extras.size() {
+      bases
+    } else {
+      go(bases.set(s, base), s + 1, base + Int.shift_left(1, extras.get(s).or(0)))
+    }
+  }
+}
+
+## The order in which a dynamic block gives the lengths of the code length code.
+pub const LENGTHS_ORDER: Array[Int] = Array.from_list(
+  [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15],
+)
+
+## The lengths of the codewords of a block with the fixed codes.
+pub const FIXED_LITERAL_LENGTHS: Array[Int] = Array.concat(
+  [repeat(8, 144), repeat(9, 112), repeat(7, 24), repeat(8, 8)],
+)
+
+pub const FIXED_DISTANCE_LENGTHS: Array[Int] = repeat(5, 32)
+
+## The array of `Array.repeat`, which makes a list on the way, while this shape is compiled to one loop
+## that fills the array.
+pub fn repeat(value: Int, count: Int) -> Array[Int] {
+  Array.from_list(List.map(List.range(0, count), |_| value))
+}

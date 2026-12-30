@@ -1,0 +1,52 @@
+# What the tests share: how decompressing ends as a value, and data to compress.
+
+import Std.Bytes.{Bytes}
+import Lib.{InvalidData, Reason, TooLarge}
+
+pub enum Outcome {
+  Fine(Bytes)
+  Invalid(Reason, Int)
+  Larger(Int)
+}
+  derive Eq, Show
+
+pub fn outcome(run: fn() -> Bytes fails InvalidData | TooLarge) -> Outcome {
+  Fine(run()) escape {
+    InvalidData(reason:, offset:) -> Invalid(reason, offset)
+    TooLarge(limit:)              -> Larger(limit)
+  }
+}
+
+pub fn text(s: String) -> Bytes {
+  Bytes.encode_utf8(s)
+}
+
+## The bytes of the pieces of a hexadecimal text that is too long for a line.
+pub fn hex(pieces: List[String]) -> Bytes {
+  Bytes.from_hex(String.concat(pieces)).or(Bytes.empty())
+}
+
+pub fn from_ints(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs).or(Bytes.empty())
+}
+
+pub fn filled(byte: Int, n: Int) -> Bytes {
+  from_ints(List.range(0, n).map(|_| byte))
+}
+
+## `n` numbers from 0 to `below - 1` in no order.
+pub fn noise(seed: Int, n: Int, below: Int) -> List[Int] {
+  loop go(x: seed, left: n, acc: []) {
+    if left == 0 {
+      acc
+    } else {
+      next = x * 1103515245 + 12345
+      go(next, left - 1, [next.shift_right_unsigned(16) % below, ..acc])
+    }
+  }
+}
+
+## Lines that differ a little from each other, as in a log or a table.
+pub fn lines(n: Int) -> Bytes {
+  Bytes.concat(List.range(0, n).map(|i| text("#{i} is a number, #{i * i} is its square\n")))
+}

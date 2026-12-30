@@ -1,0 +1,94 @@
+# What is compressed comes back, for every level and format, and the size is what one can expect.
+
+import Std.Bytes.{Bytes}
+import Lib.{Best, Default, Fast, InvalidData, Level, Stored, TooLarge}
+import Lib
+import Support.{filled, from_ints, lines, noise, text}
+
+const LEVELS: List[Level] = [Stored, Fast, Default, Best]
+
+# The levels and formats for which `data` does not come back.
+fn failures(data: Bytes) -> List[(Level, String)] fails InvalidData | TooLarge {
+  limit = data.size()
+  LEVELS.flat_map(|level| {
+    [
+      ("gzip", Lib.decompress(Lib.compress(data, level), limit)),
+      ("zlib", Lib.decompress_zlib(Lib.compress_zlib(data, level), limit)),
+      ("raw", Lib.decompress_raw(Lib.compress_raw(data, level), limit)),
+    ].filter_map(|(format, back)| if back == data { None } else { Some((level, format)) })
+  })
+}
+
+@test
+fn short_data_comes_back() {
+  wrong = [
+    "",
+    "a",
+    "aa",
+    "aaa",
+    "aaaa",
+    "abc",
+    "abcabc",
+    "abcabcabc",
+    "ababababababababababababababababababab",
+    "日本語の文章．日本語の文章．",
+  ].filter(|s| failures(text(s)) != [])
+  assert wrong == []
+}
+
+@test
+fn every_byte_comes_back() {
+  all = from_ints(List.range(0, 256))
+  assert failures(all) == []
+  assert failures(Bytes.concat([all, all, all])) == []
+}
+
+@test
+fn runs_and_periods_come_back() {
+  # The longest match has 258 bytes, and the farthest is 32768 back.
+  wrong = [1, 2, 3, 4, 257, 258, 259, 32767, 32768, 32769].filter(|period| {
+    piece = from_ints(noise(period, period, 256))
+    times = 33000 / period + 2
+    failures(Bytes.concat(List.range(0, times).map(|_| piece))) != []
+  })
+  assert wrong == []
+}
+
+@test
+fn data_around_the_size_of_a_block_comes_back() {
+  # A block has at most 65535 bytes.
+  noisy = from_ints(noise(7, 65537, 256))
+  few = from_ints(noise(8, 65537, 3))
+  wrong = [65534, 65535, 65536, 65537].filter(|n| {
+    failures(noisy.slice(0, n)) != [] || failures(few.slice(0, n)) != []
+  })
+  assert wrong == []
+}
+
+@test
+fn a_mixture_comes_back() {
+  data = Bytes.concat(
+    [
+      lines(500),
+      from_ints(noise(1, 40000, 256)),
+      filled(0, 70000),
+      lines(500),
+      from_ints(noise(2, 30000, 16)),
+    ],
+  )
+  assert failures(data) == []
+}
+
+@test
+fn no_level_makes_data_much_larger() {
+  data = from_ints(noise(3, 65535, 256))
+  assert LEVELS.map(|level| Lib.compress_raw(data, level).size()) == [65540, 65540, 65540, 65540]
+  assert LEVELS.map(|level| Lib.compress_raw(Bytes.empty(), level).size()) == [5, 2, 2, 2]
+}
+
+@test
+fn a_higher_level_makes_a_smaller_result() {
+  # zlib 1.3.1 makes 14798 bytes with its level 1, 13043 with 6, and 12725 with 9.
+  data = lines(2000)
+  assert LEVELS.map(|level| Lib.compress_raw(data, level).size()) == [77437, 13330, 13039, 12726]
+}

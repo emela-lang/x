@@ -1,0 +1,9 @@
+# Written by `emela pome`. Do not edit.
+version = 1
+
+[[pome]]
+path = "github.com/Allianaab2m/crc-emela"
+version = "v0.1.0"
+commit = "01699f45f7096716856c0026de52e1708bf3f2f5"
+hash = "h1:lu7Jrr99Jm79UIGcuSxYkhSbmESVwsFhd9hK186czvo="
+manifest = "h1:rf0xKqrl/+dQ9EGdb2wSzUUu/GMYL6k2cohgrMH/3jY="

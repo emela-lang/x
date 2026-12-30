@@ -1,0 +1,9 @@
+[pome]
+name = "github.com/emela-lang/x/gzip"
+version = "0.1.0"
+emela = "0.29.2"
+license = "Apache-2.0"
+targets = ["js", "wasm", "native"]
+
+[dependencies]
+"github.com/Allianaab2m/crc-emela" = "v0.1.0"
