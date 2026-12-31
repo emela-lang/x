@@ -117,6 +117,19 @@ fn addresses_of_both_ends_agree() {
 }
 
 @test
+fn a_zero_length_read_consumes_nothing_even_at_eof() {
+  on_both(|| {
+    pair(|conn| conn.write(text("x")), |conn| {
+      assert conn.read_exact(0) == Some(Bytes.empty())
+      assert conn.read_exact(1) == Some(text("x"))
+      assert conn.read_exact(1) == None
+      assert conn.read_exact(0) == Some(Bytes.empty())
+    })
+    ()
+  })
+}
+
+@test
 fn reads_of_every_kind_share_one_buffer() {
   on_both(|| {
     (_, got) = pair(|conn| conn.write(text("line one\r\n0005helloline two\nrest")), |conn| {

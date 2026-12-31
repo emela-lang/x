@@ -91,7 +91,7 @@ TCP はバイトの列を運ぶ．1 回の `write` が数回の `read` に分か
 | 関数 | 動作 |
 |---|---|
 | `conn.read(max)` | 1〜`max` バイトを `Some(Bytes)` で返す |
-| `conn.read_exact(n)` | ちょうど `n` バイトを待って返す |
+| `conn.read_exact(n)` | ちょうど `n` バイトを待って返す．`n` が 0 なら，終端でも読み取らずに `Some(Bytes.empty())` を返す |
 | `conn.read_until(delimiter, max)` | 区切りの `Bytes` までを読み，区切りを除いて返す．区切りの手前は最大 `max` バイト |
 | `conn.read_line(max)` | LF の手前を UTF-8 の `String` として返す．LF の直前の CR は上限に数え，戻り値からは除く |
 | `conn.write(data)` | `Bytes` をすべてホストに渡すまで待つ．相手の受信完了は保証しない |
@@ -100,7 +100,7 @@ TCP はバイトの列を運ぶ．1 回の `write` が数回の `read` に分か
 
 `conn.read_until(Bytes.encode_utf8("END"), 2)` では，区切りの前に 2 バイトまで置ける．`abc` が届くと，この範囲に `END` が始まる可能性がないので，続きや切断を待たずに `LineTooLong` となる．その後も `read_exact(3)` で `abc` を読める．`abE` や `abEN` なら続きが届くまで待ち，`abEND` が揃うと `ab` を返す．`abEN` で相手が送信を終えた場合は `ConnectionClosed` になり，4 バイトとも残る．
 
-- 相手が送信を終え，残りがなければ，どの読み取りも `None` を返す．空行は `Some("")` である．4 バイトを待っている間に 3 バイトで終われば `ConnectionClosed` になる．その 3 バイトは `read_exact(3)` で読める．
+- 相手が送信を終え，残りがなければ，`read_exact(0)` を除く読み取りは `None` を返す．空行は `Some("")` である．4 バイトを待っている間に 3 バイトで終われば `ConnectionClosed` になる．その 3 バイトは `read_exact(3)` で読める．
 - 読み取りの待ち時間は，`with SystemClock { … }` の中で `Task.timeout(1000, || conn.read_line(80))` のように指定できる．外側の `None` は 1 秒の時間切れ，`Some(None)` は受信の終わりである．待っている間に中断しても，届いたバイトは次の読み取りに残る．読み取りが時間切れと同時に終わると，`Task.timeout` は `None` を返し，読んだバイトを捨てることがある．それも残すには，時間を切らずに読むタスクから `Queue` に入れる．
 - 1 本の接続を同時に読めるのは 1 つのタスクだけである．読み取りと書き込みは並行できる．複数の書き込みは順に送る．待ち行列にある書き込みを中断すると取り消す．送信を始めた分は中断後も送信を続けるので，再送すると重複し得る．
 - 相手の読み取りが遅いときは書き込みも待つ．JS は通常 64 KiB 以上を受信するとソケットからの取り込みを止める．`read_exact` や `read_until` がさらに多くを必要とする間は受信を続ける．native は読み取り時にソケットから取り込む．大きなデータを扱うときは，必要な上限を決めるか `read` で分けて読む．
@@ -118,7 +118,7 @@ TCP はバイトの列を運ぶ．1 回の `write` が数回の `read` に分か
 | `InvalidText` | 行が正しい UTF-8 でない．その行は読み取ってある |
 | `TcpFailure(message:)` | 接続先のポートが範囲外，またはその他のホストの失敗 |
 
-`read` の上限，`read_exact` の長さ，`serve` の同時処理数，`backlog` は 1 以上とする．区切りは空にできない．`read_until` と `read_line` の上限，および keep-alive の秒数は 0 以上とする．これらに反すると `panic` になる．
+`read` の上限，`serve` の同時処理数，`backlog` は 1 以上とする．区切りは空にできない．`read_exact` の長さ，`read_until` と `read_line` の上限，および keep-alive の秒数は 0 以上とする．これらに反すると `panic` になる．
 
 ## ネットワークを使わないテスト
 
