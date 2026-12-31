@@ -1,6 +1,6 @@
 [pome]
 name = "github.com/emela-lang/x/tcp"
-version = "0.1.0"
-emela = "0.29.3"
+version = "0.1.1"
+emela = "0.30.0"
 license = "Apache-2.0"
 targets = ["js", "native"]

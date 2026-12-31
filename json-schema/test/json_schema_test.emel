@@ -11,6 +11,9 @@ import Std.Shape.{
   PositionalFields,
   NamedFields,
   Int,
+  UInt8,
+  UInt,
+  UInt64,
   Float,
   String,
   Bytes,
@@ -40,6 +43,13 @@ fn a_value_type_has_no_defs() {
 fn bytes_are_a_string_of_base64() {
   assert schema_text(Bytes)
     == "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"contentEncoding\":\"base64\",\"type\":\"string\"}"
+}
+
+@test
+fn an_unsigned_integer_is_an_integer() {
+  [UInt8, UInt, UInt64].each(|shape| {
+    assert schema_text(shape) == schema_text(Int)
+  })
 }
 
 @test

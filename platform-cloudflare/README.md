@@ -10,7 +10,7 @@ import Std.Http.Response.{Response}
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {
-  with CloudflarePlatform { route(request) }
+  with CloudflarePlatform() { route(request) }
 }
 
 fn route(request: Request) -> Response uses { Console, Env, Kv } { ... }
@@ -24,13 +24,13 @@ npx wrangler dev      # build.command で worker/build.sh が走る
 npx wrangler deploy   # wrangler.toml の KV と D1 の id を本物に替えてから
 ```
 
-`emela` は 0.29.0 以降を PATH に置く（効果の別名 `kv <- Kv` が 0.29.0 から）．
+`emela` は 0.30.0 以降を PATH に置く．
 
 ## 仕組み
 
 - HTTP サービスの入口は std の `Http.serve`（emela の仕様 `[lib.http-service]`）．`@entry(Http.serve)` を付けた fn は，JS では `main.mjs` の default export の `fetch` になり，`wrangler.toml` の `main` はそれを直に指す
 - Workers はリクエストごとに `fetch` を呼び，Emela 側もリクエスト1件を始めから終わりまで走らせる．405，400，500 の応答，送れない Response の判定，error と defect のログは `Http.serve` がやる
-- この Pome が持つのは Cloudflare 固有の handler と layer だけ．アプリは `@entry` の fn の中で `with CloudflarePlatform { ... }` を開く
+- この Pome が持つのは Cloudflare 固有の handler と layer だけ．アプリは `@entry` の fn の中で `with CloudflarePlatform() { ... }` を開く
 - `CloudflarePlatform` は `Std.Platform` から SystemFileSystem と SystemEnv（`process.env`）を抜き，CloudflareEnv（`[vars]` とシークレット），`CloudflareKv(binding: "KV")`，`CloudflareD1(binding: "DB")` を足した layer．別の名前の KV や D1 を使うときは layer の後ろに並べる（`with CloudflarePlatform, CloudflareKv(binding: "SESSIONS") { ... }`）
 - `Kv` effect は x/kv に，`Sql` effect は x/sql にある．アプリと usecase はそれらだけに依存し，テストでは `TestKv`，`TestSql` を使う．Cloudflare を知るのは `@entry` の fn だけになる
 - D1 には途中に処理を挟む transaction がないので，`CloudflareD1` は x/sql の `Transaction` を実装しない．`Sql.transaction` を使う関数と組み合わせると compile error になる．まとめて効かせたい文は `batch` で流す

@@ -36,6 +36,9 @@ import Std.Shape.{
   Ref,
   Named,
   Annotated,
+  UInt8,
+  UInt,
+  UInt64,
 }
 
 const DIALECT: String = "https://json-schema.org/draft/2020-12/schema"
@@ -60,6 +63,9 @@ fn schema(shape: Shape, defs: List[(String, Dynamic)]) -> (Dynamic, List[(String
     Bool                       -> (of_type("boolean"), defs)
     Int                        -> (of_type("integer"), defs)
     Int64                      -> (of_type("integer"), defs)
+    UInt8                      -> (of_type("integer"), defs)
+    UInt                       -> (of_type("integer"), defs)
+    UInt64                     -> (of_type("integer"), defs)
     Float                      -> (of_type("number"), defs)
     String                     -> (of_type("string"), defs)
     Bytes                      -> (bytes(), defs)

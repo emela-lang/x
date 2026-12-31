@@ -11,7 +11,7 @@ import Bun.Sqlite.{BunSqlite, BunSqliteTransaction}
 
 @entry(Http.serve)
 pub fn app(request: Request) -> Response {
-  with Platform, BunSqlite(path: "app.db"), BunSqliteTransaction { route(request) }
+  with Platform(), BunSqlite(path: "app.db"), BunSqliteTransaction() { route(request) }
 }
 ```
 

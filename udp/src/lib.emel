@@ -390,7 +390,7 @@ fn host_describe(code: Int) -> String uses { ProcessHost }
 ## Fails with the error that a host function named by a number: 0 is success and 1 "not yet".
 fn raise_open(code: Int, doing: String, host: String, port: Int) -> ()
   fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
-  uses { External, ProcessHost } {
+  uses { External, ProcessHost, Io } {
   code match {
     0 -> ()
     3 -> fail AddressInUse(host:, port:)
@@ -403,7 +403,7 @@ fn raise_open(code: Int, doing: String, host: String, port: Int) -> ()
 
 fn raise_send(code: Int, size: Int, to: Address) -> ()
   fails InvalidAddress | DatagramTooLarge | PermissionDenied | Unreachable | SocketClosed | UdpFailure
-  uses { External, ProcessHost } {
+  uses { External, ProcessHost, Io } {
   code match {
     0 -> ()
     2 -> fail SocketClosed
@@ -479,7 +479,7 @@ fn validate_send(data: Bytes, to: Address) -> () fails InvalidAddress | Datagram
 
 fn open(registry: Registry, owner: Int64, host: String, port: Int, options: Options) -> Socket
   fails InvalidAddress | AddressInUse | AddressUnavailable | PermissionDenied | UdpFailure
-  uses { Async, External, ProcessHost } {
+  uses { Async, External, ProcessHost, Io } {
   validate_bind(host, port, options)
   slot = host_start_bind(
     registry,
@@ -514,7 +514,7 @@ fn open(registry: Registry, owner: Int64, host: String, port: Int, options: Opti
 
 fn next_datagram(registry: Registry, slot: Int, serial: Int64) -> Datagram
   fails SocketClosed | UdpFailure
-  uses { Async, External, ProcessHost } {
+  uses { Async, External, ProcessHost, Io } {
   host_take(registry, slot, serial) match {
     0 -> Datagram(
       data: host_taken_data(registry),
@@ -524,7 +524,7 @@ fn next_datagram(registry: Registry, slot: Int, serial: Int64) -> Datagram
       host_wait_datagram(registry, slot, serial)
       next_datagram(registry, slot, serial)
     }
-    2 -> fail SocketClosed
+    2    -> fail SocketClosed
     code -> fail UdpFailure(message: "receive failed: #{host_describe(code)}")
   }
 }
@@ -558,29 +558,29 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
 
   release { host_release_registry(self.registry) }
 
-  suspend fn bind(host, port, options, resume) {
-    resume(open(self.registry, self.id, host, port, options))
+  fn bind(host, port, options) {
+    open(self.registry, self.id, host, port, options)
   }
 
-  suspend fn resolve(socket, host, port, resume) {
+  fn resolve(socket, host, port) {
     check_owner(socket, self.id)
     validate_name(host, port)
     name = local_name(socket, host)
     (kind, text) = outcome(host_resolve(self.registry, socket.slot, socket.serial, name))
     kind match {
-      "found"   -> resume(Address(host: normalized(text), port:))
+      "found"   -> Address(host: normalized(text), port:)
       "missing" -> fail HostNotFound(host:)
       "closed"  -> fail SocketClosed
       _         -> fail UdpFailure(message: "resolve failed: #{text}")
     }
   }
 
-  suspend fn receive(socket, resume) {
+  fn receive(socket) {
     check_owner(socket, self.id)
-    resume(next_datagram(self.registry, socket.slot, socket.serial))
+    next_datagram(self.registry, socket.slot, socket.serial)
   }
 
-  suspend fn send(socket, data, to, resume) {
+  fn send(socket, data, to) {
     check_owner(socket, self.id)
     validate_send(data, to)
     now = host_send_now(self.registry, socket.slot, socket.serial, data, to.host, to.port)
@@ -590,21 +590,21 @@ pub handler SystemUdp(registry: Registry, id: Int64): Udp {
       now
     }
     if code != 0 { raise_send(code, Bytes.size(data), to) }
-    resume(())
+    ()
   }
 
-  suspend fn lost(socket, resume) {
+  fn lost(socket) {
     check_owner(socket, self.id)
     count = host_lost(self.registry, socket.slot, socket.serial)
     if count == -1 { fail SocketClosed }
     exact = count >= 0 && count < 2_147_483_647 && host_counts_losses()
-    resume(Losses(count: Int.max(0, count), exact:))
+    Losses(count: Int.max(0, count), exact:)
   }
 
-  suspend fn close(socket, resume) {
+  fn close(socket) {
     check_owner(socket, self.id)
     host_close(self.registry, socket.slot, socket.serial)
-    resume(())
+    ()
   }
 }
 
@@ -687,7 +687,7 @@ fn with_test_network_from[A, E, R](
   uses { Async, R } {
   empty = Network(places: Map.empty(), held: Map.empty(), sent:, opened: 0, waiting: 0, version: 0)
   (value, _) = State.run(empty, || {
-    with changes = Queue(capacity: 1_000_000) {
+    with Pauses, changes = Queue(capacity: 1_000_000) {
       with TestUdp(changes:, fate:) { body() }
     }
   })
@@ -717,20 +717,25 @@ fn version() -> Int uses { State[Network] } {
   network.get().version
 }
 
-## Lets an interruption of this fiber take effect now.
-fn checkpoint() -> () uses { Async } {
-  with passed = Queue(capacity: 1) {
-    _ = passed.try_offer(())
-    passed.take() escape {
-      QueueClosed -> ()
-    }
-  }
+# An operation that never waits. `with_test_network` provides it, outside the functions that call it:
+# code that needs nothing from outside runs to its end before an interruption takes effect.
+effect Pausing { suspend fn pause() -> () }
+
+handler Pauses: Pausing {
+  fn pause() { () }
+}
+
+## Lets an interruption of this fiber take effect now. A `take` of a Queue that has a value does not:
+## it returns the value first.
+fn checkpoint() -> () uses { Pausing } {
+  pausing <- Pausing
+  pausing.pause()
 }
 
 ## Waits until the network is no longer at the version `seen`, which the caller read together with
 ## what it found missing. Each waiting fiber takes one value, and `changed` puts one for each, so
 ## all of them look again.
-fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Network], Async } {
+fn wait_change(changes: use Queue[()], seen: Int) -> () uses { State[Network], Pausing, Async } {
   with _waiting = Waiting() {
     # The call of this function may switch to another fiber, whose change found nobody waiting.
     if version() == seen {
@@ -991,7 +996,7 @@ fn pass(n: Network, to: Address, datagram: Datagram, fate: Fate) -> Network {
 
 fn next_arrived(changes: use Queue[()], socket: Socket) -> Datagram
   fails SocketClosed
-  uses { State[Network], Async } {
+  uses { State[Network], Pausing, Async } {
   seen = version()
   place_of(socket) match {
     None -> fail SocketClosed
@@ -1038,7 +1043,7 @@ fn free_port(n: Network, host: String) -> Int fails AddressInUse {
 handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
   init(changes: use Queue[()], fate: fn(Passing) -> Fate) { Self(changes:, fate:) }
 
-  suspend fn bind(host, port, options, resume) {
+  fn bind(host, port, options) {
     network <- State[Network]
     n = network.get()
     host = if host == "localhost" { "127.0.0.1" } else { host }
@@ -1054,26 +1059,26 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     socket = Socket(owner: 0, slot: Int64.to_int(n.opened), serial: n.opened, bound:, granted:)
     network.set(Network(opened: n.opened + 1, ..n))
     put(Place(socket:, six:, options:, ready: [], arrived: [], size: 0, lost: 0))
-    resume(socket)
+    socket
   }
 
-  suspend fn resolve(socket, host, port, resume) {
+  fn resolve(socket, host, port) {
     check_owner(socket, 0)
     validate_name(host, port)
     place = place_of(socket) |> Option.or_fail(SocketClosed)
     name = local_name(socket, host)
     if is_numeric(name) && (place.six || is_ipv4(name)) {
-      resume(Address(host: normalized(name), port:))
+      Address(host: normalized(name), port:)
     } else {
       fail HostNotFound(host:)
     }
   }
 
-  suspend fn receive(socket, resume) {
-    resume(next_arrived(self.changes, socket))
+  fn receive(socket) {
+    next_arrived(self.changes, socket)
   }
 
-  suspend fn send(socket, data, to, resume) {
+  fn send(socket, data, to) {
     network <- State[Network]
     check_owner(socket, 0)
     validate_send(data, to)
@@ -1107,23 +1112,23 @@ handler TestUdp(changes: use Queue[()], fate: fn(Passing) -> Fate): Udp {
     delivery = if is_group(to.host) && !place.options.multicast_loopback { Lost } else { chosen }
     network.update(|n| pass(n, to, Datagram(data:, from:), delivery))
     changed(self.changes)
-    resume(())
+    ()
   }
 
-  suspend fn lost(socket, resume) {
+  fn lost(socket) {
     place_of(socket) match {
-      Some(place) -> resume(Losses(count: place.lost, exact: place.lost < 2_147_483_647))
+      Some(place) -> Losses(count: place.lost, exact: place.lost < 2_147_483_647)
       None        -> fail SocketClosed
     }
   }
 
-  suspend fn close(socket, resume) {
+  fn close(socket) {
     network <- State[Network]
     if is_open(socket) {
       network.update(|n| Network(places: n.places.remove(socket.serial), ..n))
       changed(self.changes)
     }
-    resume(())
+    ()
   }
 }
 

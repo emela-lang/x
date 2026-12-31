@@ -3,7 +3,6 @@
 import Std.Bytes.{Bytes}
 import Std.Cause.{Cause}
 import Std.Clock.{Clock, SystemClock, TestClock}
-import Std.Deferred.{Deferred}
 import Std.Exit.{Failure, Success}
 import Std.Instant.{Instant}
 import Std.Queue.{Queue, QueueClosed}
@@ -13,6 +12,11 @@ import Lib
 import Lib.{Connection, ConnectionClosed, HostNotFound, TcpFailure, TcpStream}
 
 error Silent(peer: String) derive Show
+
+# Waits until `signal` is closed. Any number of tasks can wait for it, before and after.
+fn wait_for(signal: use Queue[()]) -> () uses { Async } {
+  signal.take() escape { QueueClosed -> () }
+}
 
 fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
 
@@ -118,20 +122,20 @@ fn a_test_listener_avoids_fixed_ports_and_matches_the_right_ip_family() {
 
 @test
 fn serve_closes_before_reporting_a_failure() {
-  with SystemClock, reporting = Deferred(), done = Deferred() {
+  with SystemClock, reporting = Queue[()](capacity: 1), done = Queue[()](capacity: 1) {
     Lib.with_test_network(1, || {
       listener = Lib.listen("localhost", 7000)
       client = Lib.connect("localhost", 7000)
       (_, end) = Task.both(
         || listener.serve(1, |_| panic("bad request"), |conn, _| {
           assert conn.peer() == client.local()
-          reporting.complete(())
-          done.await()
+          reporting.close()
+          wait_for(done)
         }),
         || {
-          reporting.await()
+          wait_for(reporting)
           end = Task.timeout(100, || client.read(1))
-          done.complete(())
+          done.close()
           listener.stop()
           end
         },
@@ -312,7 +316,7 @@ fn taken_once[A, E, R](
   fails E | QueueClosed
   uses { Clock, Async, R } {
   with begun = Queue(capacity: 1), taken = Queue(capacity: 1) {
-    with tasks = Task.Group() {
+    with tasks = Task.Tasks() {
       tasks.start(|| {
         _ = begun.try_offer(())
         # An interrupted task does not get past `offer`.

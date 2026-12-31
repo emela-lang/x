@@ -12,7 +12,7 @@
 #
 # @entry(Http.serve)
 # pub fn app(request: Request) -> Response {
-#   with CloudflarePlatform { route(request) }
+#   with CloudflarePlatform() { route(request) }
 # }
 # ```
 

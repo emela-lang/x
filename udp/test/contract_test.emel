@@ -548,7 +548,7 @@ fn interrupting_a_receiver_leaves_other_receivers_waiting() {
   on_both(|| {
     clock <- Clock
     Lib.with_socket("127.0.0.1", 0, Lib.options(), |sock| {
-      with tasks = Task.Group() {
+      with tasks = Task.Tasks() {
         first = tasks.start(|| Task.timeout(10, || sock.receive()))
         second = tasks.start(|| Task.timeout(2000, || sock.receive().data))
         assert first.join() == None

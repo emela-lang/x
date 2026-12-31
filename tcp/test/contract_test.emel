@@ -3,7 +3,7 @@
 import Std.Bytes.{Bytes}
 import Std.Cause.{Cause}
 import Std.Clock.{Clock, SystemClock}
-import Std.Deferred.{Deferred}
+import Std.Queue.{Queue, QueueClosed}
 import Std.Exit.{Failure, Success}
 import Std.State.{State}
 import Std.Task.{Task}
@@ -25,6 +25,11 @@ import Lib.{
 }
 
 error NotAccepted
+
+# Waits until `signal` is closed. Any number of tasks can wait for it, before and after.
+fn wait_for(signal: use Queue[()]) -> () uses { Async } {
+  signal.take() escape { QueueClosed -> () }
+}
 
 fn text(s: String) -> Bytes { Bytes.encode_utf8(s) }
 
@@ -401,14 +406,14 @@ fn a_write_waits_for_a_peer_that_does_not_read() {
     clock <- Clock
     # More than the buffers of both ends hold.
     large = repeat("0123456789abcdef", 1_000_000)
-    with given_up = Deferred() {
+    with given_up = Queue[()](capacity: 1) {
       pair(
         |conn| {
           assert Task.timeout(50, || conn.write(large)) == None
           # The interrupted write goes on in the background, whole. The next one has not begun, and
           # leaves the line.
           assert Task.timeout(50, || conn.write(text("never"))) == None
-          with group = Task.Group() {
+          with group = Task.Tasks() {
             last = group.start(|| conn.write(text("end")))
             clock.sleep(5)
             ending = group.start(|| conn.finish())
@@ -423,7 +428,7 @@ fn a_write_waits_for_a_peer_that_does_not_read() {
             })
             again = group.start(|| conn.finish())
             clock.sleep(5)
-            given_up.complete(())
+            given_up.close()
             last.join()
             ending.join()
             assert too_late.join()
@@ -431,7 +436,7 @@ fn a_write_waits_for_a_peer_that_does_not_read() {
           }
         },
         |conn| {
-          given_up.await()
+          wait_for(given_up)
           assert conn.read_exact(16_000_000) == Some(large)
           assert conn.read_exact(3) == Some(text("end"))
           assert conn.read(1) == None
@@ -603,17 +608,17 @@ fn localhost_tries_both_families_in_order() {
 fn delimiters_cross_writes_and_overflow_takes_nothing() {
   on_both(|| {
     delimiter = text("END")
-    with seen = Deferred() {
+    with seen = Queue[()](capacity: 1) {
       pair(
         |sender| {
           sender.write(text("abcEN"))
-          seen.await()
+          wait_for(seen)
           sender.write(text("DENDlongEND"))
           sender.write(Bytes.hex("ff0a0a"))
         },
         |reader| {
           assert Task.timeout(15, || reader.read_until(delimiter, 2_147_483_647)) == None
-          seen.complete(())
+          seen.close()
           assert reader.read_until(delimiter, 3) == Some(text("abc"))
           assert reader.read_until(delimiter, 0) == Some(Bytes.empty())
           long = reader.read_until(delimiter, 3) escape {

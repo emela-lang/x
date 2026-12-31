@@ -1,13 +1,13 @@
 [pome]
 name = "github.com/emela-lang/x/platform-bun"
-version = "0.3.2"
-emela = "0.29.0"
+version = "0.3.3"
+emela = "0.30.0"
 license = "Apache-2.0"
 module = "Bun"
 targets = ["js"]
 
 [dependencies]
-"github.com/emela-lang/x/sql" = "v0.5.2"
+"github.com/emela-lang/x/sql" = "v0.5.3"
 
 [replace]
 "github.com/emela-lang/x/sql" = { path = "../sql" }

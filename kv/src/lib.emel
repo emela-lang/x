@@ -39,18 +39,18 @@ pub effect Kv {
 ##
 ## Every operation takes effect at once and never suspends.
 pub handler TestKv: Kv {
-  suspend fn get(key, resume) {
+  fn get(key) {
     state <- State[Map[String, String]]
-    resume(state.get().get(key))
+    state.get().get(key)
   }
-  suspend fn put(key, value, resume) {
+  fn put(key, value) {
     state <- State[Map[String, String]]
     state.update(|m| m.insert(key, value))
-    resume(())
+    ()
   }
-  suspend fn delete(key, resume) {
+  fn delete(key) {
     state <- State[Map[String, String]]
     state.update(|m| m.remove(key))
-    resume(())
+    ()
   }
 }
