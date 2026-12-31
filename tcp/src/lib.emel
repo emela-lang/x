@@ -203,12 +203,13 @@ pub fn read(conn: Connection, max: Int) -> Option[Bytes]
   tcp.read(conn, 1, max)
 }
 
-## Exactly `n` bytes, or `None` when the peer has finished and nothing is left. `n` is at least 1.
+## Exactly `n` bytes. For zero, returns `Some(Bytes.empty())` without reading the stream.
+## For positive `n`, returns `None` when the peer has finished and nothing is left.
 pub fn read_exact(conn: Connection, n: Int) -> Option[Bytes]
   fails ConnectionClosed | TcpFailure
   uses { TcpStream } {
   tcp <- TcpStream
-  tcp.read(conn, n, n)
+  if n == 0 { Some(Bytes.empty()) } else { tcp.read(conn, n, n) }
 }
 
 ## `TcpStream.read_until`.
