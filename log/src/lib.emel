@@ -1,0 +1,328 @@
+# Logs with named values, for the records of a server and for debugging on a terminal.
+#
+# ```emela
+# import Log
+# import Log.{Logger, field}
+#
+# fn loaded(rows: Int) -> () uses { Logger } {
+#   Log.info("loaded", [field("rows", rows)])
+# }
+# ```
+#
+# The code that logs does not change with the use: ConsoleLogger chooses the format and the lowest
+# level. In an HTTP service, put `request` around the work of each request. Fields gives every entry
+# written inside a with the same fields, and in a test TestLogger keeps the entries.
+
+import Std.Cause.{Cause}
+import Std.Clock.{Clock}
+import Std.Console.{Console}
+import Std.Dynamic.{Dynamic, Encode, Text}
+import Std.Http.Request
+import Std.Http.Request.{Request}
+import Std.Http.Response.{Response}
+import Std.Exit
+import Std.Exit.{Success, Failure}
+import Std.Instant
+import Std.Instant.{Instant}
+import Std.Json
+import Std.Random.{Random}
+import Std.State.{State}
+
+## How serious an entry is, in increasing order.
+pub enum Level {
+  Debug
+  Info
+  Warn
+  Error
+}
+  derive Eq, Ord, Show
+
+## How ConsoleLogger writes an entry. Each is one line.
+pub enum Format {
+  ## A JSON object on standard output, for a program that collects logs.
+  JsonLines
+  ## The time, the level, the message and `name=value` on standard error, for a person.
+  Terminal
+}
+  derive Eq, Show
+
+## A named value of an entry, made by `field`. ConsoleLogger leaves it out if `value` is None.
+pub type Field(name: String, value: Option[Dynamic]) derive Eq
+
+## What one call records. `fields` starts with those of the Fields around the call, the outermost
+## first.
+pub type Entry(level: Level, message: String, fields: List[Field]) derive Eq, Show
+
+## Takes the entries. `debug`, `info`, `warn` and `err` write to it.
+pub effect Logger {
+  ## Records one entry.
+  fn write(entry: Entry) -> ()
+}
+
+## `value` under `name`, encoded as Encode writes a field of an object: None leaves it out.
+pub fn field[A: Encode](name: String, value: A) -> Field {
+  Field(name:, value: Encode.to_field(value))
+}
+
+## Records a detail that helps debugging.
+pub fn debug(message: String, fields: List[Field]) -> () uses { Logger } {
+  put(Debug, message, fields)
+}
+
+## Records a normal event.
+pub fn info(message: String, fields: List[Field]) -> () uses { Logger } {
+  put(Info, message, fields)
+}
+
+## Records something unexpected that the program went on after.
+pub fn warn(message: String, fields: List[Field]) -> () uses { Logger } {
+  put(Warn, message, fields)
+}
+
+## Records a failure. Not named `error`, a reserved word.
+pub fn err(message: String, fields: List[Field]) -> () uses { Logger } {
+  put(Error, message, fields)
+}
+
+fn put(level: Level, message: String, fields: List[Field]) -> () uses { Logger } {
+  logger <- Logger
+  logger.write(Entry(level:, message:, fields:))
+}
+
+## Writes each entry of level `min` or above as one line, with the current time in UTC.
+##
+## When a name repeats, the last value that is not None is kept. In JsonLines, a field named `time`,
+## `level` or `message` is written as `fields.time`, `fields.level` or `fields.message`, so no key
+## repeats. In Terminal, the name or the text of a field is quoted as in JSON if it is empty or has a
+## space, `"`, `=` or a control character, and the message if it has a control character, so that no
+## control character reaches the terminal.
+pub dyn handler ConsoleLogger(format: Format, min: Level) -> Logger {
+  with clock = Clock, out = Console {
+    provide {
+      fn write(entry) {
+        if entry.level >= min {
+          format match {
+            JsonLines -> out.print_line(json_line(clock.now(), entry))
+            Terminal  -> out.print_error_line(terminal_line(clock.now(), entry))
+          }
+        }
+      }
+    }
+  }
+}
+
+## Puts `fields` before those of every entry written inside, and passes it to the Logger outside:
+##
+## ```emela
+## with Fields([field("job", "import")]) {
+##   Log.info("started", []) # started  job=import
+## }
+## ```
+##
+## The Logger outside has to come from an outer with: a Fields in the same with would replace it.
+pub dyn handler Fields(fields: List[Field]) -> Logger {
+  with outer = Logger {
+    provide {
+      fn write(entry) { outer.write(Entry(fields: fields.append(entry.fields), ..entry)) }
+    }
+  }
+}
+
+## The test handler. It adds every entry to `entries` as it was written, whatever its level:
+##
+## ```emela
+## with entries = State([]) {
+##   with TestLogger(entries:) { Log.info("loaded", [field("rows", 3)]) }
+##   assert entries.get() == [Entry(Info, "loaded", [field("rows", 3)])]
+## }
+## ```
+pub dyn handler TestLogger(entries: use State[List[Entry]]) -> Logger {
+  provide {
+    fn write(entry) { entries.update(|all| all.append([entry])) }
+  }
+}
+
+fn level_name(level: Level) -> String {
+  level match {
+    Debug -> "debug"
+    Info  -> "info"
+    Warn  -> "warn"
+    Error -> "error"
+  }
+}
+
+# As `field` is called, so that a failed assertion is readable.
+impl Field: Show {
+  fn show(self) {
+    value = self.value.map(Json.to_string).or("None")
+    "field(#{Json.to_string(Text(self.name))}, #{value})"
+  }
+}
+
+fn json_name(name: String) -> String {
+  if name == "time" || name == "level" || name == "message" { "fields.#{name}" } else { name }
+}
+
+# Visit the last value first, but keep its position in the line.
+fn present(fields: List[Field], format: Format) -> List[(String, Dynamic)] {
+  fields.reverse().fold(from: [], f: |pairs, item| {
+    item.value match {
+      None -> pairs
+      Some(value) -> {
+        name = if format == JsonLines { json_name(item.name) } else { item.name }
+        if pairs.any(|(key, _)| key == name) { pairs } else { [(name, value), ..pairs] }
+      }
+    }
+  })
+}
+
+fn json_line(time: Instant, entry: Entry) -> String {
+  head = [
+    ("time", Text(Instant.to_string(time))),
+    ("level", Text(level_name(entry.level))),
+    ("message", Text(entry.message)),
+  ]
+  pairs = head.append(present(entry.fields, JsonLines)).map(|(name, value)| {
+    "#{Json.to_string(Text(name))}:#{Json.to_string(value)}"
+  })
+  "{#{pairs.join(",")}}"
+}
+
+fn control(c: Int) -> Bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
+
+fn plain(value: Dynamic) -> String {
+  value match {
+    Text(s) where s != ""
+      && !s.code_points().any(|c| control(c) || c == 0x20 || c == 0x22 || c == 0x3D) -> s
+    _ -> Json.to_string(value)
+  }
+}
+
+fn digit(n: Int) -> String {
+  String.from_code_point(if n < 10 { 48 + n } else { 87 + n }).or("0")
+}
+
+# `Json.to_string` keeps U+007F to U+009F as they are, and a terminal may act on them.
+fn escape_controls(line: String) -> String {
+  points = line.code_points()
+  if !points.any(control) {
+    line
+  } else {
+    points.map(|c| {
+      if control(c) {
+        "\\u00#{digit(c / 16)}#{digit(c % 16)}"
+      } else {
+        String.from_code_point(c).or("")
+      }
+    }).join("")
+  }
+}
+
+fn terminal_line(time: Instant, entry: Entry) -> String {
+  clock = Instant.to_string(time).split("T").drop(1).join("").split("Z").join("")
+  level = entry.level match {
+    Debug -> "DEBUG"
+    Info  -> "INFO "
+    Warn  -> "WARN "
+    Error -> "ERROR"
+  }
+  message = if entry.message.code_points().any(control) {
+    Json.to_string(Text(entry.message))
+  } else {
+    entry.message
+  }
+  pairs = present(entry.fields, Terminal).map(
+    |(name, value)| "#{plain(Text(name))}=#{plain(value)}",
+  )
+  tail = if pairs == [] { "" } else { "  #{pairs.join(" ")}" }
+  escape_controls("#{clock} #{level} #{message}#{tail}")
+}
+
+fn hex(n: Int) -> String {
+  [28, 24, 20, 16, 12, 8, 4, 0].map(|by| digit(n.shift_right_unsigned(by).bit_and(15))).join("")
+}
+
+fn valid_id(id: String) -> Bool {
+  points = id.code_points()
+  id != "" && points.length() <= 128 && points.all(|c| c >= 0x21 && c <= 0x7E)
+}
+
+fn request_id(req: Request) -> String uses { Random } {
+  Request.header(req, "x-request-id") match {
+    Some(id) where valid_id(id) -> id
+    _ -> {
+      random <- Random
+      high = hex(random.int())
+      high.append(hex(random.int()))
+    }
+  }
+}
+
+enum Outcome { Interrupted, Returned(Int), Failed(String) }
+
+effect Completion { fn finish(outcome: Outcome) -> () }
+
+# Records the request when its with ends. Exit.attempt does not receive an interruption, but release
+# runs after one too, and then `finish` has not been called.
+dyn handler RequestLog(req: Request) -> Completion {
+  clock <- Clock
+  start = clock.now()
+  with result = State(Interrupted) {
+    provide {
+      fn finish(outcome) { result.set(outcome) }
+      release {
+        elapsed = clock.now().since(start).to_milliseconds()
+        ms = field("ms", if elapsed < 0 { 0 } else { elapsed })
+        method = field("method", inspect(req.method).to_ascii_uppercase())
+        path = field("path", Request.path(req))
+        result.get() match {
+          Interrupted   -> warn("request interrupted", [method, path, ms])
+          Returned(status) -> put(
+            if status >= 500 { Error } else { Info },
+            "request",
+            [method, path, field("status", status), ms],
+          )
+          Failed(cause) -> err("request failed", [method, path, field("cause", cause), ms])
+        }
+      }
+    }
+  }
+}
+
+# The Show of an error may panic. The caller must still get the error, not that defect.
+fn describe[E](cause: Cause[E]) -> String {
+  Exit.attempt(|| cause.to_string()) match {
+    Success(text) -> text
+    Failure(_)    -> "error: its Show failed"
+  }
+}
+
+## Runs `f` for `req` and records how it ended as one entry:
+##
+## - `request` with the `status`, an Error from 500 up and otherwise an Info
+## - `request failed` with the `cause` of an error or a defect, an Error
+## - `request interrupted`, a Warn
+##
+## Each also has the `method`, the `path` without the query, and the milliseconds it took (`ms`). The
+## response, the error or the defect of `f` is passed on as it is.
+##
+## This entry and all that `f` writes have a `request_id`: the header `x-request-id` if it is 1 to 128
+## visible ASCII characters, otherwise 16 random hexadecimal digits. A field of that name that `f` adds
+## to an entry takes its place there.
+pub fn request[E, R](req: Request, f: fn() -> Response fails E uses { Logger, R }) -> Response
+  fails E
+  uses { Logger, Clock, Random, R } {
+  with Fields([field("request_id", request_id(req))]), RequestLog(req) {
+    completion <- Completion
+    Exit.attempt(f) match {
+      Success(res) -> {
+        completion.finish(Returned(res.status))
+        res
+      }
+      Failure(cause) -> {
+        completion.finish(Failed(describe(cause)))
+        cause.raise()
+      }
+    }
+  }
+}
