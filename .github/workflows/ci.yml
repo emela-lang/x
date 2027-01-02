@@ -118,3 +118,20 @@ jobs:
               exit 1
             fi
           done
+
+  # main の必須チェックに指定する job．test の名前は変わった Pome ごとに違い，必須に指定できないので，
+  # 結果をここにまとめる．変わった Pome がなければ test は skipped になり，それは通す．
+  # always() がないと，test が落ちたときにこの job が skipped になり，必須チェックを通ってしまう．
+  tests:
+    needs: [pomes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results
+        env:
+          POMES: ${{ needs.pomes.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "pomes: $POMES, test: $TEST"
+          [ "$POMES" = success ]
+          [ "$TEST" = success ] || [ "$TEST" = skipped ]
