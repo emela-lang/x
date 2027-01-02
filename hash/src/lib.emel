@@ -1,4 +1,4 @@
-# Hash functions and HMAC over Bytes, as pure functions.
+# Hash functions, HMAC and HKDF over Bytes, as pure functions.
 #
 # ```emela
 # import Std.Bytes.{Bytes}
@@ -60,6 +60,36 @@ pub fn hmac_sha256(key: Bytes, message: Bytes) -> Bytes {
 ## hashed first.
 pub fn hmac_sha512(key: Bytes, message: Bytes) -> Bytes {
   Hmac.mac(Sha512.hash, 128, key, message)
+}
+
+## Extract a 32-byte pseudorandom key from the input keying material `ikm` (RFC 5869, 2.2).
+## When there is no salt, pass `Bytes.empty()`. HMAC pads it to the same key as 32 zero bytes.
+pub fn hkdf_extract_sha256(salt: Bytes, ikm: Bytes) -> Bytes {
+  hmac_sha256(salt, ikm)
+}
+
+## Derive `length` bytes for the context `info` from a pseudorandom key `prk` (RFC 5869, 2.3).
+## `prk` is usually the result of `hkdf_extract_sha256`. Pass `Bytes.empty()` for no context.
+## Returns `None` for a key shorter than 32 bytes or a length outside 0 to 8160 (255 blocks).
+pub fn hkdf_expand_sha256(prk: Bytes, info: Bytes, length: Int) -> Option[Bytes] {
+  if prk.size() < 32 || length < 0 || length > 255 * 32 {
+    None
+  } else {
+    Some(hkdf_blocks(prk, info, length, 1, []))
+  }
+}
+
+# The newest block comes first. Feed the whole previous block into HMAC and
+# truncate only the last output block. The counter fits in one byte.
+fn hkdf_blocks(prk: Bytes, info: Bytes, left: Int, counter: Int, blocks: List[Bytes]) -> Bytes {
+  if left == 0 {
+    Bytes.concat(blocks.reverse())
+  } else {
+    previous = blocks.head().or(Bytes.empty())
+    block = hmac_sha256(prk, Bytes.concat([previous, info, Word.to_bytes([counter])]))
+    take = Int.min(left, 32)
+    hkdf_blocks(prk, info, left - take, counter + 1, [block.slice(0, take), ..blocks])
+  }
 }
 
 ## Whether `mac` is the HMAC-SHA256 of `message` under `key`. The two are compared with
