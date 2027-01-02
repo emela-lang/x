@@ -1,0 +1,364 @@
+import Lib
+import Lib.{
+  ConsoleLogger,
+  Debug,
+  Entry,
+  Error,
+  Fields,
+  Format,
+  Info,
+  JsonLines,
+  Level,
+  Logger,
+  Terminal,
+  TestLogger,
+  Warn,
+  field,
+}
+import Std.Cause.{Die}
+import Std.Clock.{Clock, TestClock}
+import Std.Console.{Console}
+import Std.Dynamic.{Encode}
+import Std.Exit.{Failure, Success}
+import Std.Http.Request.{Get, Post, Request}
+import Std.Http.Response.{Response}
+import Std.Instant.{Instant}
+import Std.Random.{Random}
+import Std.State.{State}
+import Std.Task
+
+enum Line { Stdout(String), Stderr(String) } derive Eq
+
+# Unlike TestConsole of std, keeps the lines of standard error too.
+dyn handler Capture(lines: use State[List[Line]]) -> Console {
+  provide {
+    fn print_line(text) { lines.update(|all| all.append([Stdout(text)])) }
+    fn print_error_line(text) { lines.update(|all| all.append([Stderr(text)])) }
+  }
+}
+
+dyn handler FixedRandom() -> Random {
+  with nums = State([-2, 0xabc]) {
+    provide {
+      fn int() {
+        nums.get() match {
+          [n, ..rest] -> {
+            nums.set(rest)
+            n
+          }
+          [] -> panic("unexpected random draw")
+        }
+      }
+      fn float() { panic("unexpected random draw") }
+    }
+  }
+}
+
+fn at(ms: Int) -> Instant { Instant.from_unix_milliseconds(Int64.from_int(ms)) }
+
+fn capture(
+  format: Format,
+  min: Level,
+  f: fn() -> () uses { Logger, Clock, Random, State[Instant] },
+) -> List[Line] {
+  with lines = State([]) {
+    with State(at(0)), TestClock, FixedRandom(), Capture(lines:), ConsoleLogger(format:, min:) {
+      f()
+    }
+    lines.get()
+  }
+}
+
+fn levels(min: Level) -> List[Line] {
+  capture(JsonLines, min, || {
+    Lib.debug("a", [])
+    Lib.info("b", [])
+    Lib.warn("c", [])
+    Lib.err("d", [])
+  })
+}
+
+@test
+fn minimum_includes_its_own_level() {
+  a = Stdout("{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"debug\",\"message\":\"a\"}")
+  b = Stdout("{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"b\"}")
+  c = Stdout("{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"warn\",\"message\":\"c\"}")
+  d = Stdout("{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"error\",\"message\":\"d\"}")
+  assert levels(Debug) == [a, b, c, d]
+  assert levels(Info) == [b, c, d]
+  assert levels(Warn) == [c, d]
+  assert levels(Error) == [d]
+}
+
+fn missing() -> Option[String] { None }
+
+type User(name: String, email: Option[String], age: Int) derive Encode
+
+@test
+fn values_keep_their_json_types() {
+  lines = capture(JsonLines, Debug, || {
+    Lib.info(
+      "日本語😀\n",
+      [
+        field("a\"\n", "x\"\ny"),
+        field("absent", missing()),
+        field("ok", True),
+        field("rows", [[1, 2], [3]]),
+        field("user", User(name: "a", email: None, age: 3)),
+      ],
+    )
+  })
+  assert lines
+    == [
+      Stdout(
+        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"日本語😀\\n\",\"a\\\"\\n\":\"x\\\"\\ny\",\"ok\":true,\"rows\":[[1,2],[3]],\"user\":{\"age\":3,\"name\":\"a\"}}",
+      ),
+    ]
+}
+
+fn reserved() -> () uses { Logger } {
+  Lib.info("a", [field("time", 1), field("level", 2), field("message", 3), field("fields.time", 4)])
+}
+
+@test
+fn json_renames_reserved_names_and_never_repeats_a_key() {
+  assert capture(JsonLines, Debug, reserved)
+    == [
+      Stdout(
+        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"a\",\"fields.level\":2,\"fields.message\":3,\"fields.time\":4}",
+      ),
+    ]
+  assert capture(Terminal, Debug, reserved)
+    == [Stderr("00:00:00.000 INFO  a  time=1 level=2 message=3 fields.time=4")]
+}
+
+fn nested() -> () uses { Logger } {
+  with Fields([field("x", 0), field("user", "a"), field("y", 0)]) {
+    with Fields([field("x", 1), field("z", 2)]) {
+      Lib.warn("a", [field("y", 3), field("user", missing()), field("z", 4)])
+    }
+  }
+}
+
+@test
+fn last_present_value_keeps_its_place() {
+  assert capture(Terminal, Debug, nested) == [Stderr("00:00:00.000 WARN  a  user=a x=1 y=3 z=4")]
+  assert capture(JsonLines, Debug, nested)
+    == [
+      Stdout(
+        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"warn\",\"message\":\"a\",\"user\":\"a\",\"x\":1,\"y\":3,\"z\":4}",
+      ),
+    ]
+}
+
+@test
+fn terminal_quotes_only_when_needed() {
+  lines = capture(Terminal, Debug, || {
+    Lib.debug("x = \"a\"", [])
+    Lib.info(
+      "a",
+      [
+        field("a b", ""),
+        field("=", "a=b"),
+        field("", "\""),
+        field("語", "😀"),
+        field("a", "b　c"),
+        field("b", [True]),
+      ],
+    )
+    Lib.err("bad\n\u{9b}", [field("\u{1b}", "\u{7f}"), field("x", ["\u{9f}"])])
+  })
+  assert lines
+    == [
+      Stderr("00:00:00.000 DEBUG x = \"a\""),
+      Stderr(
+        "00:00:00.000 INFO  a  \"a b\"=\"\" \"=\"=\"a=b\" \"\"=\"\\\"\" 語=😀 a=b　c b=[true]",
+      ),
+      Stderr("00:00:00.000 ERROR \"bad\\n\\u009b\"  \"\\u001b\"=\"\\u007f\" x=[\"\\u009f\"]"),
+    ]
+}
+
+@test
+fn test_logger_keeps_entries_before_formatting() {
+  assert inspect(field("rows", 3)) == "field(\"rows\", 3)"
+  assert inspect(field("user", missing())) == "field(\"user\", None)"
+  with entries = State([]) {
+    with TestLogger(entries:) {
+      Lib.info("a", [field("rows", 3)])
+      Lib.warn("b", [])
+    }
+    assert entries.get()
+      == [
+        Entry(level: Info, message: "a", fields: [field("rows", 3)]),
+        Entry(level: Warn, message: "b", fields: []),
+      ]
+  }
+}
+
+fn req(id: String) -> Request {
+  Request.new(Get, "/items?token=secret").add_header("X-Request-Id", id)
+}
+
+@test
+fn response_and_elapsed_time() {
+  lines = capture(Terminal, Debug, || {
+    res = Lib.request(req("a"), || {
+      clock <- Clock
+      clock.sleep(12)
+      Lib.info("loaded", [])
+      Response.new(499, "ok")
+    })
+    assert res.body == "ok"
+    assert res.status == 499
+    _ = Lib.request(req("b"), || {
+      time <- State[Instant]
+      time.set(at(0))
+      Response.new(500, "")
+    })
+  })
+  assert lines
+    == [
+      Stderr("00:00:00.012 INFO  loaded  request_id=a"),
+      Stderr("00:00:00.012 INFO  request  request_id=a method=GET path=/items status=499 ms=12"),
+      Stderr("00:00:00.000 ERROR request  request_id=b method=GET path=/items status=500 ms=0"),
+    ]
+}
+
+error Missing(id: Int) derive Show
+
+@test
+fn original_error_reaches_the_caller() {
+  lines = capture(Terminal, Debug, || {
+    res = Lib.request(req("a"), || fail Missing(id: 7)) escape {
+      Missing(id:) -> Response.new(404, inspect(id))
+    }
+    assert res.body == "7"
+  })
+  assert lines
+    == [
+      Stderr(
+        "00:00:00.000 ERROR request failed  request_id=a method=GET path=/items cause=\"error: Missing(id: 7)\" ms=0",
+      ),
+    ]
+}
+
+error Broken
+
+impl Broken: Show {
+  fn show(self) { panic("oops") }
+}
+
+@test
+fn error_reaches_the_caller_even_if_its_show_panics() {
+  lines = capture(Terminal, Debug, || {
+    res = Lib.request(req("a"), || fail Broken) escape { Broken -> Response.new(404, "broken") }
+    assert res.body == "broken"
+  })
+  assert lines
+    == [
+      Stderr(
+        "00:00:00.000 ERROR request failed  request_id=a method=GET path=/items cause=\"error: its Show failed\" ms=0",
+      ),
+    ]
+}
+
+@test
+fn original_defect_reaches_the_caller() {
+  lines = capture(Terminal, Debug, || {
+    Exit.attempt(|| Lib.request(req("a"), || panic("oops"))) match {
+      Success(_) -> panic("expected a defect")
+      Failure(cause) -> {
+        assert cause.kind() == Die
+        assert cause.to_string() == "defect: oops"
+      }
+    }
+  })
+  assert lines
+    == [
+      Stderr(
+        "00:00:00.000 ERROR request failed  request_id=a method=GET path=/items cause=\"defect: oops\" ms=0",
+      ),
+    ]
+}
+
+fn delayed(id: String, ms: Int) -> Response uses { Logger, Clock, Random } {
+  Lib.request(req(id), || {
+    clock <- Clock
+    clock.sleep(ms)
+    Lib.info(id, [])
+    Response.new(200, "")
+  })
+}
+
+@test
+fn interruption_writes_once() {
+  lines = capture(Terminal, Debug, || {
+    Task.timeout(5, || delayed("a", 20)) match {
+      None    -> ()
+      Some(_) -> panic("expected a timeout")
+    }
+  })
+  assert lines
+    == [Stderr("00:00:00.005 WARN  request interrupted  request_id=a method=GET path=/items ms=5")]
+}
+
+@test
+fn concurrent_requests_keep_their_own_ids() {
+  lines = capture(Terminal, Debug, || {
+    _ = Task.both(|| delayed("a", 20), || delayed("b", 5))
+  })
+  assert lines
+    == [
+      Stderr("00:00:00.005 INFO  b  request_id=b"),
+      Stderr("00:00:00.005 INFO  request  request_id=b method=GET path=/items status=200 ms=5"),
+      Stderr("00:00:00.020 INFO  a  request_id=a"),
+      Stderr("00:00:00.020 INFO  request  request_id=a method=GET path=/items status=200 ms=20"),
+    ]
+}
+
+fn check_id(r: Request, expected: String) {
+  lines = capture(Terminal, Debug, || {
+    _ = Lib.request(r, || Response.new(200, ""))
+  })
+  assert lines
+    == [
+      Stderr(
+        "00:00:00.000 INFO  request  request_id=#{expected} method=GET path=/items status=200 ms=0",
+      ),
+    ]
+}
+
+@test
+fn request_id_accepts_only_visible_ascii_up_to_128_characters() {
+  part = "0123456789abcdef0123456789abcdef"
+  full = "#{part}#{part}#{part}#{part}"
+  generated = "fffffffe00000abc"
+  check_id(req("!"), "!")
+  check_id(req("~"), "~")
+  check_id(req(full), full)
+  check_id(req("#{full}x"), generated)
+  check_id(req(""), generated)
+  check_id(req("a b"), generated)
+  check_id(req("a\u{7f}"), generated)
+  check_id(req("日本語"), generated)
+  check_id(Request.new(Get, "/items"), generated)
+}
+
+@test
+fn request_keeps_the_encoded_path_and_omits_private_data() {
+  r = Request(
+    method: Post,
+    url: "https://example.com/a%20b?q=private",
+    headers: [("Authorization", "private"), ("x-request-id", "r")],
+    body: "private",
+  )
+  lines = capture(JsonLines, Info, || {
+    _ = Lib.request(r, || Response.new(201, "private"))
+  })
+  assert lines
+    == [
+      Stdout(
+        "{\"time\":\"1970-01-01T00:00:00.000Z\",\"level\":\"info\",\"message\":\"request\",\"request_id\":\"r\",\"method\":\"POST\",\"path\":\"/a%20b\",\"status\":201,\"ms\":0}",
+      ),
+    ]
+}

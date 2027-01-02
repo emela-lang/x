@@ -1,0 +1,47 @@
+# An HTTP service that records its requests. LOG_FORMAT=json gives the form for a server, and without
+# it the form for a terminal.
+
+import Lib
+import Lib.{ConsoleLogger, Debug, Info, JsonLines, Logger, Terminal, field}
+import Std.Env.{Env, SystemEnv}
+import Std.Clock.{Clock}
+import Std.Http
+import Std.Http.Request
+import Std.Http.Request.{Get, Request}
+import Std.Http.Response
+import Std.Http.Response.{Response}
+import Std.Platform.{Platform}
+
+error TableMissing(table: String) derive Show
+
+fn load(name: String) -> () uses { Logger, Clock } {
+  Lib.debug("loading", [field("name", name)])
+  clock <- Clock
+  clock.sleep(30)
+  Lib.info("loaded", [field("name", name), field("rows", 3)])
+}
+
+fn route(req: Request) -> Response fails TableMissing uses { Logger, Clock } {
+  (req.method, Request.segments(req)) match {
+    (Get, ["users", name]) -> {
+      load(name)
+      Response.new(200, name)
+    }
+    (Get, ["fail"])  -> fail TableMissing(table: "users")
+    (Get, ["panic"]) -> panic("index out of range")
+    _                -> Response.new(404, "")
+  }
+}
+
+@entry(Http.serve)
+pub fn app(req: Request) -> Response fails TableMissing {
+  with Platform(), SystemEnv {
+    env <- Env
+    (format, min) = if env.get("LOG_FORMAT") == Some("json") {
+      (JsonLines, Info)
+    } else {
+      (Terminal, Debug)
+    }
+    with ConsoleLogger(format:, min:) { Lib.request(req, || route(req)) }
+  }
+}
